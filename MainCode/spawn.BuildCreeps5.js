@@ -1400,11 +1400,32 @@ Object.assign(spawn_BuildCreeps5, {
         if (room && heavy.length && this.moveBoostReady(room, heavy.filter(p => p === MOVE).length)) {
             return require('combat.bodies').order(heavy);
         }
+        // The ring standing with roads under its swamp tiles: defenders move along it on roads, where one
+        // MOVE carries two parts at full speed. Out on plain they go at half speed, which creep.combat
+        // weighs when it sends them into the open (exposedTicks). 33 ranged parts instead of 25.
+        if (room && this.ringRoadsReady(room)) {
+            let ranged = 1;
+            const fits = n => n + Math.ceil(n / 2) <= 50 && n * 150 + Math.ceil(n / 2) * 50 <= energyCapacity;
+            while (fits(ranged + 1)) ranged++;
+            const config = [];
+            for (let i = 0; i < ranged; i++) config.push(RANGED_ATTACK);
+            for (let i = 0; i < Math.ceil(ranged / 2); i++) config.push(MOVE);
+            return require('combat.bodies').order(config);
+        }
         const pairs = Math.max(1, Math.min(25, Math.floor(energyCapacity / 200)));
         const config = [];
         for (let i = 0; i < pairs; i++) config.push(RANGED_ATTACK, MOVE);
         // Ranged parts in front of the MOVE parts (combat.bodies.order).
         return require('combat.bodies').order(config);
+    },
+
+    // The rampart ring holds (base.builder.ringHolds) and every swamp tile on it has its road.
+    ringRoadsReady: function(room) {
+        const builder = require('base.builder');
+        const plan = builder.planOf(room.name);
+        if (!plan || !room.controller || !builder.ringHolds(room, plan)) return false;
+        const roads = new Set(runtimeCache.find(room, FIND_STRUCTURES, { filter: { structureType: STRUCTURE_ROAD } }).map(s => s.pos.x * 50 + s.pos.y));
+        return builder.ringSwampRoads(room, plan).every(t => roads.has(t));
     },
 
     // A lab with the XZHO2 and energy to boost this many MOVE parts, not leased for guard squads; or null.

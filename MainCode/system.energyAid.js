@@ -36,7 +36,9 @@ function emergencies() {
     const out = [];
     for (const name in Game.rooms) {
         const room = Game.rooms[name];
-        if (room.controller && room.controller.my && room.terminal && energy(room) < CRITICAL && playerAttack(room)) out.push(room);
+        // Not into a terminal being emptied to move (base.migrate).
+        if (room.controller && room.controller.my && room.terminal && energy(room) < CRITICAL && playerAttack(room) &&
+            !require('base.migrate').evacuating(room.terminal)) out.push(room);
     }
     out.sort((a, b) => energy(a) - energy(b));
     cache = { t: Game.time, rooms: out, sent: {} };

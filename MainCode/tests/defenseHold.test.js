@@ -362,3 +362,29 @@ test('a boosted defender gets the front of the chain; the unboosted one on it st
     assert.deepEqual(p.boosted, { x: 24, y: 22 }, 'the front, by the enemy');
     assert.notDeepEqual(p.plain, { x: 24, y: 22 });
 });
+
+test('exposed tiles count the fatigue of stepping onto them: a road-built defender is out longer on plain and far longer on swamp', () => {
+    const { harness } = require('./harness');
+    const h = harness(), g = h.context;
+    h.load('runtime.memory').ensureInitialized();
+    g.TERRAIN_MASK_SWAMP = 2;
+    g.Game.time = 100;
+    g.Game.map.getRoomTerrain = () => ({ get: (x, y) => (x === 5 ? 2 : 0) });
+    const roads = [{ structureType: g.STRUCTURE_ROAD, pos: { x: 7, y: 7 } }];
+    const room = { name: 'R', find: type => (type === g.FIND_STRUCTURES ? roads : []) };
+    const body = (ranged, move) => Array.from({ length: ranged }, () => ({ type: g.RANGED_ATTACK, hits: 100 }))
+        .concat(Array.from({ length: move }, () => ({ type: g.MOVE, hits: 100 })));
+    const combat = h.load('creep.combat');
+    const even = { body: body(25, 25) }, roadBuilt = { body: body(33, 17) };
+    // Ticks out there: until the fatigue is gone, plus one.
+    assert.equal(combat.exposedTicks(even, room, 7, 7), 2, 'full speed: road');
+    assert.equal(combat.exposedTicks(even, room, 8, 8), 2, 'full speed: plain, as before');
+    assert.equal(combat.exposedTicks(even, room, 5, 8), 6, 'full speed is 5 ticks on swamp');
+    assert.equal(combat.exposedTicks(roadBuilt, room, 7, 7), 2, 'road-built: full speed on a road');
+    assert.equal(combat.exposedTicks(roadBuilt, room, 8, 8), 3, 'plain: 66 fatigue, 34 a tick');
+    assert.equal(combat.exposedTicks(roadBuilt, room, 5, 8), 11, 'swamp: 330 fatigue');
+    // A MOVE shot off slows it further.
+    const hurt = { body: body(33, 17) };
+    for (let i = 0; i < 6; i++) hurt.body[33 + i].hits = 0;
+    assert.equal(combat.exposedTicks(hurt, room, 8, 8), 4);
+});

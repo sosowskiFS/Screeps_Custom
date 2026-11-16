@@ -484,3 +484,22 @@ test('moved squads: their manifests name the new target, and members already ove
     assert.equal(g.Game.creeps.a.memory.guardStaging,undefined);
     assert.equal(g.Game.creeps.a.memory._trav,undefined);
 });
+
+test('boost labs are leased only once a squad can spawn soon; paused shardX quads lease and reserve nothing', () => {
+    const s = setup(), g = s.g;
+    const list = Array.from({ length: 10 }, (_, i) => ({ id: 'lab' + i, mineralType: null, mineralAmount: 0, store: s.store({}) }));
+    g.Memory.labList.HOME = list.map(l => l.id); g.Game.getObjectById = id => list.find(l => l.id === id);
+    s.target.controller.safeMode = 20000; s.sys.run();
+    const boosts = s.h.load('system.guardBoosts');
+    const t = Object.values(s.sys.state().targets)[0];
+    const r = boosts.roomState('HOME');
+    assert.ok(r && Object.keys(r.need).length, 'minerals reserved');
+    assert.deepEqual(Object.keys(r.assignments), [], 'safe mode far from over: the labs keep reacting');
+    s.target.controller.safeMode = t.lead + 200; s.advance(); s.sys.run();
+    assert.ok(Object.keys(boosts.roomState('HOME').assignments).length, 'spawn window near: leased');
+    // The same target on shardX with its quads paused.
+    t.shard = 'shardX';
+    s.g.Memory.settings = Object.assign(s.g.Memory.settings || {}, { shardXQuads: false });
+    boosts.prepare();
+    assert.equal(boosts.roomState('HOME'), undefined);
+});

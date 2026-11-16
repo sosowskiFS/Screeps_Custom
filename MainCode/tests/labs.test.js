@@ -47,7 +47,7 @@ test('intermediates on hand move production up the chain; met targets free the l
 
     // Every target met twice over: nothing to make, nothing to make for sale either.
     for (const res of Object.keys(labs.TARGET_PER_ROOM)) g.Game.rooms.A.terminal.store[res] = labs.TARGET_PER_ROOM[res] * 2 * 2;
-    g.Game.time = 100;
+    g.Game.time = labs.MIN_RUN + 100;   // past the minimum run
     jobs = plain(labs.plan());
     assert.deepEqual(jobs, {});
     assert.ok(labs.surplus(R('CATALYZED_LEMERGIUM_ACID')) > 0, 'the excess above 1.5x target is for sale');
@@ -102,7 +102,7 @@ test('combat boosts first, lowest stock first; upgrade and repair wait; spare ro
 
     // Heal stocked: repair and upgrade are made now.
     set(R('CATALYZED_LEMERGIUM_ALKALIDE'), 1.6);
-    g.Game.time = 100;
+    g.Game.time = labs.MIN_RUN + 100;   // past the minimum run
     const after = Object.values(plain(labs.plan()));
     assert.ok(after.some(j => j.p === R('CATALYZED_LEMERGIUM_ACID')) && after.some(j => j.p === R('CATALYZED_GHODIUM_ACID')),
         JSON.stringify(after.map(j => j.p)));
@@ -129,4 +129,65 @@ test('mineral totals: whole on any tick of a fresh instance, terminal and storag
     assert.equal(labs.stockCached().H, 1500, 'cached');
     g.Game.time += 50;
     assert.equal(labs.stockCached().H, 9500, 'refreshed');
+});
+
+
+// A market: prices (avg over a big volume) per resource.
+function withMarket(g, prices) {
+    g.Game.market.deal = () => g.OK;
+    g.Game.market.getHistory = res => (prices[res] !== undefined ? [{ volume: 100000, avgPrice: prices[res] }] : []);
+    g.REACTION_TIME = new Proxy({}, { get: () => 10 });
+}
+
+test('every target met: rooms make what pays most per tick for sale, until the shard holds a capped amount of it', () => {
+    const { g, labs } = world({ A: {}, B: {} });
+    for (const res of Object.keys(labs.TARGET_PER_ROOM)) g.Game.rooms.A.terminal.store[res] = labs.TARGET_PER_ROOM[res] * 2 * 2;
+    // Inputs for OH (H + O), LO (L + O) and UH (U + H) on hand; OH pays most, then LO.
+    Object.assign(g.Game.rooms.B.terminal.store, { [R('HYDROGEN')]: 20000, [R('OXYGEN')]: 20000, [R('LEMERGIUM')]: 20000, [R('UTRIUM')]: 20000 });
+    withMarket(g, { [R('HYDROGEN')]: 1, [R('OXYGEN')]: 1, [R('LEMERGIUM')]: 1, [R('UTRIUM')]: 1,
+        [R('HYDROXIDE')]: 10, [R('LEMERGIUM_OXIDE')]: 6, [R('UTRIUM_HYDRIDE')]: 3 });
+    let jobs = plain(labs.plan());
+    const made = Object.values(jobs).map(j => j.p).sort();
+    assert.deepEqual(made, [R('HYDROXIDE'), R('HYDROXIDE')].sort(), 'the best margin per tick, both rooms (two rooms a product)');
+    assert.equal(jobs.B.profit, 1);
+    assert.ok(g.Memory.labForSale[R('HYDROXIDE')], 'remembered: the market sells it');
+    assert.ok(labs.sellable().includes(R('HYDROXIDE')));
+    // The shard holds its sell line plus the cap: the rooms move on to the next best.
+    g.Game.rooms.A.terminal.store[R('HYDROXIDE')] = labs.PROFIT_KEEP + labs.PROFIT_CAP;
+    g.Game.time = labs.MIN_RUN + 100;   // past the minimum run
+    jobs = plain(labs.plan());
+    assert.ok(Object.values(jobs).every(j => j.p !== R('HYDROXIDE')), JSON.stringify(jobs));
+    assert.ok(Object.values(jobs).some(j => j.p === R('LEMERGIUM_OXIDE')));
+    assert.equal(labs.surplus(R('HYDROXIDE')), labs.PROFIT_CAP, 'what is above its sell line is for sale');
+    assert.equal(labs.surplus(R('ZYNTHIUM_OXIDE')), 0, 'never made for sale: never sold');
+});
+
+test('inputs only count from storages and terminals, and a job whose inputs never arrive is dropped and not given back for a while', () => {
+    const { g, labs, objects } = world({ A: { [R('HYDROGEN')]: 10000, [R('OXYGEN')]: 10000 }, B: {} });
+    // B was given OH; its H and O sit in A and (in this test) are never shipped.
+    g.Memory.labJobs = { B: { p: R('HYDROXIDE'), a: R('HYDROGEN'), b: R('OXYGEN'), since: 0 } };
+    // 5,000 L in a lab of A (not a reagent anyone can ship).
+    Object.assign(objects.Alab1, { mineralType: R('LEMERGIUM'), mineralAmount: 5000 });
+    const free = labs.freeStock();
+    assert.equal(free[R('LEMERGIUM')] || 0, 0);
+    g.Game.time = 100;
+    labs.plan();
+    assert.ok(g.Memory.labStall.B, 'its inputs are not in B: the clock runs');
+    g.Game.time = 100 + labs.DRY_TICKS;
+    const jobs = plain(labs.plan());
+    assert.notEqual(jobs.B && jobs.B.p, R('HYDROXIDE'), 'dropped, and not given back');
+    assert.ok(g.Memory.labDry.B[R('HYDROXIDE')] > g.Game.time, 'not for DRY_COOLDOWN');
+    assert.equal(jobs.A && jobs.A.p, R('HYDROXIDE'), 'the room holding the inputs makes it');
+});
+
+
+test('a reaction runs its minimum time before demand can take the room away', () => {
+    const { g, labs } = world({ A: { [R('HYDROGEN')]: 10000, [R('OXYGEN')]: 10000 }, B: {} });
+    assert.equal(plain(labs.plan()).A.p, R('HYDROXIDE'));
+    // Every target met at once: nothing is short any more.
+    for (const res of Object.keys(labs.TARGET_PER_ROOM)) g.Game.rooms.B.terminal.store[res] = labs.TARGET_PER_ROOM[res] * 2 * 4;
+    g.Game.time = 100;
+    assert.equal(plain(labs.plan()).A && plain(labs.plan()).A.p, R('HYDROXIDE'), 'still young: kept');
+    g.Game.time = labs.MIN_RUN + 100;
+    assert.equal(plain(labs.plan()).A, undefined, 'its time run: released');
 });

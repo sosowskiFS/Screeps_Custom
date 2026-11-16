@@ -138,8 +138,11 @@ function updateObservationPointer(roomName, observationPointer) {
     Memory.observationPointers[roomName] = [xPointer, yPointer, getRoomAtOffset(xPointer, yPointer, roomName)];
 }
 
+// Retired: harassers now go only to remotes taken from the home that mined them (system.harass), not
+// to any room an observer sees reserved.
 function handleHarasserOperations(thisRoom, observedRoom, roomName, observedRoomName) {
-    // Check if the observed room has a controller that is reserved by a non-whitelisted player
+    return;
+    // eslint-disable-next-line no-unreachable
     if (!observedRoom.controller) return;
 
     const controller = observedRoom.controller;

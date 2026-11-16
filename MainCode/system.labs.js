@@ -9,7 +9,22 @@
 // Combat boosts (attack, ranged, heal, dismantle, move, tough) come first, lowest stock relative to
 // its target first; upgrade and repair boosts are only made once every combat boost is stocked.
 //
-// Memory.labJobs[room] = { p: product, a: input (lab 4), b: input (lab 5), since: tick }
+// Every target met (or rooms left over once the shortages are covered): profit mode (profitList). Rooms
+// make what pays most per tick on this shard's market: its price less its inputs' (median of the
+// market history), over its reaction time, among products whose inputs are on hand. A product is not
+// made for sale once the shard holds PROFIT_CAP above its sell line (sellLine: 1.5x target for a boost,
+// PROFIT_KEEP for anything else), so with enough of one in stock the rooms move on to the next. No
+// market (the Seasonal World): the old way, boosts past target up to SURPLUS_FACTOR.
+//
+// Inputs count only from storages and terminals (freeStock): what the terminals can ship. Lab contents
+// and scraps spread over rooms counted, and shard1's rooms held reactions their inputs never reached
+// (LH2O 1,296 in all, GH mostly in another room's lab) for 10,000-34,000 ticks while its labs stood.
+// A job whose inputs have not been in its room for DRY_TICKS is dropped, and that product is not given
+// to that room again for DRY_COOLDOWN.
+//
+// Memory.labJobs[room] = { p: product, a: input (lab 4), b: input (lab 5), since: tick, profit?: 1 }
+// Memory.labStall[room] = { p, t }: since when the job's inputs have been away; Memory.labDry[room] = { product: until }
+// Memory.labForSale[product] = tick: made for sale, so the market sells it
 // Memory.labOverride[room] = product  pins a room to one reaction (manual control).
 
 const PLAN_INTERVAL = 100;
@@ -20,6 +35,16 @@ const ROOMS_PER_SLOT = 4;               // one more room per product allowed for
 const SURPLUS_FACTOR = 2;        // with every target met, keep making T3 for the market up to this
 const SELL_FACTOR = 1.5;         // ...and sell what is above this
 const MIN_TERMINAL_FREE = 10000; // too full to take on a new reaction
+const DRY_TICKS = 500;           // a job's inputs away from its room this long: dropped
+const MIN_RUN = 2000;            // a room keeps a reaction this long at least, whatever the demand does:
+                                 // emptying and refilling its labs is time nothing is made (shard2 E22N19
+                                 // switched before it had even loaded one). Inputs that never arrive
+                                 // still drop it (DRY_TICKS); overrides, retiring and lab-less rooms too.
+const DRY_COOLDOWN = 3000;       // ...and that product not given to that room again for this long
+const PROFIT_CAP = 50000;        // shard stock above a product's sell line at which it is no longer made for sale
+const PROFIT_KEEP = 10000;       // a product with no stock target: kept (inputs for the boosts), the rest sold
+const PROFIT_BATCH = 3000;       // of each input set aside per room making a product for sale
+const PROFIT_MIN_VOLUME = 10000; // market history volume a product needs to be made for sale
 
 // Stock to keep per lab room (scaled by the number of lab rooms).
 const TARGET_PER_ROOM = {
@@ -88,6 +113,18 @@ function empireStock() {
     return stock;
 }
 
+// Storages and terminals only: what can be shipped to a lab room (labs hold their own reaction's inputs).
+function freeStock() {
+    const stock = {};
+    for (const name in Game.rooms) {
+        const room = Game.rooms[name];
+        if (!room.controller || !room.controller.my || !room.terminal) continue;
+        addStore(stock, room.terminal.store);
+        if (room.storage) addStore(stock, room.storage.store);
+    }
+    return stock;
+}
+
 // empireStock(), at most STOCK_TTL ticks old, kept in heap. Each global instance builds its own
 // on first use, so a tick on a fresh instance (after a global reset, or one of several running)
 // never sees empty totals: Memory.mineralTotals used to read 0 everywhere until the next 50-tick
@@ -114,7 +151,7 @@ function targets(roomCount) {
 // are on hand (real stock: shared reagents like H/O/X must not be locked up by the first
 // demand while other labs idle) becomes a candidate.
 // Returns { list: [{ p, a, b, missing }], wanted: Set(product) }.
-function candidates(stock, goal, surplus) {
+function candidates(stock, goal, surplus, avail = stock) {
     const virtual = Object.assign({}, stock);
     const byProduct = {};
     const list = [];
@@ -130,7 +167,7 @@ function candidates(stock, goal, surplus) {
         wanted.add(product);
         const [a, b] = recipe;
         const need = Math.min(MIN_INPUT, missing);
-        if ((stock[a] || 0) >= need && (stock[b] || 0) >= need) {
+        if ((avail[a] || 0) >= need && (avail[b] || 0) >= need) {
             if (byProduct[product]) {
                 byProduct[product].missing += missing;
             } else {
@@ -163,6 +200,52 @@ function candidates(stock, goal, surplus) {
     return { list, wanted };
 }
 
+// The stock line above which a product is sold (system.market.sellCompounds): 1.5x target for a boost,
+// PROFIT_KEEP for anything else.
+function sellLine(resource, goal) {
+    return goal[resource] ? goal[resource] * SELL_FACTOR : PROFIT_KEEP;
+}
+
+// Reactions worth running for sale, best profit per tick first: { p, a, b, rate, missing }. Empty with
+// no market.
+function profitList(stock, free, goal) {
+    if (!require('runtime.world').market()) return [];
+    const history = require('system.mineralBuy').history;
+    const price = res => history(res).avg || 0;
+    const out = [];
+    const seen = new Set();
+    for (const a in REACTIONS) for (const b in REACTIONS[a]) {
+        const p = REACTIONS[a][b];
+        if (seen.has(p)) continue;
+        seen.add(p);
+        if ((stock[p] || 0) >= sellLine(p, goal) + PROFIT_CAP) continue;
+        const h = history(p);
+        if (!h.avg || h.volume < PROFIT_MIN_VOLUME) continue;
+        const [ra, rb] = recipeOf(p);
+        if ((free[ra] || 0) < PROFIT_BATCH || (free[rb] || 0) < PROFIT_BATCH) continue;
+        const margin = h.avg - price(ra) - price(rb);
+        if (margin <= 0) continue;
+        const time = (typeof REACTION_TIME !== 'undefined' && REACTION_TIME[p]) || 10;
+        out.push({ p, a: ra, b: rb, rate: margin / time, missing: PROFIT_BATCH, profit: true });
+    }
+    return out.sort((x, y) => y.rate - x.rate);
+}
+
+// The job's inputs are in its room (storage, terminal or its labs).
+function inputsHere(room, job) {
+    const have = res => ((room.terminal && room.terminal.store[res]) || 0) + ((room.storage && room.storage.store[res]) || 0) +
+        ((Memory.labList && Memory.labList[room.name]) || []).reduce((n, id) => {
+            const lab = Game.getObjectById(id);
+            return n + (lab && lab.mineralType === res ? lab.mineralAmount : 0);
+        }, 0);
+    const batch = typeof LAB_REACTION_AMOUNT === 'number' ? LAB_REACTION_AMOUNT : 5;
+    return have(job.a) >= batch && have(job.b) >= batch;
+}
+function dryUntil(name, product) {
+    const d = Memory.labDry && Memory.labDry[name];
+    return (d && d[product]) || 0;
+}
+
 function labsLoaded(roomName, job) {
     const ids = Memory.labList[roomName] || [];
     const la = Game.getObjectById(ids[3]);
@@ -189,9 +272,33 @@ function plan() {
     }
 
     const stock = empireStock();
+    const free = freeStock();
     const goal = targets(rooms.length);
-    let { list, wanted } = candidates(stock, goal, false);
-    if (!list.length) ({ list, wanted } = candidates(stock, goal, true));
+    let { list, wanted } = candidates(stock, goal, false, free);
+    // Nothing short: what pays most for sale (profitList); with no market, boosts past target.
+    const profit = profitList(stock, free, goal);
+    if (!list.length && !profit.length) ({ list, wanted } = candidates(stock, goal, true, free));
+
+    // Jobs whose inputs have not reached their room for DRY_TICKS go, and the room is not given that
+    // product again for DRY_COOLDOWN.
+    const dry = Memory.labDry || (Memory.labDry = {});
+    for (const name in dry) {
+        for (const p in dry[name]) if (dry[name][p] <= Game.time) delete dry[name][p];
+        if (!Object.keys(dry[name]).length) delete dry[name];
+    }
+    const stall = Memory.labStall || (Memory.labStall = {});
+    for (const name in stall) if (!jobs[name] || jobs[name].p !== stall[name].p) delete stall[name];
+    for (const room of rooms) {
+        const job = jobs[room.name];
+        if (!job || (overrides[room.name] && recipeOf(overrides[room.name]))) continue;
+        if (inputsHere(room, job)) { delete stall[room.name]; continue; }
+        if (!stall[room.name]) stall[room.name] = { p: job.p, t: Game.time };
+        else if (Game.time - stall[room.name].t >= DRY_TICKS) {
+            (dry[room.name] || (dry[room.name] = {}))[job.p] = Game.time + DRY_COOLDOWN;
+            delete jobs[room.name];
+            delete stall[room.name];
+        }
+    }
 
     const perProduct = Math.max(MAX_ROOMS_PER_PRODUCT, Math.ceil(rooms.length / ROOMS_PER_SLOT));
     const slotsFor = l => {
@@ -200,10 +307,15 @@ function plan() {
         return out;
     };
     const slots = slotsFor(list);
-    // Lab rooms left over once the shortages are covered build boosts beyond target (lowest stock
-    // first; still no upgrade/repair while a combat boost is short) instead of standing idle.
-    const spare = candidates(stock, goal, 'extra');
-    const spareSlots = slotsFor(spare.list);
+    // Lab rooms left over once the shortages are covered make what pays most for sale (profitList; with
+    // no market, boosts beyond target, lowest stock first) instead of standing idle.
+    const spare = profit.length ? { list: profit } : candidates(stock, goal, 'extra', free);
+    const spareSlots = {};
+    for (const c of spare.list) spareSlots[c.p] = c.profit ? perProduct : slotsFor([c])[c.p];
+    // Inputs set aside for each room making a product for sale: no more rooms on one than it has inputs for.
+    const virtual = Object.assign({}, free);
+    const affords = c => !c.profit || ((virtual[c.a] || 0) >= PROFIT_BATCH && (virtual[c.b] || 0) >= PROFIT_BATCH);
+    const setAside = c => { if (c.profit) { virtual[c.a] -= PROFIT_BATCH; virtual[c.b] -= PROFIT_BATCH; } };
 
     const idle = [];
     for (const room of rooms) {
@@ -220,19 +332,27 @@ function plan() {
             if (spareSlots[job.p] > 0) spareSlots[job.p]--;
         } else if (job && !list.some(c => slots[c.p] > 0) && spareSlots[job.p] > 0) {
             spareSlots[job.p]--;      // a spare-capacity job, kept while no shortage needs the room
+            const c = spare.list.find(x => x.p === job.p);
+            if (c) setAside(c);
         } else if (job && wanted.has(job.p) && labsLoaded(name, job)) {
             // Inputs ran dry elsewhere but the labs still hold a batch: finish it.
+        } else if (job && Game.time - (job.since || 0) < MIN_RUN && recipeOf(job.p)) {
+            // Young: it runs MIN_RUN before the room is given anything else.
+            if (slots[job.p] > 0) slots[job.p]--;
+            if (spareSlots[job.p] > 0) spareSlots[job.p]--;
+            const c = spare.list.find(x => x.p === job.p);
+            if (c) setAside(c);
         } else {
             delete jobs[name];
             idle.push(room);
         }
     }
 
-    function choose(room, l, free) {
+    function choose(room, l, open) {
         let best;
         let bestScore = Infinity;
         l.forEach((c, rank) => {
-            if (!(free[c.p] > 0)) return;
+            if (!(open[c.p] > 0) || dryUntil(room.name, c.p) > Game.time || !affords(c)) return;
             // Two inputs already in this terminal are worth skipping a few priority places.
             const score = rank - 2 * localScore(room, c);
             if (score < bestScore) {
@@ -259,7 +379,12 @@ function plan() {
         const best = choose(room, spare.list, spareSlots);
         if (best) {
             spareSlots[best.p]--;
+            setAside(best);
             jobs[room.name] = { p: best.p, a: best.a, b: best.b, since: Game.time };
+            if (best.profit) {
+                jobs[room.name].profit = 1;
+                (Memory.labForSale || (Memory.labForSale = {}))[best.p] = Game.time;
+            }
         }
     }
     return jobs;
@@ -275,14 +400,19 @@ function jobFor(roomName) {
     return (Memory.labJobs && Memory.labJobs[roomName]) || null;
 }
 
-// Empire stock above what the labs keep for boosting; what the market may sell.
+// Empire stock above what the labs keep (sellLine); what the market may sell. Products with no target
+// only once made for sale here (Memory.labForSale), so reagents bought or mined are never sold off.
 function surplus(resource, stock) {
-    const goal = targets(labRooms().length)[resource];
-    if (!goal) return 0;
+    const goal = targets(labRooms().length);
+    if (!goal[resource] && !(Memory.labForSale && Memory.labForSale[resource])) return 0;
     const have = (stock || empireStock())[resource] || 0;
-    return Math.max(0, Math.floor(have - goal * SELL_FACTOR));
+    return Math.max(0, Math.floor(have - sellLine(resource, goal)));
 }
 
 const SELLABLE = Object.keys(TARGET_PER_ROOM).filter(res => res !== RESOURCE_GHODIUM);
+// What the market sells: the boosts, and every product made for sale.
+function sellable() {
+    return SELLABLE.concat(Object.keys(Memory.labForSale || {}).filter(res => !SELLABLE.includes(res)));
+}
 
-module.exports = { run, plan, jobFor, surplus, recipeOf, candidates, targets, empireStock, stockCached, labRooms, SELLABLE, TARGET_PER_ROOM, COMBAT, AFTER_COMBAT };
+module.exports = { MIN_RUN, sellable, profitList, freeStock, sellLine, PROFIT_CAP, PROFIT_KEEP, DRY_TICKS, DRY_COOLDOWN, run, plan, jobFor, surplus, recipeOf, candidates, targets, empireStock, stockCached, labRooms, SELLABLE, TARGET_PER_ROOM, COMBAT, AFTER_COMBAT };

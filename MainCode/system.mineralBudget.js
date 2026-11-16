@@ -84,6 +84,7 @@ function tier(resource) {
 }
 
 function keepFloor(room, resource) {
+    if (resource === RESOURCE_OPS) return OPS_KEEP;
     if (disposable(resource)) return 0;
     const reserved = require('system.guardBoosts').reserved(room.name, resource);
     if (reserved) return Math.max(KEEP_USEFUL, reserved);
@@ -118,10 +119,17 @@ function factoryOf(room) {
     return ids && ids.length ? Game.getObjectById(ids[0]) : null;
 }
 
-// Dumped without waiting for space: ops always; trade goods where nothing can sell them.
+// Dumped without waiting for space: trade goods where nothing can sell them. Ops are the operator's
+// (creep.baseOp: it banks OPS_KEEP in the storage and fetches from it): only what a room holds above
+// that goes, here and on the market. They used to be dumped as soon as they reached a store.
+const OPS_KEEP = 10000;
 function disposeNow(resource) {
-    if (resource === RESOURCE_OPS) return true;
     return tradeGood(resource) && !require('runtime.world').market();
+}
+// Ops a room holds (storage + terminal) above OPS_KEEP.
+function spareOps(room) {
+    const total = ((room.storage && room.storage.store[RESOURCE_OPS]) || 0) + ((room.terminal && room.terminal.store[RESOURCE_OPS]) || 0);
+    return Math.max(0, total - OPS_KEEP);
 }
 
 // Excess to dump next: { from, resource, amount } or null.
@@ -131,6 +139,11 @@ function pick(room) {
         for (const resource in s.store) {
             if ((s.store[resource] || 0) > 0 && disposeNow(resource)) return { from: s, resource, amount: s.store[resource], tier: -1 };
         }
+    }
+    // Ops above the operator's bank, with no market to sell them: the terminal's first.
+    if (!require('runtime.world').market() && spareOps(room) > 0) {
+        const from = [room.terminal, room.storage].find(s => s && (s.store[RESOURCE_OPS] || 0) > 0);
+        if (from) return { from, resource: RESOURCE_OPS, amount: Math.min(spareOps(room), from.store[RESOURCE_OPS]), tier: -1 };
     }
     const from = overflowing(room);
     if (!from) return null;
@@ -198,6 +211,7 @@ function terminalBalance(room) {
     }
     if (best) return best;
     if (free(t) < TERMINAL_FREE_TARGET) return null;
+    if (require('base.migrate').evacuating(t)) return null;   // being emptied to move: no top-ups
     // Minerals first, energy last (and only up to TERMINAL_ENERGY_LOW + 10000: the distributor moves
     // terminal energy above 31k back to a storage under 250k, so a higher top-up would ping-pong).
     const order = Object.keys(s.store).filter(r => r !== RESOURCE_ENERGY).concat([RESOURCE_ENERGY]);
@@ -220,6 +234,6 @@ function terminalBalance(room) {
     return null;
 }
 
-module.exports = { pick, overflowing, markDumped, isDumped, tier, keepFloor, roomAmount, goods, terminalBalance, tradeGood, disposable,
+module.exports = { spareOps, OPS_KEEP, pick, overflowing, markDumped, isDumped, tier, keepFloor, roomAmount, goods, terminalBalance, tradeGood, disposable,
     TERMINAL_STOCK, TERMINAL_ENERGY,
     STORAGE_FREE_MIN, STORAGE_GOODS_CAP, TERMINAL_FREE_MIN, KEEP_EACH };

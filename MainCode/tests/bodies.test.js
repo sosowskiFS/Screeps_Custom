@@ -65,7 +65,7 @@ test('enemy forces seen in remote rooms are remembered (strongest during an inci
     assert.equal(intel.remoteThreat('R'), undefined, 'expired');
 });
 
-test('harassers go for reservers first, then loaded haulers, then miners', () => {
+test('harassers go for reservers first, then miners, then loaded haulers; never chase a scout', () => {
     const { h, g } = setup();
     const harasser = h.load('creep.harasser');
     const at = (x) => ({ x, y: 10, roomName: 'R' });
@@ -74,7 +74,11 @@ test('harassers go for reservers first, then loaded haulers, then miners', () =>
     const miner = { id: 'miner', pos: at(11), body: [part(g.WORK), part(g.WORK), part(g.WORK), part(g.MOVE)] };
     const hauler = { id: 'hauler', pos: at(14), body: [part(g.CARRY), part(g.CARRY), part(g.MOVE)], store: { getUsedCapacity: () => 100 } };
     const reserver = { id: 'reserver', pos: at(20), body: [part(g.CLAIM), part(g.MOVE)] };
-    assert.equal(harasser.pickPrey(creep, [miner, hauler, reserver]).id, 'reserver');
-    assert.equal(harasser.pickPrey(creep, [miner, hauler]).id, 'hauler');
-    assert.equal(harasser.pickPrey(creep, [miner]).id, 'miner');
+    const scout = { id: 'scout', pos: at(10), body: [part(g.MOVE)] };
+    assert.equal(harasser.pickPrey(creep, [scout, miner, hauler, reserver]).id, 'reserver', 'CLAIM first, however far');
+    assert.equal(harasser.pickPrey(creep, [scout, hauler, miner]).id, 'miner', 'then WORK');
+    assert.equal(harasser.pickPrey(creep, [scout, hauler]).id, 'hauler', 'then a loaded hauler');
+    assert.equal(harasser.pickPrey(creep, [scout]), null, 'a scout is not worth the chase');
+    hauler.store = { getUsedCapacity: () => 0 };
+    assert.equal(harasser.pickPrey(creep, [hauler]), null, 'nor an empty hauler');
 });

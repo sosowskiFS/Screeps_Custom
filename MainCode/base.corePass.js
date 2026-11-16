@@ -214,7 +214,10 @@ function corePass(s0) {
     s.origins = neighbors(structures.storage[0]).filter(t => !s.walls[t] && !solid0.has(t));
     if (!s.origins.length) return null;
     const first = measure(s, structures);
-    if (first.worst < DETOUR_WORST || first.count < DETOUR_COUNT || first.mean < DETOUR_MEAN) return null;
+    // Part of the base cut off from the storage altogether always gets a lane. A cut-off target only adds
+    // its terrain distance to the mean, so shard2 E18N22, its core filling a 3-tile gap with 61 of its
+    // structures beyond it (the way round led out through the room's west exit), measured 7.9 and was left.
+    if (!first.cut && (first.worst < DETOUR_WORST || first.count < DETOUR_COUNT || first.mean < DETOUR_MEAN)) return null;
     const lane = [], moved = [];
     let now = first;
     for (let n = 0; n < MAX_LANES && (now.cut || (now.worst >= DETOUR_WORST && now.count >= DETOUR_COUNT)); n++) {

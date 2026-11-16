@@ -82,3 +82,11 @@ test('a full terminal sends the load to the storage instead of retrying forever'
     run();
     assert.deepEqual(plain(calls).filter(c => c[0] === 'transfer').map(c => c[1]), ['storage', 'storage']);
 });
+
+
+test('storage -> terminal hauling sets off for the terminal on the tick of the withdraw, like a distributor', () => {
+    const { creep, calls, near, run } = setup();
+    creep.pos.isNearTo = t => !!near[t.id];
+    run();
+    assert.deepEqual(plain(calls).slice(0, 2), [['withdraw', 'storage', 'XGHO2'], ['travelTo', 'terminal']], 'withdraw and move in one tick');
+});

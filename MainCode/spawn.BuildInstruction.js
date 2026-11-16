@@ -5,6 +5,8 @@ const reachability = require('system.reachability');
 const UNROUTED = new Set(['vandalize', 'farScout', 'highwayPatrol']);
 // Paused on every shard (2026-11-03): their CPU goes to pixel generation instead. Ones already out
 // finish their lives. Take a role out of the set to resume it.
+// The 'harasser' instruction (any reserved room an observer saw) stays off: harassers are now ordered by
+// system.harass, only for remotes taken from the room that mined them.
 const PAUSED = new Set(['harasser', 'highwayPatrol']);
 const ROOM_NAME = /^[WE]\d+[NS]\d+$/;
 

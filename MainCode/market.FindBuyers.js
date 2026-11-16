@@ -107,7 +107,10 @@ var market_buyers = {
                 const siegeTarget = !!require('system.guardBoosts').roomState(Memory.energyNeedRooms[0]);
                 const targetStoreCap = siegeTarget ? 150000 : 60000;
                 
-                if (targetTerminal) {
+                if (targetTerminal && require('base.migrate').evacuating(targetTerminal)) {
+                    // Being emptied to move (base.migrate): no energy into it.
+                    Memory.energyNeedRooms.splice(0, 1);
+                } else if (targetTerminal) {
                     let amountToSend = 30000;
                     if (targetTerminal.store[RESOURCE_ENERGY]) {
                         amountToSend = targetStoreCap - targetTerminal.store[RESOURCE_ENERGY];

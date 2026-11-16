@@ -83,7 +83,8 @@ var creep_labWorker = {
         }
 
         // Storage/terminal/factory over their mineral budget: dump the excess (system.mineralBudget).
-        if (trimExcess(creep)) {
+        // Not in the middle of a collection round (sweep).
+        if (!creep.memory.sweep && trimExcess(creep)) {
             debugSay(creep, "dump");
             handleMovementCoordination(creep);
             return;
@@ -108,7 +109,9 @@ var creep_labWorker = {
 
         const currentTarget = creep.memory.structureTarget ? Game.getObjectById(creep.memory.structureTarget) : undefined;
 
-        if (creep.memory.cleaningOverflow) {
+        if (creep.memory.sweep) {
+            // A collection round in progress: nothing else until it is delivered.
+        } else if (creep.memory.cleaningOverflow) {
             foundWork = dropCarried(creep);
             if (foundWork) {
                 debugSay(creep, "ovfDrop");
@@ -122,10 +125,18 @@ var creep_labWorker = {
             }
         }
 
-        if (!foundWork) {
+        if (!foundWork && !creep.memory.sweep) {
             foundWork = handleFactoryOverflow(creep, terminal, storage);
             if (foundWork) {
                 debugSay(creep, "fOvf");
+            }
+        }
+
+        // Clearing labs: one round collecting every wrong mineral and the products, fullest first.
+        if (!foundWork && (creep.memory.sweep || (!currentTarget && _.sum(creep.carry) == 0))) {
+            foundWork = sweep(creep, ctx, terminal);
+            if (foundWork) {
+                debugSay(creep, "sweep");
             }
         }
 
@@ -241,8 +252,17 @@ function balanceTerminal(creep) {
             delete m.balanceTo;
             return false;   // anything still carried: deliverLeftovers puts it away
         }
-        if (creep.transfer(to, carried) === ERR_NOT_IN_RANGE) creep.travelTo(to, { maxRooms: 1, ignoreRoads: true });
-        else delete m.balanceTo;
+        const result = creep.transfer(to, carried);
+        if (result === ERR_NOT_IN_RANGE) creep.travelTo(to, { maxRooms: 1, ignoreRoads: true });
+        else {
+            delete m.balanceTo;
+            if (result === OK && emptiedInto(creep, to, carried)) {
+                // Emptied: this tick, toward the next balancing move's source, else the next job.
+                const next = mineralBudget.terminalBalance(creep.room);
+                if (next) goTo(creep, next.from);
+                else headNext(creep, creep.room.terminal);
+            }
+        }
         return true;
     }
     if (carried) {
@@ -267,6 +287,7 @@ function balanceTerminal(creep) {
     if (result === OK) {
         clearInstructions(creep);
         m.balanceTo = move.to.id;
+        goTo(creep, move.to);   // on its way this tick
         if (move.resource === RESOURCE_ENERGY) require('creep.logistics').noteEnergyMove(creep.room, move.from, move.to);
         return true;
     }
@@ -574,7 +595,10 @@ function deliverLeftovers(creep, terminal, storage, refused) {
         creep.travelTo(target, { maxRooms: 1, ignoreRoads: true });
     } else {
         clearTravelMemory(creep);
-        if (result == OK) creep.memory.carrySince = undefined;
+        if (result == OK) {
+            creep.memory.carrySince = undefined;
+            if (emptiedInto(creep, target, resource)) headNext(creep, terminal);
+        }
     }
     return true;
 }
@@ -587,16 +611,27 @@ function evacuate(creep, target, storage) {
     creep.memory.idleUntil = undefined;
     const carried = Object.keys(creep.store).find(res => creep.store[res] > 0);
     if (carried) {
-        if (creep.transfer(storage, carried) == ERR_NOT_IN_RANGE) {
+        const result = creep.transfer(storage, carried);
+        if (result == ERR_NOT_IN_RANGE) {
             creep.travelTo(storage, { maxRooms: 1, ignoreRoads: true });
+        } else if (result == OK && emptiedInto(creep, storage, carried)) {
+            goTo(creep, target);   // back for the next load this tick
         }
         return true;
     }
+    // Goods only: the energy is the distributors' (creep.distributor, base.migrate.evacuationEnergy),
+    // unless the room has none to do it. Hauling a terminal's 60k energy 500 at a time kept lab workers
+    // off their labs for thousands of ticks.
     const held = Object.keys(target.store).filter(res => target.store[res] > 0);
-    const resource = held.find(res => res !== RESOURCE_ENERGY) || (target.structureType === STRUCTURE_LAB ? undefined : held[0]);
+    const others = () => require('runtime.cache').find(creep.room, FIND_MY_CREEPS).some(c => c.memory && (c.memory.priority === 'distributor' || c.memory.priority === 'mule'));
+    const resource = held.find(res => res !== RESOURCE_ENERGY) ||
+        (target.structureType === STRUCTURE_LAB || others() ? undefined : held[0]);
     if (!resource) return false;
-    if (creep.withdraw(target, resource) == ERR_NOT_IN_RANGE) {
+    const taken = creep.withdraw(target, resource);
+    if (taken == ERR_NOT_IN_RANGE) {
         creep.travelTo(target, { maxRooms: 1, ignoreRoads: true });
+    } else if (taken == OK) {
+        goTo(creep, storage);   // to the storage this tick
     }
     return true;
 }
@@ -630,6 +665,19 @@ function labView(creep) {
         for (const i of layout.flexIndices(roomName)) {
             view.flex.add(ids[i]);
             if (reacting.has(i)) { view.react.add(ids[i]); view['mineral' + (i + 1)] = job.p; }
+        }
+    }
+    // A boost lab not reacting holds its boost only while something wants it (system.labLayout.boostWanted:
+    // a defender short of damage, an unboosted upgrader, a repairer in a player attack, war staging, a
+    // boost with no rule). Otherwise it is emptied and left empty: shard2 E22N19's lab worker, waiting
+    // for X to start a reaction, loaded XKHO2 into labs nobody was going to boost from, and the next
+    // reaction had to wait for them to be cleared.
+    if (!Game.flags[roomName + 'WarBoosts'] && Game.rooms[roomName] && typeof Game.rooms[roomName].find === 'function') {
+        const layout = require('system.labLayout');
+        for (let i = 0; i < 3; i++) {
+            const m = view['mineral' + (i + 1)];
+            if (view.react.has(ids[i]) || !m) continue;
+            if (!layout.boostWanted(Game.rooms[roomName], m)) view['mineral' + (i + 1)] = '';
         }
     }
     view.mineral4 = job ? job.a : '';
@@ -726,6 +774,7 @@ function dropCarried(creep) {
             creep.travelTo(storage, { maxRooms: 1, ignoreRoads: true });
         } else {
             clearTravelMemory(creep);
+            if (transferResult == OK && emptiedInto(creep, storage, currentlyCarrying)) headNext(creep, creep.room.terminal);
         }
         return true;
     }
@@ -750,10 +799,11 @@ function actOnTarget(creep, target) {
         } else {
             debugSay(creep, withdrawResult == OK ? "W:OK" : "W:ERR");
             const carriedResource = _.findKey(creep.carry);
-            if (creep.memory.movingOtherMineral && creep.memory.otherMineralTarget && carriedResource) {
+            if (creep.memory.movingOtherMineral && creep.memory.otherMineralTarget && (carriedResource || withdrawResult == OK)) {
                 creep.memory.structureTarget = creep.memory.otherMineralTarget;
                 creep.memory.direction = 'Transfer';
-                creep.memory.mineralToMove = carriedResource;
+                creep.memory.mineralToMove = carriedResource || creep.memory.mineralToMove;
+                if (withdrawResult == OK) goTo(creep, Game.getObjectById(creep.memory.otherMineralTarget));
             } else {
                 clearInstructions(creep);
             }
@@ -767,7 +817,8 @@ function actOnTarget(creep, target) {
         target = storage;
     }
 
-    const transferResult = creep.transfer(target, creep.memory.mineralToMove);
+    const moved = creep.memory.mineralToMove;
+    const transferResult = creep.transfer(target, moved);
     if (transferResult == ERR_NOT_IN_RANGE) {
         debugSay(creep, "mv->T");
         creep.travelTo(target, { maxRooms: 1, ignoreRoads: true });
@@ -775,6 +826,7 @@ function actOnTarget(creep, target) {
         debugSay(creep, transferResult == OK ? "T:OK" : "T:ERR");
         clearInstructions(creep);
         clearTravelMemory(creep);
+        if (transferResult == OK && emptiedInto(creep, target, moved)) headNext(creep, creep.room.terminal);
     }
     return true;
 }
@@ -828,6 +880,7 @@ function deliverOtherMineral(creep, terminal) {
         creep.memory.movingOtherMineral = false;
         clearInstructions(creep);
         clearTravelMemory(creep);
+        if (emptiedInto(creep, transferTarget, currentlyCarrying)) headNext(creep, terminal);
     } else {
         // Refused (target full...): hand the load to deliverLeftovers instead of retrying forever.
         creep.memory.movingOtherMineral = false;
@@ -890,6 +943,7 @@ function findLabWork(creep, ctx, terminal) {
 // A flex boost lab (system.labLayout) switched to its boost loads FLEX_FILL, one trip: it goes back
 // to reacting once the creep that wanted it is boosted.
 function handleBoostLab(creep, lab, mineral, terminal) {
+    if (!mineral) return false;   // nothing wants a boost here: the lab stays empty (labView)
     const flex = labView(creep).flex.has(lab.id) && !Game.flags[creep.room.name + "WarBoosts"];
     const fill = flex ? require('system.labLayout').FLEX_FILL : 2500;
     const low = flex ? lab.mineralAmount < fill : lab.mineralAmount <= fill;
@@ -906,6 +960,7 @@ function handleBoostLab(creep, lab, mineral, terminal) {
             } else if (withdrawResult == OK) {
                 clearInstructions(creep);
                 clearTravelMemory(creep);
+                goTo(creep, lab);   // on to the lab this tick
             }
             return true;
         }
@@ -923,6 +978,7 @@ function handleBoostLab(creep, lab, mineral, terminal) {
         } else if (transferResult == OK) {
             clearInstructions(creep);
             clearTravelMemory(creep);
+            if (emptiedInto(creep, lab, mineral)) headNext(creep, creep.room.terminal);
         }
         return true;
     }
@@ -944,6 +1000,7 @@ function handleReagentLab(creep, lab, mineral, terminal) {
                 } else if (withdrawResult == OK) {
                     clearInstructions(creep);
                     clearTravelMemory(creep);
+                    goTo(creep, lab);   // on to the lab this tick
                 }
                 return true;
             }
@@ -961,6 +1018,7 @@ function handleReagentLab(creep, lab, mineral, terminal) {
         } else if (transferResult == OK) {
             clearInstructions(creep);
             clearTravelMemory(creep);
+            if (emptiedInto(creep, lab, mineral)) headNext(creep, creep.room.terminal);
         }
         return true;
     }
@@ -1057,6 +1115,156 @@ function handleResultLab(creep, ctx, lab, mineral, terminal) {
 }
 
 const TOP_UP_MIN = 100;
+
+// ---------------------------------------------------------------- collection rounds
+// Clearing labs used to be a trip a lab: a wrong mineral (10 of it, say) withdrawn from one lab and
+// carried straight to the terminal, with 990 of room left and the next lab holding something else
+// too; products only once one output reached a full load, from the first such lab in list order.
+// A round now starts empty-handed when a lab holds the wrong mineral, or an output holds SWEEP_START
+// of the product. It collects, while it has room: every wrong mineral, then the products, fullest
+// first, and anything in a lab right beside it (TOP_UP_MIN+), several resources at once. Then it
+// delivers each: a boost lab that wants the product (not reacting, short of its fill), the nuker for
+// ghodium, else the terminal (the storage when the terminal is in overflow cleanup or cannot take it).
+// Nothing else runs while a round is on (balancing, trimming, factory overflow). memory.sweep.
+const SWEEP_START = 1000;
+function sweepPickups(creep, ctx) {
+    const results = new Set(resultLabs(creep, ctx).map(l => l.id));
+    const out = [];
+    for (let i = 0; i < ctx.labs.length; i++) {
+        const lab = ctx.labs[i];
+        if (!lab || !(lab.mineralAmount > 0) || !lab.mineralType) continue;
+        if (lab.mineralType !== ctx.minerals[i]) out.push({ lab, res: lab.mineralType, amount: lab.mineralAmount, wrong: true });
+        else if (results.has(lab.id)) out.push({ lab, res: lab.mineralType, amount: lab.mineralAmount, wrong: false });
+    }
+    return out;
+}
+function sweepTarget(creep, ctx, terminal, res, amount) {
+    const view = labView(creep);
+    // The product into a boost lab that holds it as its boost and is short (storeProduced).
+    for (let i = 0; i < 3; i++) {
+        const lab = ctx.labs[i];
+        if (!lab || view.react.has(lab.id) || ctx.minerals[i] !== res) continue;
+        if ((!lab.mineralType || lab.mineralType === res) && (lab.mineralAmount || 0) < 2500 && lab.store.getFreeCapacity(res) > 0) return lab;
+    }
+    if (res === RESOURCE_GHODIUM && creep.room.controller.level == 8 && Memory.nukerList && (Memory.nukerList[creep.room.name] || []).length) {
+        const nuker = Game.getObjectById(Memory.nukerList[creep.room.name][0]);
+        if (nuker && nuker.ghodiumCapacity > nuker.ghodium) return nuker;
+    }
+    const storage = creep.room.storage;
+    const held = amount !== undefined ? amount : creep.store[res] || 0;
+    if (terminal && !shouldStoreOverflowInStorage(creep, res) && terminal.store.getFreeCapacity(res) >= held) return terminal;
+    if (storage && storage.store.getFreeCapacity(res) >= held) return storage;
+    return terminal && terminal.store.getFreeCapacity(res) > 0 ? terminal : null;
+}
+function sweep(creep, ctx, terminal) {
+    const m = creep.memory;
+    const carried = Object.keys(creep.store).filter(r => creep.store[r] > 0);
+    const picks = sweepPickups(creep, ctx);
+    if (!m.sweep) {
+        if (carried.length || m.priority === 'labWorkerNearDeath' || !sweepStart(picks)) return false;
+        m.sweep = 1;
+        clearInstructions(creep);
+        m.movingOtherMineral = false;
+    }
+    const free = creep.store.getFreeCapacity ? creep.store.getFreeCapacity() : creep.carryCapacity - _.sum(creep.carry);
+    // Collecting (1) until full or nothing is left to take, then delivering (2) until empty: it used to
+    // go back for more with the second kind still in hand once the first was delivered.
+    if (m.sweep === 1 && free > 0 && m.priority !== 'labWorkerNearDeath') {
+        const next = nextPickup(creep, picks, carried.length > 0);
+        if (next) {
+            if (!creep.pos.isNearTo(next.lab)) {
+                creep.travelTo(next.lab, { maxRooms: 1, ignoreRoads: true, range: 1 });
+                return true;
+            }
+            if (creep.withdraw(next.lab, next.res) !== OK) return true;
+            clearTravelMemory(creep);
+            // This tick's move: on to the next lab, or (full, or nothing left) to the first drop-off.
+            const got = Math.min(free, next.amount);
+            const left = picks.filter(p => p !== next).concat(next.amount > got ? [Object.assign({}, next, { amount: next.amount - got })] : []);
+            const after = free - got > 0 ? nextPickup(creep, left, true) : null;
+            if (after) goTo(creep, after.lab);
+            else {
+                m.sweep = 2;
+                const first = carried[0] || next.res;
+                goTo(creep, sweepTarget(creep, ctx, terminal, first, first === next.res ? (creep.store[first] || 0) + got : undefined));
+            }
+            return true;
+        }
+    }
+    if (!carried.length) {
+        delete m.sweep;
+        return false;
+    }
+    m.sweep = 2;
+    const res = carried[0];
+    const target = sweepTarget(creep, ctx, terminal, res);
+    if (!target) {
+        delete m.sweep;   // nowhere for it: deliverLeftovers / the watchdog see to it
+        return false;
+    }
+    const result = creep.transfer(target, res);
+    if (result === ERR_NOT_IN_RANGE) {
+        creep.travelTo(target, { maxRooms: 1, ignoreRoads: true });
+        return true;
+    }
+    if (result !== OK) {
+        delete m.sweep;
+        return false;
+    }
+    clearTravelMemory(creep);
+    if (carried.length > 1) {
+        // The next kind's drop-off, this tick, when it is somewhere else.
+        goTo(creep, sweepTarget(creep, ctx, terminal, carried[1]));
+    } else {
+        // Empty: the round is over. Straight on to the next lab to clear, if any.
+        delete m.sweep;
+        const start = sweepStart(picks);
+        if (start) {
+            m.sweep = 1;
+            goTo(creep, start.lab);
+        }
+    }
+    return true;
+}
+
+// The pickup a round starts at: the biggest wrong mineral, else the fullest output with SWEEP_START.
+function sweepStart(picks) {
+    const wrong = picks.filter(p => p.wrong).sort((a, b) => b.amount - a.amount)[0];
+    if (wrong) return wrong;
+    const fullest = picks.filter(p => !p.wrong).sort((a, b) => b.amount - a.amount)[0];
+    return fullest && fullest.amount >= SWEEP_START ? fullest : null;
+}
+// Next pickup while collecting: anything worth taking right beside it, else the biggest wrong mineral,
+// else the fullest output (TOP_UP_MIN+ once it holds something).
+function nextPickup(creep, picks, holding) {
+    const worth = p => p.wrong || p.amount >= TOP_UP_MIN;
+    const beside = picks.filter(p => worth(p) && creep.pos.isNearTo(p.lab)).sort((a, b) => b.wrong - a.wrong || b.amount - a.amount)[0];
+    return beside || picks.filter(p => p.wrong).sort((a, b) => b.amount - a.amount)[0] ||
+        picks.filter(p => !p.wrong && (p.amount >= TOP_UP_MIN || !holding)).sort((a, b) => b.amount - a.amount)[0] || null;
+}
+// Start walking to it this tick (after a withdraw or transfer: one move a tick besides the action).
+function goTo(creep, target) {
+    if (!target || !creep.pos) return;
+    const near = typeof creep.pos.isNearTo === 'function' ? creep.pos.isNearTo(target)
+        : typeof creep.pos.getRangeTo === 'function' ? creep.pos.getRangeTo(target) <= 1 : true;
+    if (!near) creep.travelTo(target, { maxRooms: 1, ignoreRoads: true, range: 1 });
+}
+// This transfer leaves the creep empty: it held only this, and the target takes it all.
+function emptiedInto(creep, target, res) {
+    const held = Object.keys(creep.store).filter(r => creep.store[r] > 0);
+    if (held.length !== 1 || held[0] !== res) return false;
+    return !target.store || typeof target.store.getFreeCapacity !== 'function' || target.store.getFreeCapacity(res) >= creep.store[res];
+}
+// Emptied: on to the next job this tick. A lab to clear (sweepStart), else back to the terminal,
+// where the next load comes from.
+function headNext(creep, terminal) {
+    const ctx = buildLabContext(creep);
+    const start = sweepStart(sweepPickups(creep, ctx));
+    if (start) {
+        creep.memory.sweep = 1;
+        goTo(creep, start.lab);
+    } else goTo(creep, terminal);
+}
 // Output labs this tick: 6-10 and the reacting boost labs.
 function resultLabs(creep, ctx) {
     const view = labView(creep);
@@ -1210,6 +1418,8 @@ function manageFactory(creep, terminal) {
     if (!thisFactory) {
         return false;
     }
+    // Being emptied to move (base.migrate): nothing goes in.
+    if (baseMigrate.evacuating(thisFactory)) return false;
 
     const withdrawCandidates = [
         RESOURCE_UTRIUM_BAR,
@@ -1314,3 +1524,5 @@ function debugSay(creep, message) {
 
 creep_labWorker.balanceTerminal = balanceTerminal;
 module.exports = creep_labWorker;
+module.exports.sweep = sweep;
+module.exports.SWEEP_START = SWEEP_START;

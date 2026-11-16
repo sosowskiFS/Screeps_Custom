@@ -84,3 +84,40 @@ test('a pile under a parked supplier is its own; under another parked creep it i
     const beside = { pos: { roomName: 'R', inRangeTo: () => true } };
     assert.equal(reachCase([{ my: true, memory: { priority: 'supplier', atSpot: true } }]).reachable(target, beside), true, 'already beside it');
 });
+
+test('a worker is never swapped onto a tile in a hostile\'s reach; a defender is', () => {
+    const h = harness(), g = h.context;
+    h.load('runtime.memory').ensureInitialized();
+    let moved = 0;
+    const blocker = { my: true, memory: { priority: 'repair' }, fatigue: 0, name: 'b', room: { name: 'R' }, pos: { getDirectionTo: () => 1 }, move: () => { moved++; return g.OK; } };
+    const { Traveler } = h.load('traveler');
+    Traveler.positionAtDirection = () => ({ lookFor: () => [blocker] });
+    const tactics = h.load('combat.tactics');
+    let unsafe = true;
+    tactics.unsafeFor = () => unsafe;
+    const creep = { pos: { x: 10, y: 10 } };
+    assert.equal(Traveler.pushBlocker(creep, 1), false, 'the pusher stands in reach: the repairer stays put');
+    unsafe = false;
+    g.Game.time++;
+    assert.equal(Traveler.pushBlocker(creep, 1), true);
+    unsafe = true;
+    blocker.memory = { priority: 'defender' };
+    g.Game.time++;
+    assert.equal(Traveler.pushBlocker(creep, 1), true, 'fighters see to themselves');
+});
+
+
+test('a far miner counts as parked only at its remote: at home it can be pushed off (the supplier on its tile)', () => {
+    const h = harness(), g = h.context;
+    h.load('runtime.memory').ensureInitialized();
+    let moved = 0;
+    const blocker = { my: true, memory: { priority: 'farMiner', destination: 'E32N38', homeRoom: 'E32N39' }, fatigue: 0, name: 'b',
+        room: { name: 'E32N39' }, pos: { getDirectionTo: () => 1 }, move: () => { moved++; return g.OK; } };
+    const { Traveler } = h.load('traveler');
+    Traveler.positionAtDirection = () => ({ lookFor: () => [blocker] });
+    h.load('combat.tactics').unsafeFor = () => false;
+    assert.equal(Traveler.pushBlocker({ pos: {} }, 1), true, 'home room: swapped');
+    blocker.room = { name: 'E32N38' };
+    g.Game.time++;
+    assert.equal(Traveler.pushBlocker({ pos: {} }, 1), false, 'at its remote source: parked');
+});

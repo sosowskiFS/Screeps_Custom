@@ -29,11 +29,31 @@ function prioritizeEnergy(name) {
     if (i !== -1) list.splice(i, 1);
     list.unshift(name);
 }
+// Labs are leased only for squads that can spawn soon: its shard's quads on (shardX quads are paused:
+// guardSquads.xQuadsOn) and the spawn window within LEASE_EARLY of opening (safe mode ending within the
+// lead time), or members already out. Otherwise the labs react. Leases on placeholder squads held four
+// labs in each of ten shard2 rooms (E18N26's XGHO2, XKHO2, XZHO2 and an output with XLHO2) while
+// the quads they were for could not spawn at all. A target not due yet still reserves its minerals
+// (not sold, not used up); a paused one reserves nothing.
+const LEASE_EARLY = 500;         // ticks before the spawn window: the lab worker loads four labs
+function paused(t) {
+    return t.shard === 'shardX' && !squads.xQuadsOn();
+}
+function spawnSoon(t) {
+    const lead = t.lead || squads.leadTime(t);
+    return squads.safeModeRemaining(t.shard, t.room) <= lead + squads.PREDEPLOY_MARGIN + LEASE_EARLY;
+}
+function membersOut(t) {
+    return t.squads.some(q => !q.retired && q.slots.some(s => s.name && Game.creeps[s.name] && !Game.creeps[s.name].memory.guardBoostDone));
+}
 function prepare() {
     const next = {};
-    const at = name => next[name] || (next[name] = { need: {}, assignments: {} });
+    const at = name => next[name] || (next[name] = { need: {}, assignments: {}, lease: false });
     for (const t of Object.values(squads.state().targets)) {
         if (t.stopped || !Game.rooms[t.home]) continue;
+        const out = membersOut(t);
+        if (paused(t) && !out) continue;
+        const lease = out || spawnSoon(t);
         // Reserve both required formations before their just-in-time safe-mode departure, plus
         // one complete replacement, each at the home that would build it (sponsor or helper home,
         // squads.chooseHome). Existing pending squads are counted below, at their own home;
@@ -46,7 +66,7 @@ function prepare() {
         for (let n = 0; n < standby; n++) {
             const home = squads.chooseHome(t, planned);
             planned.push({ home });
-            if (Game.rooms[home]) { addSquad(at(home).need, Game.rooms[home]); homes.add(home); }
+            if (Game.rooms[home]) { addSquad(at(home).need, Game.rooms[home]); homes.add(home); if (lease) at(home).lease = true; }
         }
         for (const q of live) {
             const home = squads.homeOf(t, q), room = Game.rooms[home];
@@ -56,6 +76,7 @@ function prepare() {
                 if (slot.name && (!creep || creep.memory.guardBoostDone)) continue;
                 add(at(home).need, requirements(creep ? creep.body : squads.body(room.energyCapacityAvailable, slot.slot)));
                 homes.add(home);
+                if (lease) at(home).lease = true;
             }
         }
         for (const home of homes) prioritizeEnergy(home);
@@ -63,6 +84,9 @@ function prepare() {
     for (const name in next) {
         const r = next[name], room = Game.rooms[name], list = labs(room);
         if (!Object.keys(r.need).length) { delete next[name]; continue; }
+        const lease = r.lease;
+        delete r.lease;
+        if (!lease) continue;      // minerals reserved, labs left to react
         const old = state().rooms[name];
         const used = new Set();
         for (const resource of Object.keys(r.need)) {

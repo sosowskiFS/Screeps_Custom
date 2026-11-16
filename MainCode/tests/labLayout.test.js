@@ -133,3 +133,104 @@ test('lab worker tops its load up from the other outputs before the terminal tri
     h.load('creep.labWorker').run(creep);
     assert.deepEqual(plain(calls)[0], ['withdraw', 'L6', 'RESOURCE_HYDROXIDE'], 'more of the product, not the terminal yet');
 });
+
+
+// A lab worker that really carries: withdraw takes all it can from the lab, transfer empties one resource.
+function haulCase(labs, { job } = {}) {
+    const { h, g, room } = setup(labs, { job: job || { p: 'RESOURCE_HYDROXIDE', a: 'RESOURCE_HYDROGEN', b: 'RESOURCE_OXYGEN' } });
+    g.Memory.mineralList.R = [];
+    g.Game.flags = {};
+    const store = s => Object.assign(s, { getFreeCapacity: () => 100000, getUsedCapacity: () => 0 });
+    store(room.terminal.store); store(room.storage.store);
+    const held = {};
+    const calls = [];
+    const creep = { name: 'lw', room, ticksToLive: 1000, carryCapacity: 1000, memory: { priority: 'labWorker', deathWarn: 0 },
+        carry: held, store: held, pos: { x: 11, y: 11, findInRange: () => [], lookFor: () => [], isNearTo: () => true, inRangeTo: () => true },
+        withdraw: (t, r) => {
+            const room_ = 1000 - Object.values(held).reduce((a, b) => a + b, 0);
+            const n = Math.min(room_, t.mineralAmount || 0);
+            calls.push(['withdraw', t.id, r, n]);
+            held[r] = (held[r] || 0) + n;
+            t.mineralAmount -= n; t.store[r] -= n;
+            if (!t.mineralAmount) t.mineralType = undefined;
+            return 0;
+        },
+        transfer: (t, r) => { calls.push(['transfer', t.id, r]); delete held[r]; return 0; },
+        travelTo: () => {}, say: () => {}, move: () => {}, drop: () => {} };
+    const worker = h.load('creep.labWorker');
+    const run = () => { g.Game.time++; worker.run(creep); };
+    return { g, creep, calls, held, run };
+}
+
+test('a compound swap empties every lab of its old minerals in one round, several kinds at once, then one terminal trip', () => {
+    // The reaction moved to OH; three outputs still hold a little of the old product and an old reagent.
+    const labs = block({ L3: { RESOURCE_HYDROGEN: 2500 }, L4: { RESOURCE_OXYGEN: 2500 },
+        L6: { RESOURCE_LEMERGIUM_OXIDE: 10 }, L7: { RESOURCE_LEMERGIUM_OXIDE: 40 }, L8: { RESOURCE_LEMERGIUM: 25 } });
+    const c = haulCase(labs);
+    for (let i = 0; i < 6; i++) c.run();
+    const withdrawn = c.calls.filter(x => x[0] === 'withdraw').map(x => x[1]).slice(0, 3).sort();
+    assert.deepEqual(withdrawn, ['L6', 'L7', 'L8'], 'all three before any delivery: ' + JSON.stringify(c.calls));
+    const firstTransfer = c.calls.findIndex(x => x[0] === 'transfer');
+    assert.ok(firstTransfer >= 3, 'no trip to the terminal with 10 in hand');
+    assert.deepEqual(c.calls.filter(x => x[0] === 'transfer').map(x => x[2]).sort(), ['RESOURCE_LEMERGIUM', 'RESOURCE_LEMERGIUM_OXIDE']);
+    assert.equal(c.calls.filter(x => x[0] === 'transfer')[0][1], 'terminal');
+});
+
+test('reaction results: the round starts at the fullest output, not the first in list order with a load', () => {
+    const labs = block({ L3: { RESOURCE_HYDROGEN: 2500 }, L4: { RESOURCE_OXYGEN: 2500 },
+        L5: { RESOURCE_HYDROXIDE: 300 }, L6: { RESOURCE_HYDROXIDE: 1200 }, L7: { RESOURCE_HYDROXIDE: 2600 } });
+    const c = haulCase(labs);
+    c.run();
+    assert.deepEqual(c.calls[0], ['withdraw', 'L7', 'RESOURCE_HYDROXIDE', 1000], 'the fullest first (L6 comes first in the list)');
+    c.run();
+    assert.equal(c.calls[1][0], 'transfer', 'full: delivered');
+});
+
+
+test('a round delivers every kind it holds before it goes back to the labs, and moves on the tick it fills up or empties', () => {
+    const labs = block({ L3: { RESOURCE_HYDROGEN: 2500 }, L4: { RESOURCE_OXYGEN: 2500 },
+        L6: { RESOURCE_LEMERGIUM_OXIDE: 10 }, L7: { RESOURCE_LEMERGIUM: 20 } });
+    const c = haulCase(labs);
+    const moves = [];
+    // The labs are beside each other; the terminal is a walk away.
+    c.creep.pos.isNearTo = t => t.id !== 'terminal';
+    c.creep.travelTo = t => moves.push([c.calls.length, t.id]);
+    c.run();   // L6 or L7
+    c.run();   // the other: nothing left to take, so this tick it sets off for the terminal
+    assert.deepEqual(c.calls.filter(x => x[0] === 'withdraw').map(x => x[1]).sort(), ['L6', 'L7']);
+    assert.deepEqual(moves[moves.length - 1], [2, 'terminal'], 'on its way the tick of its last pickup');
+    // At the terminal. Meanwhile the reaction made more product in an output.
+    c.creep.pos.isNearTo = () => true;
+    Object.assign(labs[5], { mineralType: 'RESOURCE_HYDROXIDE', mineralAmount: 150, store: { energy: 2000, RESOURCE_HYDROXIDE: 150 } });
+    c.run();
+    c.run();
+    const after = c.calls.slice(2).map(x => x[0]);
+    assert.deepEqual(after, ['transfer', 'transfer'], 'both kinds handed over before any more pickups: ' + JSON.stringify(c.calls));
+    assert.deepEqual(Object.keys(c.held), []);
+});
+
+
+test('boost labs hold a boost only when something wants it: with nothing to react, they are emptied, not loaded (E22N19)', () => {
+    // No reaction yet (waiting for its X); boost lab L0 holds XKHO2 nobody is going to boost from.
+    const labs = block({ L0: { RESOURCE_CATALYZED_KEANIUM_ALKALIDE: 2500 } });
+    const c = haulCase(labs, { job: null });
+    c.g.Memory.labJobs = {};
+    c.run();
+    assert.deepEqual(c.calls[0], ['withdraw', 'L0', 'RESOURCE_CATALYZED_KEANIUM_ALKALIDE', 1000], 'taken out: ' + JSON.stringify(c.calls));
+    // Emptied, and plenty in the terminal: not loaded back.
+    Object.assign(labs[0], { mineralType: undefined, mineralAmount: 0, store: { energy: 2000 } });
+    for (const k of Object.keys(c.held)) delete c.held[k];
+    c.calls.length = 0;
+    c.creep.room.terminal.store.RESOURCE_CATALYZED_KEANIUM_ALKALIDE = 5000;
+    c.run();
+    assert.ok(!c.calls.some(x => x[0] === 'withdraw' && x[2] === 'RESOURCE_CATALYZED_KEANIUM_ALKALIDE'), JSON.stringify(c.calls));
+});
+
+
+test('a boost lab whose boost is the reaction product reacts like an output while nobody wants the boost (E22N19)', () => {
+    const labs = block({ L3: { RESOURCE_CATALYST: 2500 }, L4: { RESOURCE_KEANIUM_ALKALIDE: 2500 } });
+    const { room, layout } = setup(labs, { job: { p: 'RESOURCE_CATALYZED_KEANIUM_ALKALIDE', a: 'RESOURCE_CATALYST', b: 'RESOURCE_KEANIUM_ALKALIDE' } });
+    assert.equal(layout.boostMineral('R', 0), 'RESOURCE_CATALYZED_KEANIUM_ALKALIDE', 'lab 0 is the ranged boost lab');
+    assert.ok(layout.reacting('R').has(0), 'its boost is the product: it reacts all the same');
+    assert.ok(layout.reactionLabs('R').includes(labs[0]));
+});

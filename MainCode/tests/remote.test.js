@@ -406,3 +406,43 @@ test('a room in sight with no hostile leaves the under-attack list; one with hos
     assert.equal(remote.clearQuietAttacks(), 1);
     assert.deepEqual(plain(g.Memory.FarRoomsUnderAttack), ['HOT', 'UNSEEN']);
 });
+
+
+// shardX E32N45: E32N46 is one room north and 7 rooms round by road (no shared open edge).
+test('scouting skips a nearby room that is far round by road, or has no way at all', () => {
+    const { harness } = require('./harness');
+    const h = harness(), g = h.context;
+    h.load('runtime.memory').ensureInitialized();
+    g.Memory.remoteIntel = {};
+    g.Game.map.getRoomLinearDistance = () => 1;
+    g.Game.map.findRoute = (from, to) => (to === 'E32N46' ? new Array(7).fill({ room: 'x' }) : to === 'E31N46' ? -2 : [{ room: to }]);
+    const remote = h.load('system.remoteMining');
+    const targets = remote.scoutTargets('E32N45');
+    assert.ok(!targets.includes('E32N46'), '7 rooms round');
+    assert.ok(!targets.includes('E31N46'), 'no route at all');
+    assert.ok(targets.includes('E32N44'));
+});
+
+test('a far scout skips a target with no way there, and one it cannot reach in its time', () => {
+    const { harness } = require('./harness');
+    const h = harness(), g = h.context;
+    h.load('runtime.memory').ensureInitialized();
+    g.RoomPosition = function (x, y, roomName) { return { x, y, roomName }; };
+    const remote = h.load('system.remoteMining');
+    let rooms = { A: Infinity, B: 2 };
+    remote.routeLength = (from, to) => rooms[to];
+    remote.recordIntel = () => {};
+    h.load('system.badRooms').record = () => {};
+    const moves = [];
+    const creep = { name: 's', room: { name: 'H' }, memory: { priority: 'farScout', homeRoom: 'H', targets: ['A', 'B'] },
+        travelTo: p => { moves.push(p.roomName); return g.OK; }, suicide: () => {} };
+    g.Memory.remoteIntel = { H: { t: g.Game.time } };
+    const scout = h.load('creep.farScout');
+    scout.run(creep);
+    assert.deepEqual(creep.memory.targets.slice(), ['B'], 'no way to A: skipped');
+    scout.run(creep);
+    assert.deepEqual(moves, ['B']);
+    g.Game.time += 1000;   // well past 75 a room
+    scout.run(creep);
+    assert.deepEqual(creep.memory.targets.slice(), [], 'out of time for B: skipped');
+});

@@ -13,6 +13,71 @@ function standable(pos) {
         !(s.structureType === STRUCTURE_RAMPART && s.my));
 }
 
+// Another of our creeps on the Supply tile, walled in there (the core round it: every neighbour a wall or
+// a structure nobody can stand on), can never leave: the only way onto the tile is being spawned there.
+// A spawn beside the tile recycles it (its energy comes back). shard2 E32N39: a far miner spawned onto
+// it held the tile for its whole life while the supplier fed the towers on foot. True when one was recycled.
+const SOLID = () => new Set([STRUCTURE_SPAWN, STRUCTURE_TOWER, STRUCTURE_STORAGE, STRUCTURE_TERMINAL, STRUCTURE_LINK,
+    STRUCTURE_EXTENSION, STRUCTURE_LAB, STRUCTURE_FACTORY, STRUCTURE_POWER_SPAWN, STRUCTURE_NUKER, STRUCTURE_OBSERVER,
+    STRUCTURE_WALL, STRUCTURE_CONTROLLER]);
+// The spawns beside the Supply tile when every neighbour of it is solid (a wall, or a structure nobody can
+// stand on), or null when a creep could walk onto it.
+function enclosure(room, pos) {
+    const terrain = room.getTerrain();
+    const solid = SOLID();
+    const spawns = [];
+    for (let dx = -1; dx <= 1; dx++) for (let dy = -1; dy <= 1; dy++) {
+        if (!dx && !dy) continue;
+        const x = pos.x + dx, y = pos.y + dy;
+        if (terrain.get(x, y) & TERRAIN_MASK_WALL) continue;
+        const here = room.lookForAt(LOOK_STRUCTURES, x, y);
+        if (!here.some(st => solid.has(st.structureType) || (st.structureType === STRUCTURE_RAMPART && !st.my && !st.isPublic))) return null;
+        for (const st of here) if (st.structureType === STRUCTURE_SPAWN && st.my) spawns.push(st);
+    }
+    return spawns;
+}
+function freeSpot(creep, flag) {
+    if (!flag || (creep.pos.x === flag.pos.x && creep.pos.y === flag.pos.y)) return false;
+    const room = Game.rooms[flag.pos.roomName];
+    if (!room) return false;
+    const occupant = room.lookForAt(LOOK_CREEPS, flag.pos.x, flag.pos.y)[0];
+    if (!occupant || !occupant.my || /^supplier/.test((occupant.memory && occupant.memory.priority) || '')) return false;
+    const spawns = enclosure(room, flag.pos);
+    if (!spawns) return false;
+    const spawn = spawns[0];
+    if (!spawn || spawn.recycleCreep(occupant) !== OK) return false;
+    console.log('[supplier] ' + room.name + ': recycled ' + occupant.name + ' (' + ((occupant.memory && occupant.memory.priority) || '?') + '), walled in on the Supply tile');
+    return true;
+}
+
+// A supplier walled out of its empty Supply tile (spawned outside while the core was being rebuilt: the
+// room then spawned suppliers in any direction) can never reach it. It used to try to walk there for its
+// whole life and do nothing else (shard1 E19N59: 1,729 ticks stuck, the towers unfed). When the spawn
+// beside the tile can now put a supplier straight onto it (spawn.BuildCreeps5.supplierDirections), it is
+// recycled at the nearest spawn and the room's essentials spawn one there. Otherwise it works on foot.
+// True while it is handling that.
+function lockedOut(creep, flag) {
+    if (!flag || (creep.pos.x === flag.pos.x && creep.pos.y === flag.pos.y) || creep.room.name !== flag.pos.roomName) return false;
+    const room = creep.room;
+    if (room.lookForAt(LOOK_CREEPS, flag.pos.x, flag.pos.y).length) return false;
+    const spawns = enclosure(room, flag.pos);
+    if (!spawns) return false;
+    const direct = spawns.some(sp => {
+        const dirs = require('spawn.BuildCreeps5').supplierDirections(room, sp).supplierDirection;
+        return dirs.length === 1 && dirs[0] === sp.pos.getDirectionTo(flag.pos);
+    });
+    if (!direct) {
+        creep.memory.spotBlockedUntil = Game.time + BLOCKED_RECHECK;   // on foot for now
+        return false;
+    }
+    const spawn = creep.pos.findClosestByRange(FIND_MY_SPAWNS);
+    if (!spawn) return false;
+    const result = spawn.recycleCreep(creep);
+    if (result === ERR_NOT_IN_RANGE) creep.travelTo(spawn, { range: 1, maxRooms: 1 });
+    else if (result === OK) console.log('[supplier] ' + room.name + ': recycled ' + creep.name + ', walled out of the Supply tile; the next spawns onto it');
+    return true;
+}
+
 var creep_supplier = {
 
     /** @param {Creep} creep **/
@@ -23,6 +88,8 @@ var creep_supplier = {
 
         // Walk to the Supply tile once, and again whenever the flag moves (base migration).
         const flag = Game.flags[creep.room.name + "Supply"];
+        freeSpot(creep, flag);
+        if (lockedOut(creep, flag)) return;
         const spot = flag ? flag.pos.x + ',' + flag.pos.y : undefined;
         if (flag && creep.memory.spot !== spot && Game.time >= (creep.memory.spotBlockedUntil || 0)) {
             if (creep.pos.x == flag.pos.x && creep.pos.y == flag.pos.y) {
@@ -104,3 +171,5 @@ var creep_supplier = {
 };
 
 module.exports = creep_supplier;
+module.exports.freeSpot = freeSpot;
+module.exports.lockedOut = lockedOut;

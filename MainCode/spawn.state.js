@@ -21,6 +21,13 @@ function opaqueName() {
 // Record every successful spawn order in this tick's census (runtime.cache notePending), whichever
 // module issued it, so a second spawn in the same room cannot order a duplicate, and give the
 // creep an opaque name (opaqueName). Installed once per global. Dry runs keep the given name.
+function defaultDirections(spawn) {
+    if (!spawn || !spawn.room || !spawn.pos || typeof spawn.pos.isNearTo !== 'function') return undefined;
+    const flag = Game.flags && Game.flags[spawn.room.name + 'Supply'];
+    if (!flag || !flag.pos.isNearTo(spawn)) return undefined;   // nothing of the core to keep clear here
+    return require('spawn.BuildCreeps5').supplierDirections(spawn.room, spawn).buildDirections;
+}
+
 function trackSpawnOrders() {
     if (typeof StructureSpawn === 'undefined' || !StructureSpawn.prototype.spawnCreep) return;
     const proto = StructureSpawn.prototype;
@@ -28,6 +35,13 @@ function trackSpawnOrders() {
     const original = proto.spawnCreep;
     const tracked = function (body, name, opts) {
         if (!(opts && opts.dryRun)) {
+            // No directions given (far miners, guards, helpers, quads...): the normal spawner's, which
+            // keep the Supply tile for the supplier (spawn.BuildCreeps5.supplierDirections). shard2
+            // E32N39's far miners came out onto it.
+            if (!(opts && opts.directions)) {
+                const dirs = defaultDirections(this);
+                if (dirs) opts = Object.assign({}, opts, { directions: dirs });
+            }
             name = opaqueName();
             // Only what the role reads goes into memory (runtime.memoryCleanup.slimCreep).
             if (opts && opts.memory) {
@@ -141,4 +155,4 @@ function getEnergyIndex(thisRoom) {
 global.setSpawnBusy = spawn => setSpawnStatus(spawn, true);
 global.isSpawnBusy = isSpawnBusy;
 
-module.exports = { opaqueName, initializeSpawnTracking, setSpawnStatus, isSpawnBusy, isAnySpawnBusyInRoom, getAvailableSpawnsInRoom, cleanupSpawnTracking, handleSpawnEnergyTracking, getEnergyIndex };
+module.exports = { defaultDirections, opaqueName, initializeSpawnTracking, setSpawnStatus, isSpawnBusy, isAnySpawnBusyInRoom, getAvailableSpawnsInRoom, cleanupSpawnTracking, handleSpawnEnergyTracking, getEnergyIndex };

@@ -152,3 +152,106 @@ test('a supplier out on foot goes back to its tile while a tower beside it needs
     supplier.run(creep);
     assert.equal(gave[0], stray);
 });
+
+
+// shard2 E32N39: far miners spawned onto, and waited on, the Supply tile.
+test('a spawn given no directions (far miners and the rest) keeps the Supply tile clear, like the normal spawner', () => {
+    const { harness } = require('./harness');
+    const h = harness(), g = h.context;
+    h.load('runtime.memory').ensureInitialized();
+    const near = (a, b) => Math.max(Math.abs(a.x - b.x), Math.abs(a.y - b.y)) <= 1;
+    const P = (x, y) => ({ x, y, roomName: 'R', isNearTo(o) { return near(this, o.pos || o); }, getDirectionTo(o) { const p = o.pos || o; return p.y > this.y ? g.BOTTOM : g.TOP; },
+        lookFor: () => [] });
+    const room = { name: 'R', find: () => spawns };
+    const spawns = [{ room, pos: P(13, 10), isActive: () => true, structureType: g.STRUCTURE_SPAWN },
+        { room, pos: P(11, 10), isActive: () => true, structureType: g.STRUCTURE_SPAWN }, { room, pos: P(12, 12), isActive: () => true, structureType: g.STRUCTURE_SPAWN }];
+    g.Game.rooms.R = room;
+    g.Game.flags = { RSupply: { pos: P(13, 11) } };
+    g.Memory.autoBuildRooms = ['R'];
+    const dirs = h.load('spawn.state').defaultDirections(spawns[0]);
+    assert.ok(Array.isArray(dirs) && dirs.length === 7 && !dirs.includes(g.BOTTOM), 'all but the way onto the Supply tile: ' + JSON.stringify(dirs));
+    g.Game.flags = {};
+    assert.equal(h.load('spawn.state').defaultDirections(spawns[0]), undefined, 'no Supply tile: the game\'s own choice');
+});
+
+test('a creep waiting at home parks 4-8 tiles from the storage, never on the Supply tile or a road', () => {
+    const { harness } = require('./harness');
+    const h = harness(), g = h.context;
+    h.load('runtime.memory').ensureInitialized();
+    g.RoomPosition = function (x, y, roomName) { return { x, y, roomName }; };
+    const storage = { pos: { x: 12, y: 10 } };
+    const road = { structureType: g.STRUCTURE_ROAD, pos: { x: 12, y: 14 } };
+    const room = { name: 'R', storage, getTerrain: () => ({ get: () => 0 }), find: type => (type === g.FIND_STRUCTURES ? [road] : []) };
+    g.Game.rooms.R = room;
+    g.Game.flags = { RSupply: { pos: { x: 13, y: 11, roomName: 'R' } } };
+    const moves = [];
+    const creep = { name: 'fm', room, pos: { x: 13, y: 11 }, memory: {}, travelTo: (t, o) => moves.push([t.x, t.y, o.range]) };
+    const tactics = h.load('combat.tactics');
+    assert.equal(tactics.parkAtHome(creep), true);
+    const [x, y, range] = moves[0];
+    const d = Math.max(Math.abs(x - 12), Math.abs(y - 10));
+    assert.ok(d >= 4 && d <= 8 && !(x === 12 && y === 14), 'off the Supply tile, clear of the core: ' + x + ',' + y);
+    assert.equal(range, 0);
+    // Already parked there: it stays.
+    moves.length = 0;
+    creep.pos = { x, y };
+    assert.equal(tactics.parkAtHome(creep), true);
+    assert.deepEqual(moves, []);
+});
+
+
+test('a creep walled in on the Supply tile is recycled by a spawn beside it; one with a way out is not (E32N39)', () => {
+    const { harness } = require('./harness');
+    const h = harness(), g = h.context;
+    h.load('runtime.memory').ensureInitialized();
+    g.console = { log() {} };
+    const flag = { pos: { x: 13, y: 11, roomName: 'R' } };
+    const recycled = [];
+    const spawn = { structureType: g.STRUCTURE_SPAWN, my: true, recycleCreep: c => { recycled.push(c.name); return g.OK; } };
+    const occupant = { name: 'fm', my: true, memory: { priority: 'farMiner' } };
+    let open = null;   // a neighbour tile left free
+    const room = { name: 'R', getTerrain: () => ({ get: () => 0 }),
+        lookForAt: (type, x, y) => {
+            if (type === g.LOOK_CREEPS) return x === 13 && y === 11 ? [occupant] : [];
+            if (open && x === open[0] && y === open[1]) return [];
+            return x === 13 && y === 10 ? [spawn] : [{ structureType: g.STRUCTURE_TOWER }];
+        } };
+    g.Game.rooms.R = room;
+    const supplier = h.load('creep.supplier');
+    const me = { pos: { x: 11, y: 9 } };
+    assert.equal(supplier.freeSpot(me, flag), true);
+    assert.deepEqual(recycled, ['fm']);
+    open = [14, 12];
+    assert.equal(supplier.freeSpot(me, flag), false, 'it can walk off');
+    open = null;
+    occupant.memory.priority = 'supplier';
+    assert.equal(supplier.freeSpot(me, flag), false, 'another supplier is left alone');
+});
+
+
+test('a supplier walled out of an empty Supply tile is recycled when the spawn beside it can spawn onto it; else it works on foot (E19N59)', () => {
+    const { harness } = require('./harness');
+    const h = harness(), g = h.context;
+    h.load('runtime.memory').ensureInitialized();
+    g.console = { log() {} };
+    const flag = { pos: { x: 38, y: 43, roomName: 'R' } };
+    const recycled = [];
+    const coreSpawn = { structureType: g.STRUCTURE_SPAWN, my: true, pos: { x: 37, y: 42, getDirectionTo: () => g.BOTTOM_RIGHT } };
+    const room = { name: 'R', getTerrain: () => ({ get: () => 0 }),
+        lookForAt: (type, x, y) => (type === g.LOOK_CREEPS ? [] : x === 37 && y === 42 ? [coreSpawn] : [{ structureType: g.STRUCTURE_TOWER }]) };
+    g.Game.rooms.R = room;
+    const nearSpawn = { recycleCreep: c => { recycled.push(c.name); return g.OK; } };
+    const creep = { name: 'sup', room, memory: { priority: 'supplier' }, pos: { x: 36, y: 44, findClosestByRange: () => nearSpawn }, travelTo() {} };
+    let direct = [g.BOTTOM_RIGHT];
+    h.load('spawn.BuildCreeps5').supplierDirections = () => ({ buildDirections: [], supplierDirection: direct });
+    const supplier = h.load('creep.supplier');
+    assert.equal(supplier.lockedOut(creep, flag), true);
+    assert.deepEqual(recycled, ['sup'], 'the next one spawns straight onto the tile');
+    // The room cannot spawn onto it yet (core still being rebuilt): on foot, not walking at the wall.
+    recycled.length = 0;
+    direct = [g.TOP, g.BOTTOM, g.LEFT];
+    g.Game.time = 500;
+    assert.equal(supplier.lockedOut(creep, flag), false);
+    assert.deepEqual(recycled, []);
+    assert.ok(creep.memory.spotBlockedUntil > g.Game.time, 'the walk to the tile is put off');
+});

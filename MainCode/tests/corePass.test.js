@@ -97,3 +97,24 @@ test('supplier: parked on its tile, not on foot', () => {
     supplier.run(creep);
     assert.equal(creep.memory.atSpot, true);
 });
+
+test('part of the base cut off from the storage altogether gets a lane, however short its terrain distances (E18N22)', () => {
+    // The storage in a pocket by the west edge, the core sealing its 3-tile mouth; the rest of the base
+    // just beyond it, so a cut-off target's terrain distance (all the mean counts for it) is small.
+    const walls = new Uint8Array(2500);
+    for (let i = 0; i < 50; i++) { walls[I(i, 0)] = walls[I(i, 49)] = walls[I(49, i)] = 1; }
+    for (let y = 1; y < 49; y++) if (y < 24 || y > 26) walls[I(6, y)] = 1;
+    const structures = {
+        storage: [I(4, 25)], spawn: [I(5, 24), I(9, 30), I(9, 20)],
+        tower: [I(6, 24), I(6, 25), I(6, 26), I(5, 26), I(4, 24), I(4, 26)],
+        extension: [], link: [], lab: [], terminal: [I(9, 25)], factory: [], powerSpawn: [], nuker: [], observer: [],
+    };
+    for (let x = 8; x <= 9; x++) for (let y = 22; y <= 28; y++) if (!Object.values(structures).flat().includes(I(x, y))) structures.extension.push(I(x, y));
+    const s = { walls, structures, roads: [], paths: [], flags: { Supply: I(5, 25) }, sources: [I(11, 25)], mineral: I(11, 20), controller: I(14, 26) };
+    const r = corePass(s);
+    assert.ok(r, 'a lane');
+    assert.ok(r.before.mean < 8.5, 'below the detour threshold: ' + r.before.mean);
+    const solid = new Set(Object.values(r.structures).flat());
+    assert.ok(r.lane.some(t => ((t / 50) | 0) === 6), 'through the mouth');
+    for (const t of r.lane) assert.ok(!solid.has(t));
+});

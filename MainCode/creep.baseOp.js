@@ -12,6 +12,13 @@ const { findEnergySink, returnIfEmptied } = require('creep.logistics');
 //   4. step aside for other creeps, keep the room power-enabled
 //   5. take cover from armed hostiles last, so it overrides the job's movement
 const RESERVED_FOR_OPS = 600;  // carry space kept for ops
+// Ops: the operator carries OPS_CARRY. It generates past that while the room's storage holds under
+// OPS_STORE (the room's ops bank), deposits what it carries above OPS_CARRY whenever it is at the
+// storage, and takes ops from the storage back up to OPS_CARRY when a power it would use is short of
+// them (FETCH_OPS). Before, it stopped generating at 600 and the rest of the room dumped or sold
+// every ops unit that reached a storage or terminal (system.mineralBudget, system.market).
+const OPS_CARRY = 600;
+const OPS_STORE = 10000;
 const IDLE_RECHECK = 5;        // ticks between job searches when there is nothing to do
 const BUSY_IDLE = 5;           // ticks between maintenance scans when nothing needs energy
 const POWER_JOBS = new Set(['OPERATE_EXTENSION', 'OPERATE_SPAWN', 'OPERATE_TOWER', 'REGEN_SOURCE', 'OPERATE_LAB', 'OPERATE_POWER']);
@@ -58,6 +65,9 @@ var creep_baseOp = {
         let usedPower = false;
         let completed = false;
         switch (job) {
+            case 'FETCH_OPS':
+                completed = fetchOps(creep);
+                break;
             case 'OPERATE_EXTENSION':
                 if (creep.powers[PWR_OPERATE_EXTENSION].cooldown <= 0) {
                     completed = usedPower = handlePowerUsage(creep, PWR_OPERATE_EXTENSION, creep.room.storage, 3);
@@ -103,7 +113,7 @@ var creep_baseOp = {
             }
         }
 
-        if (!usedPower && totalOps < 600 && creep.powers[PWR_GENERATE_OPS] && creep.powers[PWR_GENERATE_OPS].cooldown <= 0) {
+        if (!usedPower && generateOps(creep, totalOps) && creep.powers[PWR_GENERATE_OPS] && creep.powers[PWR_GENERATE_OPS].cooldown <= 0) {
             creep.usePower(PWR_GENERATE_OPS);
         }
 
@@ -112,6 +122,40 @@ var creep_baseOp = {
         handleHostileAvoidance(creep, threats);
     }
 };
+
+// Generate ops: below OPS_CARRY carried, or the storage short of OPS_STORE (and room to carry them).
+function generateOps(creep, totalOps) {
+    if (totalOps < OPS_CARRY) return true;
+    const storage = creep.room.storage;
+    if (!storage || (storage.store[RESOURCE_OPS] || 0) >= OPS_STORE) return false;
+    return creep.store.getFreeCapacity() > 0;
+}
+// At the storage carrying more than OPS_CARRY: the rest into it. True when it acted (transfer used).
+function depositOps(creep) {
+    const storage = creep.room.storage;
+    const extra = (creep.store[RESOURCE_OPS] || 0) - OPS_CARRY;
+    if (!storage || extra <= 0 || !creep.pos.isNearTo(storage)) return false;
+    const amount = Math.min(extra, storage.store.getFreeCapacity(RESOURCE_OPS));
+    return amount > 0 && creep.transfer(storage, RESOURCE_OPS, amount) === OK;
+}
+// FETCH_OPS: up to OPS_CARRY from the storage. True when done (or nothing to take).
+function fetchOps(creep) {
+    const storage = creep.room.storage;
+    const have = creep.store[RESOURCE_OPS] || 0;
+    const amount = storage ? Math.min(OPS_CARRY - have, storage.store[RESOURCE_OPS] || 0, creep.store.getFreeCapacity()) : 0;
+    if (amount <= 0) return true;
+    const result = creep.withdraw(storage, RESOURCE_OPS, amount);
+    if (result === ERR_NOT_IN_RANGE) {
+        creep.travelTo(storage, { range: 1, ignoreRoads: true, maxRooms: 1 });
+        return false;
+    }
+    return true;
+}
+// Ops in the storage to fetch (the operator below OPS_CARRY).
+function opsToFetch(creep, totalOps) {
+    const storage = creep.room.storage;
+    return totalOps < OPS_CARRY && !!storage && (storage.store[RESOURCE_OPS] || 0) > 0;
+}
 
 function setupCreepMemory(creep) {
     // Initialize spawn list
@@ -140,23 +184,26 @@ function powerReady(creep, power, ops) {
 // match run (the old array literal evaluated every lookup on every idle tick).
 function findNeededWork(creep, totalOps) {
     const room = creep.room;
+    // Each check is given the ops to judge by: what it carries, or (to see whether ops are all that
+    // stops it) unlimited. A power short only of ops is fetched for first (FETCH_OPS).
     const underAttack = Memory.roomsUnderAttack.includes(room.name) && !Memory.roomsPrepSalvager.includes(room.name);
     const powerSpawnId = Memory.powerSpawnList[room.name] && Memory.powerSpawnList[room.name][0];
     const workChecks = [
         // Defence first: a boosted tower matters more than anything else during an attack.
-        ['OPERATE_TOWER', () => underAttack && powerReady(creep, PWR_OPERATE_TOWER, totalOps) && getNeededTower(creep)],
-        ['OPERATE_EXTENSION', () => powerReady(creep, PWR_OPERATE_EXTENSION, totalOps) && room.storage &&
+        ['OPERATE_TOWER', ops => underAttack && powerReady(creep, PWR_OPERATE_TOWER, ops) && getNeededTower(creep)],
+        ['OPERATE_EXTENSION', ops => powerReady(creep, PWR_OPERATE_EXTENSION, ops) && room.storage &&
             room.energyAvailable < room.energyCapacityAvailable - 900],
         // Level 5 OPERATE_EXTENSION fills every extension; spawns still need hand filling.
         ['FILL_SPAWNS', () => creep.powers[PWR_OPERATE_EXTENSION] && creep.powers[PWR_OPERATE_EXTENSION].level >= 5 &&
             spawnDeficit(room) > 0],
-        ['OPERATE_SPAWN', () => powerReady(creep, PWR_OPERATE_SPAWN, totalOps) &&
+        // Spawns only with ops to spare (600 carried): not a reason to fetch.
+        ['OPERATE_SPAWN', ops => powerReady(creep, PWR_OPERATE_SPAWN, ops) &&
             (Game.flags[room.name + "RunningAssault"] || totalOps >= 600) && totalOps >= 100 && getNeededSpawn(creep)],
         // Not while the storage is overflowing anyway: level 5 regen adds ~17 a tick per source, and
         // shard1 E19N59 sat at 1.07M stored with half its income from it.
-        ['REGEN_SOURCE', () => powerReady(creep, PWR_REGEN_SOURCE, totalOps) && regenWanted(room) && getNeededSource(creep)],
-        ['OPERATE_LAB', () => powerReady(creep, PWR_OPERATE_LAB, totalOps) && !Game.flags[room.name + "WarBoosts"] && getNeededLab(creep)],
-        ['OPERATE_POWER', () => powerReady(creep, PWR_OPERATE_POWER, totalOps) && room.storage &&
+        ['REGEN_SOURCE', ops => powerReady(creep, PWR_REGEN_SOURCE, ops) && regenWanted(room) && getNeededSource(creep)],
+        ['OPERATE_LAB', ops => powerReady(creep, PWR_OPERATE_LAB, ops) && !Game.flags[room.name + "WarBoosts"] && getNeededLab(creep)],
+        ['OPERATE_POWER', ops => powerReady(creep, PWR_OPERATE_POWER, ops) && room.storage &&
             room.storage.store[RESOURCE_POWER] >= 100 && getNeededPower(creep)],
         ['FILL_POWER', () => {
             if (!room.storage || room.storage.store[RESOURCE_POWER] < 100 || !powerSpawnId) return false;
@@ -166,8 +213,10 @@ function findNeededWork(creep, totalOps) {
         }],
     ];
 
+    const canFetch = opsToFetch(creep, totalOps);
     for (const [job, condition] of workChecks) {
-        if (condition()) return job;
+        if (condition(totalOps)) return job;
+        if (canFetch && POWER_JOBS.has(job) && condition(Infinity)) return 'FETCH_OPS';
     }
     return undefined;
 }
@@ -265,6 +314,7 @@ function handlePowerUsage(creep, powerType, target, range = 3) {
     }
     if (useResult != OK) {
         creep.memory.jobFocus = undefined; // e.g. not enough ops: drop it, re-evaluate next tick
+        if (useResult === ERR_NOT_ENOUGH_RESOURCES) creep.memory.nextJobCheck = 0;   // fetch ops (FETCH_OPS) next tick
     }
     return useResult == OK;
 }
@@ -335,6 +385,7 @@ function handlePowerFillJob(creep) {
 }
 
 function handleBusyWork(creep) {
+    if (depositOps(creep)) return;   // ops above OPS_CARRY go into the storage when it is there
     if (creep.memory.busyIdleUntil && Game.time < creep.memory.busyIdleUntil) {
         return; // nothing needed energy a moment ago
     }
@@ -596,3 +647,8 @@ creep_baseOp.operatorPresent = operatorPresent;
 creep_baseOp.regenWanted = regenWanted;
 
 module.exports = creep_baseOp;
+module.exports.findNeededWork = findNeededWork;
+module.exports.generateOps = generateOps;
+module.exports.depositOps = depositOps;
+module.exports.OPS_CARRY = OPS_CARRY;
+module.exports.OPS_STORE = OPS_STORE;

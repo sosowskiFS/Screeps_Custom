@@ -291,14 +291,27 @@ function repairCore(room) {
 }
 
 // A core filling a narrow passage: a lane past it (base.corePass). Checked once per plan (mark lp), new ones too.
+// A container standing on a planned tile of another kind (fresh layouts, not under attack, not a planned
+// container tile): destroyed, its contents spilling on the tile for the workers to pick up. True when it went.
+function clearContainer(room, plan, tile, underAttack) {
+    if (plan.mode !== 'fresh' || underAttack || (plan.structures.container || []).includes(tile)) return false;
+    const container = runtimeCache.find(room, FIND_STRUCTURES, { filter: { structureType: STRUCTURE_CONTAINER } })
+        .find(s => tileOf(s.pos) === tile);
+    if (!container || container.destroy() !== OK) return false;
+    console.log('[base] ' + room.name + ': removed the container at ' + container.pos.x + ',' + container.pos.y + ' (a planned tile for something else)');
+    return true;
+}
+
+// PASS_VERSION: a fix to the check looks at every plan again (2: a base cut off altogether gets a lane).
 const PASS_MIN_BUCKET = 1000;
+const PASS_VERSION = 2;
 function passDue(stored) {
-    return !stored.lp && !stored.fail && stored.m === 'fresh' && Game.cpu.bucket >= PASS_MIN_BUCKET;
+    return (stored.lp || 0) < PASS_VERSION && !stored.fail && stored.m === 'fresh' && Game.cpu.bucket >= PASS_MIN_BUCKET;
 }
 
 function layLane(room) {
     const stored = Memory.basePlan[room.name];
-    stored.lp = 1;
+    stored.lp = PASS_VERSION;
     const plan = planOf(room.name);
     const terrain = Game.map.getRoomTerrain(room.name);
     const walls = new Uint8Array(2500);
@@ -812,6 +825,75 @@ function relocate(room, plan, kind, from, live, before, occupied, range = RELOCA
     return undefined;
 }
 
+// The miners' work tiles (storageMiner, upgradeMiner) must keep a neighbour a creep can walk onto: no spawn
+// stands beside them, so a miner walks there. The passes that move planned structures (corePass lanes,
+// fixBehind, repairCore, relocate) put them on free tiles near the storage and never looked at those
+// tiles: shard1 E19N59's storage miner tile 40,44 ended up with a tower, the link, the storage, the
+// terminal, three extensions and its source round it, and no miner could get there. Checked every build
+// pass: a sealed tile gets one extension beside it (one that opens onto walkable ground itself) moved
+// elsewhere (relocate), and the freed tile kept clear as a planned path (the migration takes the old
+// extension down first, and nothing is planned there again). The Supply tile is meant to be walled in:
+// its supplier is spawned onto it.
+const WORK_FLAGS = ['storageMiner', 'upgradeMiner'];
+// Pure: the sealed miner work tiles of a plan, each with the extensions beside it that could make way
+// (an extension whose tile opens onto walkable ground). wall(t), fixed: Set of source/mineral/controller tiles.
+function sealedWorkTiles(plan, wall, fixed) {
+    const kindAt = new Map();
+    for (const kind in plan.structures) {
+        if (kind === 'container' || kind === 'road' || kind === 'rampart') continue;
+        for (const t of plan.structures[kind]) kindAt.set(t, kind);
+    }
+    const parked = new Set(Object.values(plan.flags || {}));
+    const around = t => {
+        const x = (t / 50) | 0, y = t % 50, out = [];
+        for (let dx = -1; dx <= 1; dx++) for (let dy = -1; dy <= 1; dy++) {
+            const nx = x + dx, ny = y + dy;
+            if ((dx || dy) && nx >= 1 && ny >= 1 && nx <= 48 && ny <= 48) out.push(nx * 50 + ny);
+        }
+        return out;
+    };
+    const open = t => !wall(t) && !kindAt.has(t) && !fixed.has(t) && !parked.has(t);
+    const out = [];
+    for (const name of WORK_FLAGS) {
+        const tile = (plan.flags || {})[name];
+        if (tile === undefined || around(tile).some(open)) continue;
+        out.push({ name, tile, freeable: around(tile).filter(n => kindAt.get(n) === 'extension' && around(n).some(m => m !== tile && open(m))) });
+    }
+    return out;
+}
+function openWorkTiles(room, plan) {
+    if (!plan || !plan.flags) return false;
+    const terrain = Game.map.getRoomTerrain(room.name);
+    const fixed = new Set();
+    for (const o of runtimeCache.find(room, FIND_SOURCES).concat(runtimeCache.find(room, FIND_MINERALS))) fixed.add(tileOf(o.pos));
+    if (room.controller) fixed.add(tileOf(room.controller.pos));
+    let changed = false;
+    for (const { name, freeable } of sealedWorkTiles(plan, t => terrain.get((t / 50) | 0, t % 50) & TERRAIN_MASK_WALL, fixed)) {
+        if (!freeable.length) {
+            if (Game.time % 1000 === 0) console.log('[base] ' + room.name + ': the ' + name + ' tile is walled in and no extension beside it can make way');
+            continue;
+        }
+        const from = freeable[0];
+        const live = liveState(room);
+        const before = connectivity.status(live.walkable, live.req);
+        const occupied = new Set();
+        for (const st of runtimeCache.find(room, FIND_STRUCTURES)) {
+            if (!PASSABLE.has(st.structureType) || st.structureType === STRUCTURE_CONTAINER) occupied.add(tileOf(st.pos));
+        }
+        for (const site of runtimeCache.find(room, FIND_MY_CONSTRUCTION_SITES)) occupied.add(tileOf(site.pos));
+        occupied.add(from);
+        if (relocate(room, plan, 'extension', from, live, before, occupied) === undefined) continue;
+        const stored = Memory.basePlan[room.name];
+        plan.paths = plan.paths.concat(from);
+        stored.p = pack(plan.paths);
+        stored.t = Game.time;
+        if (Memory.baseMigrate && Memory.baseMigrate[room.name]) delete Memory.baseMigrate[room.name].done;
+        console.log('[base] ' + room.name + ': the ' + name + ' tile was walled in: ' + ((from / 50) | 0) + ',' + (from % 50) + ' kept clear for it');
+        changed = true;
+    }
+    return changed;
+}
+
 // ---------------------------------------------------------------- building
 
 // Labs follow the plan's role order only if every lab in the room is one the plan placed:
@@ -825,6 +907,7 @@ function foreignLabs(room, plan) {
 function buildRoom(room, plan) {
     plan = plan || planOf(room.name);
     if (!plan || !room.controller || !room.controller.my) return 0;
+    if (openWorkTiles(room, plan)) plan = planOf(room.name) || plan;
     const rcl = room.controller.level;
     const moreStrays = clearStrays(room, plan) >= STRAY_RAMPARTS_PER_PASS;
     const occupied = new Map();   // tile -> [structureType]
@@ -983,7 +1066,15 @@ function buildRoom(room, plan) {
             if ((counts[type] || 0) >= allowed || budget <= 0) break;
             const here = occupied.get(tile) || [];
             if (here.includes(type)) continue;
-            if (here.some(t => !PASSABLE.has(t) || t === STRUCTURE_CONTAINER)) continue;
+            if (here.some(t => !PASSABLE.has(t))) continue;
+            if (here.includes(STRUCTURE_CONTAINER)) {
+                // A container on a tile planned for something now due (clearContainer): taken down so the
+                // site can go in, the next pass. Kept, it held a planned tile for good: shardX E27N39's
+                // harvesters built their drop container where the storage goes, beside its source, and the
+                // room reached RCL6 without a storage and failed.
+                if (clearContainer(room, plan, tile, underAttack)) again = true;
+                continue;
+            }
             if (here.includes(STRUCTURE_ROAD)) {
                 // A road would block the site. Fresh layouts clear it now and build next pass;
                 // adopted rooms keep their roads (they may be the room's real traffic routes).
@@ -1588,4 +1679,4 @@ function visualizeFlagged() {
     vis.text(`base plan (${plan.mode}${labs.length ? '' : ', no lab stamp fits'})`, 25, 1, { color: '#ffffff', font: 0.7 });
 }
 
-module.exports = { ringCover, ringSwampRoads, ringNearlyDone, passDue, layLane, coreRepair, coreDue, repairCore, syncFlags, unstickSpawns, refitDue, refitLabs, behindDue, fixBehind, clearStrays, ringHolds, labsUrgent, migrationTurn, decoyNext, decoySiteRoom, decoyPlanDue, DECOY_SITE_LIMIT, RING_RCL, onRing, behindWall, ringTiles, rampartTiles, clearStrays, misplacedStructure, STRAY_KEEP_HITS, run, planRoom, planMigration, buildRoom, liveState, removeBlockingSites, releaseSealed, clearLeftovers, replacementTile, planOf, replan, optOut, labOrder, roadTiles, contextFor, pack, unpack, VERSION, KIND_OF };
+module.exports = { sealedWorkTiles, openWorkTiles, clearContainer, ringCover, ringSwampRoads, ringNearlyDone, passDue, layLane, coreRepair, coreDue, repairCore, syncFlags, unstickSpawns, refitDue, refitLabs, behindDue, fixBehind, clearStrays, ringHolds, labsUrgent, migrationTurn, decoyNext, decoySiteRoom, decoyPlanDue, DECOY_SITE_LIMIT, RING_RCL, onRing, behindWall, ringTiles, rampartTiles, clearStrays, misplacedStructure, STRAY_KEEP_HITS, run, planRoom, planMigration, buildRoom, liveState, removeBlockingSites, releaseSealed, clearLeftovers, replacementTile, planOf, replan, optOut, labOrder, roadTiles, contextFor, pack, unpack, VERSION, KIND_OF };

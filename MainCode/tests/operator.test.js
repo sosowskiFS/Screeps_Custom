@@ -173,3 +173,37 @@ test('the operator regenerates sources only while the storage holds under 500k',
     assert.equal(op.regenWanted({ storage: { store: { energy: 300000 } } }), true);
     assert.equal(op.regenWanted({}), true, 'no storage');
 });
+
+
+test('ops: generated past 600 while the storage holds under 10,000, the extra deposited at the storage', () => {
+    const { room, op, intents, baseOp } = setup();
+    op.store = storeOf({ ops: 900, energy: 0 }, 2000);
+    assert.equal(baseOp.generateOps(op, 900), true, 'the storage holds none: keep generating');
+    room.storage.store = storeOf({ energy: 500000, ops: 10000 }, 1000000);
+    assert.equal(baseOp.generateOps(op, 900), false, 'the bank is full');
+    assert.equal(baseOp.generateOps(op, 300), true, 'below 600 carried: always');
+    // At the storage with 900: 300 go in, 600 stay.
+    room.storage.store = storeOf({ energy: 500000 }, 1000000);
+    op.pos = room.storage.pos;
+    op.pos = Object.assign({}, op.pos, { isNearTo: () => true, getRangeTo: () => 1, inRangeTo: () => true, findInRange: () => [], lookFor: () => [] });
+    assert.equal(baseOp.depositOps(op), true);
+    assert.deepEqual(intents[intents.length - 1], ['transfer', 'storage', 'ops', 300]);
+    op.store = storeOf({ ops: 600, energy: 0 }, 2000);
+    intents.length = 0;
+    assert.equal(baseOp.depositOps(op), false, 'at 600: nothing to deposit');
+});
+
+test('a power short only of ops sends the operator to the storage for them, up to 600', () => {
+    const { room, op, intents, baseOp } = setup();
+    room.energyAvailable = 5000;                      // extensions need refilling: OPERATE_EXTENSION wanted
+    op.store = storeOf({ ops: 0, energy: 0 }, 2000);  // ...but it has no ops for it
+    room.storage.store = storeOf({ energy: 500000, ops: 5000 }, 1000000);
+    assert.equal(baseOp.findNeededWork(op, 0), 'FETCH_OPS');
+    op.memory.jobFocus = undefined;
+    op.memory.nextJobCheck = 0;
+    baseOp.run(op);
+    assert.deepEqual(intents.find(i => i[0] === 'withdraw'), ['withdraw', 'storage', 'ops', 600], 'up to 600 from the storage: ' + JSON.stringify(intents));
+    // Nothing in the storage: no fetching.
+    room.storage.store = storeOf({ energy: 500000 }, 1000000);
+    assert.notEqual(baseOp.findNeededWork(op, 0), 'FETCH_OPS');
+});

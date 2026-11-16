@@ -52,15 +52,18 @@ test('the terminal is topped up from the storage when low (minerals first, energ
     assert.deepEqual([w.budget.terminalBalance(w.room).resource, w.budget.terminalBalance(w.room).amount], ['energy', 25000]);
 });
 
-test('trade goods stay in the terminal (sold from there); ops are always dumped; trade goods only without a market', () => {
+test('trade goods stay in the terminal (sold from there); ops are kept up to the operator bank; trade goods dumped only without a market', () => {
     const w = world({ terminal: { energy: 40000, silicon: 30000, biomass: 18000, ops: 600 }, storage: { energy: 400000 } });
     assert.equal(w.budget.terminalBalance(w.room), null, 'trade goods are not moved out while a market can sell them');
-    assert.equal(w.budget.pick(w.room).resource, 'ops', 'ops are disposed of at once');
+    assert.equal(w.budget.pick(w.room), null, 'ops under 10,000 are the operator bank: kept');
+    assert.equal(w.budget.keepFloor(w.room, 'ops'), w.budget.OPS_KEEP);
     delete w.room.terminal.store.ops;
     assert.equal(w.budget.pick(w.room), null, 'with a market, trade goods wait to be sold');
     assert.ok(w.budget.tier('silicon') < w.budget.tier('H'), 'and they are the first excess dumped when space runs out');
     const season = world({ terminal: { silicon: 30000 }, storage: { energy: 400000 }, market: false });
     assert.equal(season.budget.pick(season.room).resource, 'silicon', 'no market: dumped');
+    const opsBank = world({ terminal: { ops: 15000 }, storage: { energy: 400000 }, market: false });
+    assert.deepEqual([opsBank.budget.pick(opsBank.room).resource, opsBank.budget.pick(opsBank.room).amount], ['ops', 5000], 'no market: only the ops above the bank');
 });
 
 test('trade goods are sold first chance: into the best bid above half the average, else listed once', () => {

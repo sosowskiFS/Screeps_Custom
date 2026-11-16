@@ -314,3 +314,25 @@ test('road placement stops at existing roads and inspects each tile once per tic
     placeRoadOnPath(creep({ _trav: { path: '33' } }, at));
     assert.equal(lookups, 2, 'second creep on the same tiles this tick does no lookups');
 });
+
+
+test('a lab worker on loan goes back to its labs once the spawns and extensions are full: its load to the storage first', () => {
+    const h = harness(), g = h.context, calls = [];
+    h.load('runtime.memory').ensureInitialized();
+    g.RESOURCE_ENERGY = 'energy';
+    const pos = { x: 25, y: 25, roomName: 'A', lookFor: () => [], findInRange: () => [], getRangeTo: () => 2 };
+    const storage = { id: 'storage', store: { energy: 400000, getFreeCapacity: () => 100000 }, pos };
+    const room = { name: 'A', storage, controller: { level: 8 }, energyAvailable: 12900, energyCapacityAvailable: 12900, find: () => [] };
+    g.Game.rooms.A = room;
+    const creep = { name: 'lw', room, pos, ticksToLive: 1000, body: [],
+        memory: { priority: 'distributor', previousPriority: 'labWorker', hasDistributed: true, deathWarn: 50 },
+        store: { energy: 500 }, carry: { energy: 500 }, carryCapacity: 500 };
+    for (const m of ['withdraw', 'transfer', 'travelTo', 'say', 'move']) creep[m] = (...a) => { calls.push([m, ...a.map(x => x && x.id || x)]); return g.ERR_NOT_IN_RANGE; };
+    const d = h.load('creep.distributor');
+    d.run(creep);
+    assert.deepEqual(plain(calls.slice(0, 2)), [['transfer', 'storage', 'energy'], ['travelTo', 'storage', { maxRooms: 1 }]], 'its load into the storage, not held by the spawn');
+    assert.equal(creep.memory.priority, 'distributor');
+    creep.store = { energy: 0 }; creep.carry = { energy: 0 };
+    d.run(creep);
+    assert.equal(creep.memory.priority, 'labWorker', 'empty: back to the labs');
+});

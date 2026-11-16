@@ -243,7 +243,14 @@ class Traveler {
             // miner short of its tile blocked the only way to it (E29N43's storage corridor).
             // Likewise one walking to its flag (ignoreTravel set on the way, atSpot only on arrival).
             const onTheWay = memory.ignoreTravel && !memory.atSpot;
-            if (memory.atSpot || memory.onPoint || (PARKED_ROLES.has(memory.priority) && memory.atSpot !== false && !onTheWay)) return false;
+            // A far miner is parked at its remote source, not in its home room (waiting there for the
+            // remote to reopen, it held E32N39's Supply tile and the supplier could not push it off).
+            const awayFromWork = !!memory.destination && /^farMiner/.test(memory.priority || '') && blocker.room && blocker.room.name !== memory.destination;
+            if (memory.atSpot || memory.onPoint || (PARKED_ROLES.has(memory.priority) && memory.atSpot !== false && !onTheWay && !awayFromWork)) return false;
+            // Never swapped onto a tile in an armed hostile's reach (with the ticks it would be stuck there:
+            // combat.tactics.workerDanger): repairers were pushed out of safe work tiles into a quad's
+            // range by creeps coming the other way. Fighters see to themselves.
+            if (!FIGHTERS.has(memory.priority) && require('combat.tactics').unsafeFor(blocker, creep.pos.x, creep.pos.y)) return false;
             if (blocker.move(blocker.pos.getDirectionTo(creep.pos)) !== OK) return false;
             Traveler._pushed[blocker.name] = Game.time;
             return true;
@@ -886,6 +893,7 @@ Traveler._moved = Object.create(null);
 // Creeps working from a fixed tile: never pushed out of the way.
 const PARKED_ROLES = new Set(['supplier', 'supplierNearDeath', 'miner', 'minerNearDeath', 'mineralMiner',
     'mineralMinerNearDeath', 'farMiner', 'farMinerNearDeath']);
+const FIGHTERS = new Set(['defender', 'roomGuard', 'guardQuad', 'ranger', 'farGuard', 'PowerGuard']);   // pushBlocker: no danger check
 Traveler._structureMatrixCache = {};
 Traveler._edges = {};               // heap: room -> non-wall edge tiles (terrain never changes)
 Traveler._creepMatrixCache = {};

@@ -61,14 +61,16 @@ test('a deposit miner whose WORK parts are all disabled goes home for tower repa
     assert.equal(miner.memory.repairing, true);
     assert.deepEqual(plain(intents), [['travelTo', 'H']], 'leaves the deposit instead of failing to harvest');
 
-    // Home with a tower: waits by storage.
+    // Home with a tower: waits 4-8 tiles from the storage, clear of the core (combat.tactics.parkAtHome).
     intents.length = 0;
     const storage = { id: 'storage', pos: pos(25, 25, 'H') };
     const tower = { id: 'tower', structureType: g.STRUCTURE_TOWER, pos: pos(20, 20, 'H') };
     miner.room = { name: 'H', storage, find: type => type === g.FIND_MY_STRUCTURES ? [tower] : [] };
     miner.pos = pos(40, 25, 'H');
     farMining.run(miner);
-    assert.deepEqual(plain(intents), [['travelTo', 'storage']]);
+    assert.equal(intents.length, 1);
+    assert.equal(intents[0][0], 'travelTo');
+    assert.notEqual(intents[0][1], 'storage', 'not up against the storage (the Supply tile is beside it)');
 
     // Healed by the towers: back to work.
     intents.length = 0;

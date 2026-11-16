@@ -119,3 +119,32 @@ test('a harvester is parked at its source; a few energy carried does not send it
     r = harvest(false, 50, true);
     assert.deepEqual(r.moves, ['src', 'storage'], 'full and away: delivers');
 });
+
+
+test('a harvester standing on a storage site steps to another tile beside its source, so the storage can be built (E27N39)', () => {
+    const source = { id: 'src', pos: { x: 11, y: 10, findInRange: () => [] } };
+    const s = setup({ carry: 0 });
+    s.g.RoomPosition = function (x, y, roomName) { return { x, y, roomName }; };
+    s.creep.memory = { priority: 'harvester', homeRoom: 'R', sourceLocation: 'src', storageUnit: 'gone', onContainer: true };
+    s.creep.getActiveBodyparts = () => 1;
+    s.creep.pos.inRangeTo = () => true;
+    s.creep.transfer = () => s.g.ERR_NOT_IN_RANGE;
+    s.creep.room.getTerrain = () => ({ get: (x, y) => (x === 12 ? 1 : 0) });
+    const site = { id: 'storageSite', structureType: s.g.STRUCTURE_STORAGE, pos: { x: 10, y: 10 } };
+    s.creep.pos.lookFor = type => (type === s.g.LOOK_CONSTRUCTION_SITES ? [site] : []);
+    s.g.Game.getObjectById = id => (id === 'src' ? source : null);
+    const moves = [];
+    s.creep.travelTo = (t, o) => { moves.push([t.x, t.y, o && o.range]); return s.g.OK; };
+    s.creep.harvest = () => s.g.OK;
+    s.run();
+    assert.equal(moves.length, 1);
+    const [x, y, range] = moves[0];
+    assert.equal(range, 0);
+    assert.ok(Math.max(Math.abs(x - 11), Math.abs(y - 10)) === 1 && !(x === 10 && y === 10) && x !== 12, 'beside the source, off the site: ' + x + ',' + y);
+    assert.equal(s.creep.memory.storageUnit, undefined, 'its old container is gone');
+    // A road site underfoot is no reason to move.
+    site.structureType = s.g.STRUCTURE_ROAD;
+    moves.length = 0;
+    s.run();
+    assert.deepEqual(moves, []);
+});

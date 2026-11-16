@@ -184,10 +184,67 @@ test('a hostile that hopped out is still counted for 10 ticks', () => {
     // It steps over the border: the room looks empty.
     s.room.find = () => [];
     s.g.Game.time = 105;
-    const c2 = { name: 'r2', room: s.room, pos: at(19, 20), memory: {}, move: () => {}, repair: () => s.g.OK, travelTo: () => s.g.OK };
-    s.tactics.guardRepairs(c2);
-    assert.equal(c2.repair({ id: 'w', structureType: s.g.STRUCTURE_RAMPART, pos: at(21, 20) }), s.g.ERR_NOT_IN_RANGE, 'still in its reach');
+    s.g.RoomPosition = function (x, y, roomName) { return { x, y, roomName }; };
+    const stepped = [];
+    const c2 = { name: 'r2', room: s.room, pos: at(19, 20), memory: {}, move: d => stepped.push(d), repair: () => s.g.OK, travelTo: () => s.g.OK };
+    assert.equal(s.tactics.guardRepairs(c2), true, 'still in its reach: it steps out, and does nothing else');
+    assert.equal(stepped.length, 1);
     s.g.Game.time = 120;
     const c3 = { name: 'r3', room: s.room, pos: at(19, 20), memory: {}, repair: () => s.g.OK, travelTo: () => s.g.OK };
     assert.equal(s.tactics.guardRepairs(c3), false, 'gone 20 ticks: no guard');
+});
+
+test('a worker keeps clear of the reach plus the ticks it would be stuck on a tile: fatigue counts, roads help', () => {
+    const s = setup();                              // a ranger at 20,20
+    s.g.TERRAIN_MASK_SWAMP = 2;
+    s.room.getTerrain = () => ({ get: (x, y) => (y === 30 ? 2 : 0) });
+    const road = { structureType: s.g.STRUCTURE_ROAD, pos: at(25, 21) };
+    const find = s.room.find;
+    s.room.find = type => (type === s.g.FIND_STRUCTURES ? [road] : find(type));
+    // A loaded repairer: WORK, CARRY (full), MOVE. 2 parts weigh, 1 MOVE: 2 ticks a plain step, 1 on a road.
+    const creep = { name: 'rep', room: s.room, pos: at(30, 30), fatigue: 0, memory: {},
+        store: { getUsedCapacity: () => 50 }, body: [{ type: s.g.WORK, hits: 100 }, { type: s.g.CARRY, hits: 100 }, { type: s.g.MOVE, hits: 100 }] };
+    const danger = s.tactics.workerDanger(creep);
+    const has = (x, y) => danger.has(x * 50 + y);
+    assert.ok(has(24, 20), '4 off: the ranger steps in and shoots before it can react');
+    assert.ok(has(25, 20), '5 off on plain: stuck 2 ticks after the step');
+    assert.ok(!has(26, 20), '6 off on plain: clear');
+    assert.ok(!has(25, 21), '5 off on a road: stuck 1 tick');
+    assert.ok(has(20, 30), 'swamp, 10 off: stuck 10 ticks there');
+    // Its own tile: only its fatigue now counts.
+    creep.pos = at(24, 24);
+    s.g.Game.time++;
+
+    const still = s.tactics.workerDanger(creep);
+    assert.ok(still.has(24 * 50 + 24), '4 off, standing: in reach next tick');
+    creep.pos = at(25, 25);
+    s.g.Game.time++;
+    assert.ok(!s.tactics.workerDanger(creep).has(25 * 50 + 25), '5 off, standing still with no fatigue: clear');
+    creep.fatigue = 4;
+    s.g.Game.time++;
+    assert.ok(s.tactics.workerDanger(creep).has(25 * 50 + 25), 'still fatigued (2 more ticks): not clear');
+});
+
+
+test('closing in never steps back into danger: it stops short of their reach, and goes round a swamp it would be held on (E38N35)', () => {
+    const s = setup({ hostiles: [{ x: 30, y: 20 }] });   // a ranger, full speed
+    s.g.TERRAIN_MASK_WALL = 1; s.g.TERRAIN_MASK_SWAMP = 2;
+    s.room.getTerrain = () => ({ get: (x, y) => (x === 22 && y === 20 ? 2 : 0) });
+    s.g.Game.map.describeExits = () => ({});
+    const body = [{ type: s.g.RANGED_ATTACK, hits: 100 }, { type: s.g.MOVE, hits: 100 }];
+    const target = s.room.find(s.g.FIND_HOSTILE_CREEPS)[0];
+    const run = (x, y) => {
+        s.g.Game.time++;
+        s.moves.length = 0;
+        const creep = { name: 'hz' + x, room: s.room, body, fatigue: 0, pos: Object.assign(at(x, y), { getRangeTo: o => Math.max(Math.abs((o.pos || o).x - x), Math.abs((o.pos || o).y - y)) }),
+            move: d => s.moves.push(d), travelTo: () => s.moves.push('travel') };
+        assert.equal(s.tactics.safeApproach(creep, target, 3), true);
+        return s.moves.slice();
+    };
+    // 21,20: straight on is the swamp (held 5 ticks there, in reach by then): a diagonal instead.
+    const step = run(21, 20);
+    assert.equal(step.length, 1);
+    assert.ok(step[0] === 2 || step[0] === 4, 'round the swamp, not onto it: ' + step);
+    // 24,20: every step closer is in their reach next tick: it holds.
+    assert.deepEqual(run(24, 20), [], 'holds short of their reach');
 });

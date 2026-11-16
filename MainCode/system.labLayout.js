@@ -142,7 +142,9 @@ function reacting(roomName) {
         const lab = labs[i];
         if (require('system.guardBoosts').assignment(roomName, lab.id)) continue;
         const mineral = boostMineral(roomName, i);
-        if (mineral === job.p) continue;      // it holds the product as its boost already
+        // A boost the reaction itself makes (XKHO2 from X + KHO2) is no exception: unwanted, the lab reacts.
+        // It used to be kept out as "holding the product as its boost"; with boost labs emptied unless
+        // wanted (creep.labWorker labView) it then did nothing at all (shard2 E22N19).
         if (boostWanted(room, mineral)) { hold[lab.id] = Game.time + FLEX_HOLD; continue; }
         if (hold[lab.id] > Game.time) continue;
         delete hold[lab.id];
@@ -185,7 +187,9 @@ function operateTargets(roomName) {
 // keep working and come back for it rather than give up on boosting.
 function boostPending(room, mineral, amount) {
     const labs = labsOf(room.name);
-    for (const i of flexIndices(room.name, labs)) {
+    // Every boost lab (they are all loaded on demand now: creep.labWorker labView).
+    for (const i of [0, 1, 2]) {
+        if (!labs[i]) continue;
         if (boostMineral(room.name, i) !== mineral || reacting(room.name).has(i)) continue;
         const lab = labs[i];
         if (!(lab.mineralType === mineral && lab.mineralAmount >= amount)) return true;

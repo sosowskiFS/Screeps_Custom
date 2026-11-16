@@ -68,6 +68,34 @@ module.exports = {
             return;
         }
         if (servicePowerSpawn(creep)) return;
+        // A lab worker on loan with the spawns and extensions full: nothing here for it. Put any load
+        // away and go back to the labs. It used to top itself up and wait by the spawn, full, as a
+        // distributor for good while its labs went without.
+        if (creep.memory.previousPriority == 'labWorker' && creep.room.energyAvailable >= creep.room.energyCapacityAvailable) {
+            const carried = Object.keys(creep.store).find(r => creep.store[r] > 0);
+            if (!carried) {
+                creep.memory.priority = 'labWorker';
+                return;
+            }
+            const home = [creep.room.storage, creep.room.terminal].find(s => s && s.store.getFreeCapacity(carried) > 0);
+            if (home && creep.transfer(home, carried) === ERR_NOT_IN_RANGE) creep.travelTo(home, { maxRooms: 1 });
+            else if (!home) creep.memory.priority = 'labWorker';
+            return;
+        }
+        // A terminal or factory being emptied to move (base.migrate): its energy to the storage, with
+        // the spawns and extensions full. The lab worker carries its goods.
+        if (creep.room.energyAvailable >= creep.room.energyCapacityAvailable && creep.room.storage) {
+            const evac = require('base.migrate').evacuationEnergy(creep.room);
+            if (evac) {
+                const carried = Object.keys(creep.store).find(r => creep.store[r] > 0);
+                if (carried) {
+                    if (creep.transfer(creep.room.storage, carried) === ERR_NOT_IN_RANGE) creep.travelTo(creep.room.storage, { maxRooms: 1 });
+                } else if (creep.withdraw(evac, RESOURCE_ENERGY) === ERR_NOT_IN_RANGE) {
+                    creep.travelTo(evac, { maxRooms: 1 });
+                }
+                return;
+            }
+        }
 
         if (_.sum(creep.carry) <= 0) {
             if (creep.memory.previousPriority == 'labWorker' && creep.memory.hasDistributed) {

@@ -274,7 +274,8 @@ test('what blocks a tower tile outranks labs; what moves at once goes before wha
 });
 
 test('a rank short of energy holds the lower ones; a rank stuck for another reason does not', () => {
-    let { migrate, s } = coreCase({ energy: 20000 });
+    // The tower on the Supply tile needs only its rebuild (5,000): it walls the supplier off.
+    let { migrate, s } = coreCase({ energy: 4000 });
     assert.equal(migrate.chooseStep(s), null, 'saving for the tower: no lab spending');
     ({ migrate, s } = coreCase());
     s.built = s.built.filter(b => !['t1', 't2'].includes(b.id));   // one tower: never below 2... none may move

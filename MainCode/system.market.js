@@ -276,7 +276,7 @@ function sellPixels() {
 function sellCompounds() {
     const stock = labPlanner.empireStock();
     const budget = raiseBudget();
-    for (const resource of labPlanner.SELLABLE) {
+    for (const resource of labPlanner.sellable()) {
         const guards = require('system.guardBoosts');
         const surplus = labPlanner.surplus(resource, stock);
         let sellable = surplus;
@@ -343,7 +343,8 @@ function sellTradeGoods() {
         const t = room.controller && room.controller.my && room.terminal;
         if (!t || t.cooldown) continue;
         for (const resource in t.store) {
-            const amount = t.store[resource] || 0;
+            // Ops only above the operator's bank (system.mineralBudget.spareOps).
+            const amount = resource === RESOURCE_OPS ? Math.min(t.store[resource] || 0, budget.spareOps(room)) : t.store[resource] || 0;
             if (amount < TRADE_MIN || !(budget.tradeGood(resource) || resource === RESOURCE_OPS)) continue;
             const ref = referencePrice(resource);
             const floor = ref ? ref * TRADE_FLOOR : 0;

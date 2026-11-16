@@ -44,6 +44,7 @@ var creep_workV2 = {
                 }
                 let mineTarget = undefined;
                 let thisUnit = undefined;
+                if (offSite(creep)) break;
 
                 if (creep.memory.sourceLocation) {
                     mineTarget = Game.getObjectById(creep.memory.sourceLocation);
@@ -117,8 +118,12 @@ var creep_workV2 = {
                                 }
                             } else if (!sites.length) {
                                 //Create new container
-                                if (creep.pos.isNearTo(mineTarget)) {
+                                // Not on a tile the base plan holds for something else (base.builder would
+                                // take it down again: E27N39's container stood where its storage goes).
+                                if (creep.pos.isNearTo(mineTarget) && !plannedOther(creep.room, creep.pos.x, creep.pos.y)) {
                                     creep.room.createConstructionSite(creep.pos.x, creep.pos.y, STRUCTURE_CONTAINER);
+                                } else if (creep.pos.isNearTo(mineTarget)) {
+                                    offSite(creep, true);
                                 }
                             }
                         }
@@ -739,4 +744,43 @@ creep_workV2.findEnergy = findEnergy;
 creep_workV2.downgradeFloor = downgradeFloor;
 creep_workV2.bootstrapping = bootstrapping;
 creep_workV2.bootstrapHarvester = bootstrapHarvester;
+
+// A harvester standing on a site for a structure creeps cannot stand on (the storage planned beside its
+// source, where its container stood): build() fails while anyone is on it, so it steps to another tile
+// beside its source. planned: it is on a tile the plan holds for another structure (no site yet), and goes
+// to one beside its source the plan leaves free, to put its container there. True when it moved.
+const WALKABLE_SITES = () => new Set([STRUCTURE_ROAD, STRUCTURE_CONTAINER, STRUCTURE_RAMPART]);
+// Is this tile planned for a structure other than a container (base.builder plan)?
+function plannedOther(room, x, y) {
+    const plan = require('base.builder').planOf(room.name);
+    if (!plan || !plan.structures) return false;
+    const t = x * 50 + y;
+    for (const kind in plan.structures) if (kind !== 'container' && (plan.structures[kind] || []).includes(t)) return true;
+    return false;
+}
+function offSite(creep, planned) {
+    if (typeof creep.pos.lookFor !== 'function') return false;
+    const site = creep.pos.lookFor(LOOK_CONSTRUCTION_SITES)[0];
+    if (!planned && (!site || WALKABLE_SITES().has(site.structureType))) return false;
+    const source = creep.memory.sourceLocation && Game.getObjectById(creep.memory.sourceLocation);
+    const terrain = creep.room.getTerrain();
+    const taken = new Set(runtimeCache.find(creep.room, FIND_STRUCTURES)
+        .filter(s => !WALKABLE_SITES().has(s.structureType)).map(s => s.pos.x * 50 + s.pos.y));
+    for (const c of runtimeCache.find(creep.room, FIND_CREEPS)) taken.add(c.pos.x * 50 + c.pos.y);
+    for (const s of runtimeCache.find(creep.room, FIND_CONSTRUCTION_SITES)) if (!WALKABLE_SITES().has(s.structureType)) taken.add(s.pos.x * 50 + s.pos.y);
+    const centre = source ? source.pos : creep.pos;
+    let best = null, bestRange = Infinity;
+    for (let dx = -1; dx <= 1; dx++) for (let dy = -1; dy <= 1; dy++) {
+        const x = centre.x + dx, y = centre.y + dy;
+        if ((!dx && !dy) || (x === creep.pos.x && y === creep.pos.y) || (planned && plannedOther(creep.room, x, y)) || x < 1 || y < 1 || x > 48 || y > 48 || terrain.get(x, y) & TERRAIN_MASK_WALL || taken.has(x * 50 + y)) continue;
+        const r = Math.max(Math.abs(x - creep.pos.x), Math.abs(y - creep.pos.y));
+        if (r < bestRange) { best = { x, y }; bestRange = r; }
+    }
+    if (!best) return false;
+    creep.travelTo(new RoomPosition(best.x, best.y, creep.room.name), { range: 0, maxRooms: 1 });
+    delete creep.memory.storageUnit;
+    delete creep.memory.onContainer;
+    return true;
+}
+
 module.exports = creep_workV2;

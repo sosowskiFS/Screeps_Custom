@@ -157,8 +157,9 @@ module.exports = {
                                 } else if (stored >= logistics.TERMINAL_FIRST_BELOW) {
                                     targetEnergy = require('system.siegeWatch').terminalEnergyGoal(creep.room);
                                 }
-                                if (getStorageTarget(creep) === terminalTarget || logistics.reverses(creep.room, creep.room.storage, terminalTarget)) {
-                                    targetEnergy = 0;
+                                if (getStorageTarget(creep) === terminalTarget || logistics.reverses(creep.room, creep.room.storage, terminalTarget) ||
+                                    require('base.migrate').evacuating(terminalTarget)) {
+                                    targetEnergy = 0;   // not into a terminal being emptied to move
                                 }
                                 if (terminalTarget.store[RESOURCE_ENERGY] < targetEnergy && terminalTarget.store.getFreeCapacity() > 5000) {
                                     creep.memory.structureTarget = terminalTarget.id;
@@ -179,7 +180,8 @@ module.exports = {
                                 if (Memory.factoryList[creep.room.name]) {
                                     factoryTarget = Game.getObjectById(Memory.factoryList[creep.room.name][0]);
                                 }
-                                if (factoryTarget && factoryTarget.store[RESOURCE_ENERGY] < 10000 && factoryTarget.store.getFreeCapacity() >= creep.store[RESOURCE_ENERGY]) {
+                                if (factoryTarget && factoryTarget.store[RESOURCE_ENERGY] < 10000 && factoryTarget.store.getFreeCapacity() >= creep.store[RESOURCE_ENERGY] &&
+                                    !require('base.migrate').evacuating(factoryTarget)) {
                                     creep.memory.structureTarget = Memory.factoryList[creep.room.name][0];
                                     if (creep.transfer(factoryTarget, RESOURCE_ENERGY) == ERR_NOT_IN_RANGE) {
                                         creep.travelTo(factoryTarget, {

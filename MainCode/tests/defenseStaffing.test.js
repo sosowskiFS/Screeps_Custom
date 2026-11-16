@@ -100,3 +100,34 @@ test('ranged boosts: none while defenders and towers already beat the healing; j
     ours = [defender('da', 25, parts > 25 ? 25 : parts), defender('db', 25, Math.max(0, parts - 25))];
     assert.equal(short(), 0, 'once those parts are boosted: no more');
 });
+
+test('the ring standing with roads on its swamp tiles: defenders built for roads, 2 ranged a MOVE', () => {
+    const { h } = setup();
+    const s5 = h.load('spawn.BuildCreeps5');
+    const room = { name: 'R', controller: { my: true, level: 8 }, find: () => [] };
+    let ready = true;
+    s5.ringRoadsReady = () => ready;
+    const count = b => [b.filter(p => p === 'ranged_attack').length, b.filter(p => p === 'move').length];
+    assert.deepEqual(count(s5.buildOptimalDefender(12900, room)), [33, 17], 'RCL8: 50 parts, full speed on roads');
+    assert.deepEqual(count(s5.buildOptimalDefender(5600, room)), [32, 16], 'RCL7: 5,600 energy');
+    ready = false;
+    assert.deepEqual(count(s5.buildOptimalDefender(12900, room)), [25, 25], 'no ring roads: full speed anywhere');
+});
+
+test('ring roads are ready only when the ring holds and every swamp tile on it has its road', () => {
+    const { h, g } = setup();
+    const s5 = h.load('spawn.BuildCreeps5');
+    const builder = h.load('base.builder');
+    const roads = [{ structureType: g.STRUCTURE_ROAD, pos: { x: 10, y: 10 } }];
+    const room = { name: 'R', controller: { my: true, level: 8 }, find: type => (type === g.FIND_STRUCTURES ? roads : []) };
+    builder.planOf = () => ({});
+    let holds = true;
+    builder.ringHolds = () => holds;
+    builder.ringSwampRoads = () => [10 * 50 + 10, 11 * 50 + 10];
+    assert.equal(s5.ringRoadsReady(room), false, 'a swamp tile without its road');
+    roads.push({ structureType: g.STRUCTURE_ROAD, pos: { x: 11, y: 10 } });
+    g.Game.time++;
+    assert.equal(s5.ringRoadsReady(room), true);
+    holds = false;
+    assert.equal(s5.ringRoadsReady(room), false, 'the ring not standing');
+});

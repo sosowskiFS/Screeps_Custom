@@ -958,3 +958,41 @@ test('below RCL8: structures inside the ring that ranged attackers outside it re
     // 12,20 and 12,13: 3 from the outside (x 9). 14,20: 5 from it. 5,5: outside the ring. The road: bare.
     assert.deepEqual(plain(builder.ringCover(room, plan, plan.ring)), [tile(12, 20), tile(12, 13)].sort((a, b) => a - b));
 });
+
+test('a container on a tile planned for something else is taken down (E27N39: the storage tile); planned containers and adopted layouts keep theirs', () => {
+    const { harness } = require('./harness');
+    const h = harness(), g = h.context;
+    h.load('runtime.memory').ensureInitialized();
+    g.Game.time = 500;
+    g.console = { log() {} };
+    const destroyed = [];
+    const container = { id: 'c', structureType: g.STRUCTURE_CONTAINER, pos: { x: 5, y: 26 }, destroy: () => { destroyed.push('c'); return g.OK; } };
+    const room = { name: 'E27N39', find: type => (type === g.FIND_STRUCTURES ? [container] : []) };
+    const builder = h.load('base.builder');
+    const tile = 5 * 50 + 26;
+    assert.equal(builder.clearContainer(room, { mode: 'adopt', structures: {} }, tile, false), false, 'adopted: kept');
+    assert.equal(builder.clearContainer(room, { mode: 'fresh', structures: { container: [tile] } }, tile, false), false, 'planned there');
+    assert.equal(builder.clearContainer(room, { mode: 'fresh', structures: {} }, tile, true), false, 'not under attack');
+    assert.deepEqual(destroyed, []);
+    assert.equal(builder.clearContainer(room, { mode: 'fresh', structures: { storage: [tile] } }, tile, false), true);
+    assert.deepEqual(destroyed, ['c']);
+});
+
+
+test('a miner work tile walled in by the plan is found, with the extensions beside it that could make way (E19N59)', () => {
+    const { harness, plain } = require('./harness');
+    const h = harness();
+    const builder = h.load('base.builder');
+    const I = (x, y) => x * 50 + y;
+    // 40,44: tower, link, extension, storage, extension, terminal, extension and the source round it.
+    const plan = { flags: { Supply: I(38, 43), storageMiner: I(40, 44) }, structures: {
+        tower: [I(39, 43)], link: [I(40, 43)], extension: [I(41, 43), I(41, 44), I(40, 45)], storage: [I(39, 44)], terminal: [I(39, 45)] } };
+    const fixed = new Set([I(41, 45)]);
+    const found = builder.sealedWorkTiles(plan, () => false, fixed);
+    assert.equal(found.length, 1);
+    assert.equal(found[0].name, 'storageMiner');
+    assert.deepEqual(plain(found[0].freeable).sort((a, b) => a - b), [I(40, 45), I(41, 43), I(41, 44)]);
+    // One neighbour left free: fine. The Supply tile (walled in on purpose) is never checked.
+    plan.structures.extension = [I(41, 43), I(40, 45)];
+    assert.deepEqual(plain(builder.sealedWorkTiles(plan, () => false, fixed)), []);
+});

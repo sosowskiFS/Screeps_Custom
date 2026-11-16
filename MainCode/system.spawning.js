@@ -203,6 +203,16 @@ function processSpecialSpawnCommands(spawn, thisRoom, energyIndex, spawnRoleCach
         return;
     }
 
+    // A harasser for a remote another player took from this room (system.harass): one at a time, rarely.
+    const harass = require('system.harass');
+    const ho = harass.spawnOrder(roomName);
+    if (ho && !isSpawnBusy(spawn) && spawn.spawnCreep(ho.body, ho.name, { memory: ho.memory }) === OK) {
+        harass.spawned(ho.room);
+        global.setSpawnBusy(spawn);
+        console.log('[harass] ' + roomName + ': harasser for ' + ho.room);
+        return;
+    }
+
     // shardX settling (system.shardX): scouts, claimers and helpers sent through the portal. Ahead
     // of this room's own expansion support: the shardX foothold comes first.
     const xOrder = shardX.spawnOrder(roomName);

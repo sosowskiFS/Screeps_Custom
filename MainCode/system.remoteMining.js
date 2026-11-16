@@ -248,6 +248,7 @@ function interestRooms() {
         for (const entry of Memory.remotePlan[home].list) rooms.add(entry.r);
     }
     for (const roomName in Memory.remoteStatus || {}) rooms.add(roomName);
+    for (const roomName in Memory.remoteLost || {}) rooms.add(roomName);   // remotes taken from us (system.harass)
     interest = { tick: Game.time, rooms };
     return rooms;
 }
@@ -469,11 +470,34 @@ function rescoutAge(record) {
     if (record.r && record.r !== ME && record.r !== 'Invader') return RESCOUT_RESERVED;
     return INTEL_STALE;
 }
+// Rooms on the way from one room to another (Game.map.findRoute, through open rooms), or Infinity with
+// none. Cached in heap. A nearby room can be far round: shardX E32N46 is one room north of E32N45 and
+// 7 rooms away by road (the two share no open edge); a scout sent there ran into E32N45's north wall
+// on a partial path and re-planned it every tick.
+const SCOUT_ROUTE_MAX = REMOTE_RANGE + 2;   // a remote further round than this is never worth mining
+const ROUTE_TTL = 20000;
+const routeLengths = Object.create(null);
+function routeLength(from, to) {
+    if (from === to) return 0;
+    const key = from + '|' + to;
+    const hit = routeLengths[key];
+    if (hit && Game.time - hit.t < ROUTE_TTL) return hit.n;
+    let n = Infinity;
+    if (Game.map && typeof Game.map.findRoute === 'function') {
+        const status = require('room.status');
+        const route = Game.map.findRoute(from, to, { routeCallback: room => (status.open(room) ? 1 : Infinity) });
+        if (Array.isArray(route)) n = route.length;
+    } else n = Game.map.getRoomLinearDistance(from, to);
+    routeLengths[key] = { t: Game.time, n };
+    return n;
+}
+
 function scoutTargets(homeName) {
     const intel = Memory.remoteIntel || {};
     const targets = [];
     for (const roomName of nearbyRooms(homeName)) {
         if (!require('room.status').open(roomName)) continue;   // closed rooms cannot be entered
+        if (routeLength(homeName, roomName) > SCOUT_ROUTE_MAX) continue;   // too far round to mine (or no way at all)
         const record = intel[roomName];
         if (!record || Game.time - record.t >= rescoutAge(record) || needsProbe(roomName)) targets.push(roomName);
     }
@@ -510,7 +534,9 @@ function run() {
 
     for (const roomName of interestRooms()) {
         const room = Game.rooms[roomName];
-        if (room) inspectRoom(room);
+        if (!room) continue;
+        inspectRoom(room);
+        require('system.harass').observe(room);   // taken by another player: harassed (system.harass)
     }
 
     // Retire the flags this system used to place, for every home (also homes not mining now, so
@@ -547,7 +573,7 @@ function run() {
     }
 }
 
-module.exports = { expireStrikes, clearQuietAttacks,
+module.exports = { routeLength, SCOUT_ROUTE_MAX, expireStrikes, clearQuietAttacks,
     run, recordIntel, noteIncident, isDisabled, reachable, cutOff, needsProbe, needsScout, scoutTargets, observeRequest,
     planHome, applyPlan, roundTrip, muleCapacity, inspectRoom, tripFor, SOURCE_RATE, nodes, target, nodeRef, guardRef, rescoutAge,
     haul, haulFor, netGain, worthMining,

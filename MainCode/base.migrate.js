@@ -90,6 +90,7 @@ function chooseStep(s) {
     const mustBeClear = new Set(s.plan.paths || []);
     for (const name in s.plan.flags || {}) mustBeClear.add(s.plan.flags[name]);
     for (const tile of s.plan.lane || []) mustBeClear.add(tile);
+    const lane = new Set(s.plan.lane || []);
     const solid = new Map();
     const counts = {};
     for (const b of s.built) {
@@ -109,7 +110,7 @@ function chooseStep(s) {
     misplaced.sort((a, b) => (isBlocker(b) - isBlocker(a)) || MOVABLE.indexOf(a.kind) - MOVABLE.indexOf(b.kind));
     const rank = ranker(s);
     const list = s.holdLabs ? misplaced.filter(b => !isLabWork(b, planned)) : misplaced;
-    const needsEmptying = b => EVACUATE.has(b.kind) && (b.used || 0) > evacuatedBelow(b.kind);
+    const needsEmptying = b => EVACUATE.has(b.kind) && ((b.used || 0) > evacuatedBelow(b.kind) || (b.kind !== 'lab' && (b.energy || 0) > EVACUATED_ENERGY));
     for (let r = RANK_TOWER; r <= RANK_REST; r++) {
         // What moves at once before what has to be emptied first: one step at a time per room.
         const tier = list.filter(b => rank(b) === r).sort((a, b) => needsEmptying(a) - needsEmptying(b));
@@ -117,18 +118,24 @@ function chooseStep(s) {
         for (const b of tier) {
             const kind = b.kind;
             if (kind === 'container') return { id: b.id, kind, tile: b.tile, evacuate: false };
-            const floor = r <= RANK_SPAWN ? COST[kind] + 30000 : r === RANK_LAB && kind === 'lab' ? LAB_FLOOR : COST[kind] * 2 + 30000;
+            // On the lane past the core or the Supply tile: the room's own creeps are walled off by it, and
+            // it starves (shard2 E39N37: a tower on its lane, 15k stored, the floor 35k, haulers walking 90
+            // tiles round the room). Taking it down costs nothing; only its rebuild has to be paid.
+            const access = isBlocker(b) && (lane.has(b.tile) || b.tile === (s.plan.flags || {}).Supply);
+            const floor = access ? COST[kind] : r <= RANK_SPAWN ? COST[kind] + 30000 : r === RANK_LAB && kind === 'lab' ? LAB_FLOOR : COST[kind] * 2 + 30000;
             if (s.energy < floor) { short = true; continue; }
             if (IMPORTANT.has(kind) && s.roomSites > 0 && r > RANK_SPAWN) continue;
             if (kind === 'spawn' && (counts.spawn || 0) < 2) continue;
             if (kind === 'spawn' && b.spawning) { short = r <= RANK_SPAWN || short; continue; }
             if (kind === 'tower' && (counts.tower || 0) - 1 < MIN_TOWERS_LEFT) continue;
             if (kind === 'powerSpawn' && s.operatorTtl !== undefined && s.operatorTtl < OPERATOR_TTL) continue;
-            if ((kind === 'terminal' || kind === 'factory') && s.storageFree < (b.used || 0) + 50000) continue;
+            if ((kind === 'terminal' || kind === 'factory') && s.storageFree < (b.used || 0) + (b.energy || 0) + 50000) continue;
             const hasDestination = freeTileFor(kind);
-            // A tower on the Supply tile goes even with no tile to go to: the others are unfed until it does.
-            const onSupply = kind === 'tower' && b.tile === (s.plan.flags || {}).Supply;
-            if (!hasDestination && !(isBlocker(b) && (EXPENDABLE.has(kind) || onSupply) && (counts[kind] || 0) >= 2)) continue;
+            // A tower on the Supply tile or the lane goes even with no tile to go to: the others are unfed,
+            // or the base cut in two, until it does (E39N37's lane tower: its planned tile held the terminal,
+            // which waits for 130k). A spawn there too, never the last (above).
+            const accessGoes = access && (kind === 'tower' || kind === 'spawn');
+            if (!hasDestination && !(isBlocker(b) && (EXPENDABLE.has(kind) || accessGoes) && (counts[kind] || 0) >= 2)) continue;
             // No free tile yet: it comes back once something else moves, so nothing waits for it.
             const step = { id: b.id, kind, tile: b.tile, evacuate: needsEmptying(b) };
             if (!hasDestination) step.noWait = true;
@@ -159,14 +166,17 @@ function ranker(s) {
 }
 
 // Is something more urgent than this step out of place?
+// Only by a step that could actually be taken now (chooseStep): a more urgent structure that cannot move
+// yet (no free tile for it, energy short, the room's sites first) leaves this step alone. Any of those used
+// to call a terminal or factory step off within 10 ticks, and the next pass, finding the urgent one still
+// stuck, picked the terminal again: "moving terminal ... (emptying it first)" then "something more urgent
+// first" in a loop, in several rooms, with nothing emptied (shard1 E24N58's factory).
 function outranked(step, state) {
     const rank = ranker(state);
     const own = rank(step);
     if (own === RANK_TOWER) return false;
-    const planned = new Map();
-    for (const kind in state.plan.structures) for (const tile of state.plan.structures[kind]) planned.set(tile, kind);
-    return state.built.some(b => MOVABLE.includes(b.kind) && planned.get(b.tile) !== b.kind && rank(b) < own &&
-        !(state.holdLabs && isLabWork(b, planned)));
+    const pick = chooseStep(Object.assign({}, state));
+    return !!pick && pick.id !== step.id && rank(pick) < own;
 }
 
 // ---------------------------------------------------------------- game side
@@ -177,13 +187,26 @@ function memoryFor(roomName) {
 }
 
 const tileOf = pos => pos.x * 50 + pos.y;
-// A lab's store has no total (getUsedCapacity() is null, and its labs were destroyed with what they
-// held); its minerals are what matters, the energy goes with the ruin.
+// What a structure holds besides energy (a lab's store has no total either). Goods are what an
+// evacuation is for; energy is counted apart (evacuated).
 const used = obj => {
     if (!obj || !obj.store) return 0;
-    if (obj.structureType === STRUCTURE_LAB) return Object.keys(obj.store).reduce((n, res) => n + (res === RESOURCE_ENERGY ? 0 : obj.store[res] || 0), 0);
-    return obj.store.getUsedCapacity ? obj.store.getUsedCapacity() : 0;
+    const total = obj.store.getUsedCapacity ? obj.store.getUsedCapacity() : null;   // null for a lab
+    if (typeof total === 'number') return Math.max(0, total - (obj.store[RESOURCE_ENERGY] || 0));
+    return Object.keys(obj.store).reduce((n, res) => n + (res === RESOURCE_ENERGY || typeof obj.store[res] !== 'number' ? 0 : obj.store[res]), 0);
 };
+// Emptied enough to destroy: goods under EVACUATED, and energy under EVACUATED_ENERGY (a lab's 2,000
+// goes with the ruin). Everything together under 3,000 was never reached by a terminal: mules keep
+// one at 60k energy, so shard2's terminals were emptied for 3,000 ticks, given up, and picked again
+// 2,000 later, over and over, and their lab workers did nothing else meanwhile (E27N43's reaction
+// sat without a reagent and its labs full of old boosts). Energy is the distributors' to drain, and
+// nothing refills a structure being emptied (evacuating).
+const EVACUATED_ENERGY = 5000;
+function evacuated(target, kind) {
+    if (!target || !target.store) return true;
+    if (used(target) > evacuatedBelow(kind)) return false;
+    return kind === 'lab' || (target.store[RESOURCE_ENERGY] || 0) <= EVACUATED_ENERGY;
+}
 
 function operatorTtl(room) {
     for (const name in Game.powerCreeps) {
@@ -200,7 +223,7 @@ function gather(room, plan, kindOf) {
         if (!kind && structure.structureType !== STRUCTURE_ROAD && structure.structureType !== STRUCTURE_RAMPART) continue;
         if (kind && kind !== 'container' && !structure.my) continue;
         built.push({ id: structure.id, kind: kind || (structure.structureType === STRUCTURE_ROAD ? 'road' : 'rampart'),
-            tile: tileOf(structure.pos), used: used(structure), spawning: !!structure.spawning });
+            tile: tileOf(structure.pos), used: used(structure), energy: (structure.store && structure.store[RESOURCE_ENERGY]) || 0, spawning: !!structure.spawning });
     }
     const siteTiles = new Set();
     let roomSites = 0;
@@ -277,10 +300,14 @@ function progress(room, mem, kindOf, rebuildNow) {
     const step = mem.step;
     const target = Game.getObjectById(step.id);
     if (step.phase === 'evacuate') {
-        if (target && used(target) > evacuatedBelow(step.kind)) {
+        if (target && !evacuated(target, step.kind)) {
+            // The timeout runs from the last time it held less: a terminal's energy drains for longer
+            // than EVACUATE_TIMEOUT, and giving up let the mules fill it again before the next try.
+            const left = used(target) + (target.store[RESOURCE_ENERGY] || 0);
+            if (step.left === undefined || left < step.left) { step.left = left; step.moved = Game.time; }
             if (step.kind === 'lab' && Game.time - step.t > LAB_EVACUATE_TIMEOUT) {
                 // Fall through to the destroy: a lab's rest is not worth holding the move up.
-            } else if (Game.time - step.t <= EVACUATE_TIMEOUT) {
+            } else if (Game.time - (step.moved || step.t) <= EVACUATE_TIMEOUT) {
                 return;
             } else {
                 console.log(`[migrate] ${room.name}: gave up emptying ${step.kind} at ${(step.tile / 50) | 0},${step.tile % 50}`);
@@ -324,7 +351,7 @@ function runRoom(room, plan, kindOf, rebuildNow, canPlace, options = {}) {
     const mem = memoryFor(room.name);
     if (mem.step && mem.step.phase !== 'destroy' && Game.time % 10 === 0) {
         const state = gather(room, plan, kindOf);
-        Object.assign(state, { labsFirst: options.labsFirst, holdLabs: options.holdLabs, behind: options.behind });
+        Object.assign(state, { labsFirst: options.labsFirst, holdLabs: options.holdLabs, behind: options.behind, canPlace });
         if (outranked(mem.step, state)) {
             console.log('[migrate] ' + room.name + ': something more urgent first; ' + mem.step.kind + ' waits');
             delete mem.step;
@@ -365,5 +392,15 @@ function evacuationTarget(roomName) {
     const mem = Memory.baseMigrate && Memory.baseMigrate[roomName];
     return mem && mem.step && mem.step.phase === 'evacuate' ? mem.step.id : undefined;
 }
+// Is this structure being emptied to move? Then nothing puts anything into it.
+function evacuating(structure) {
+    return !!structure && !!structure.room && evacuationTarget(structure.room.name) === structure.id;
+}
+// The structure being emptied while it still holds energy past EVACUATED_ENERGY (for the distributors).
+function evacuationEnergy(room) {
+    const id = evacuationTarget(room.name);
+    const target = id && Game.getObjectById(id);
+    return target && target.structureType !== STRUCTURE_LAB && (target.store[RESOURCE_ENERGY] || 0) > 0 ? target : null;
+}
 
-module.exports = { chooseStep, runRoom, evacuationTarget, ranker, outranked, progress, moveFlags, COST, MOVABLE };
+module.exports = { chooseStep, runRoom, evacuationTarget, evacuating, evacuationEnergy, evacuated, EVACUATED_ENERGY, ranker, outranked, progress, moveFlags, COST, MOVABLE };

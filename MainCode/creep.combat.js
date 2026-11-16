@@ -438,9 +438,50 @@ function rampartKeys(room) {
     if (!state || !state[room.name]) rampartPosts(room);
     return runtimeCache.current().rampartPosts[room.name].keys;
 }
-// An open tile a defender can stand on to fire from: nobody can hit it, or it can tank it.
-function tankable(creep, hit) {
-    return !hit || (creep.hits > 0 && hit * TANK_TICKS <= creep.hits * TANK_SHARE);
+// An open tile a defender can stand on to fire from: nobody can hit it, or it can tank it for as long as
+// it is out there (exposedTicks: given the tile, its fatigue counts).
+function tankable(creep, hit, room, x, y) {
+    const ticks = room ? exposedTicks(creep, room, x, y) : TANK_TICKS;
+    return !hit || (creep.hits > 0 && hit * ticks <= creep.hits * TANK_SHARE);
+}
+
+// Ticks a creep stepping onto this tile is in the open there: until the fatigue from the step is gone
+// (the terrain's cost times its weight, less its MOVE power a tick), and one of margin. A full-speed
+// defender is out TANK_TICKS on any tile. One built for roads (2 parts a MOVE, spawn.BuildCreeps5) is
+// out 3 on plain and 11 on swamp, where enemies in reach keep it under fire the whole time.
+const TERRAIN_COST = { road: 1, plain: 2, swamp: 10 };
+function exposedTicks(creep, room, x, y) {
+    const { weight, power } = movement(creep);
+    let cost = TERRAIN_COST.plain;
+    if (roadKeys(room).has(x * 50 + y)) cost = TERRAIN_COST.road;
+    else {
+        const terrain = typeof Game !== 'undefined' && Game.map && Game.map.getRoomTerrain ? Game.map.getRoomTerrain(room.name) : null;
+        if (terrain && terrain.get(x, y) === TERRAIN_MASK_SWAMP) cost = TERRAIN_COST.swamp;
+    }
+    const stay = power > 0 ? Math.max(1, Math.ceil(cost * weight / power)) : 1;
+    return stay + 1;
+}
+// Fatigue weight (every part but MOVE: a defender carries nothing) and MOVE power (2 a working MOVE,
+// times its boost) of a creep.
+const MOVE_BOOST = { ZO: 2, ZHO2: 3, XZHO2: 4 };
+function movement(creep) {
+    let weight = 0, power = 0;
+    for (const p of creep.body || []) {
+        if (p.type !== MOVE) { weight++; continue; }
+        if (p.hits === 0) continue;
+        const table = typeof BOOSTS !== 'undefined' && BOOSTS[MOVE];
+        const boost = p.boost && (table && table[p.boost] ? table[p.boost].fatigue : MOVE_BOOST[p.boost]);
+        power += 2 * (boost || 1);
+    }
+    return { weight, power };
+}
+function roadKeys(room) {
+    const tick = runtimeCache.current();
+    const cache = tick.combatRoads || (tick.combatRoads = Object.create(null));
+    if (!cache[room.name]) {
+        cache[room.name] = new Set(runtimeCache.find(room, FIND_STRUCTURES, { filter: { structureType: STRUCTURE_ROAD } }).map(s => s.pos.x * 50 + s.pos.y));
+    }
+    return cache[room.name];
 }
 
 // The tiles outside the rampart ring (reachable from the exits without crossing our ramparts or walls),
@@ -508,8 +549,8 @@ function planPosts(room, posts, intel, focus) {
                 if (rampart.has(key) || blocked.has(key) || outside[key] || terrain.get(x, y) & TERRAIN_MASK_WALL) continue;
                 if (bad[key] > Game.time && key !== own) continue;
                 const hit = damage.get(key) || 0;
-                if (!tankable(creep, hit)) continue;
-                const share = hit && creep.hits ? (hit * TANK_TICKS) / (creep.hits * TANK_SHARE) : 0;
+                if (!tankable(creep, hit, room, x, y)) continue;
+                const share = hit && creep.hits ? (hit * exposedTicks(creep, room, x, y)) / (creep.hits * TANK_SHARE) : 0;
                 pairs.push([tileCost(creep, { x, y }, anchor, OPEN_COST + share * OPEN_DAMAGE_COST) + lead, creep.id, key, { x, y, open: true }]);
             }
         }
@@ -541,12 +582,13 @@ function notePostProgress(creep, post) {
 }
 
 // Path cost matrix for moving between posts: open tiles a hostile can hit this tick are walls.
-// With creep given, an open tile is crossed (at EXPOSED_COST) when the creep can take TANK_TICKS of
-// the damage every hostile in reach deals there with TANK_SHARE of its hits; the towers heal it
-// once it is on its rampart. Only tiles it could not survive are walls. W1N9's 40-part defender
-// (4,000 hits) never reached the ramparts in range of the focused quad: every way there crossed a
-// tile in reach, so it went from post to post (POST_STUCK) without firing.
-const TANK_TICKS = 2;
+// With creep given, an open tile is crossed (at EXPOSED_COST for each tick past the first it is out
+// there) when the creep can take the damage every hostile in reach deals there for as long as it is in
+// the open (exposedTicks) with TANK_SHARE of its hits; the towers heal it once it is on its rampart. Only
+// tiles it could not survive are walls. W1N9's 40-part defender (4,000 hits) never reached the ramparts
+// in range of the focused quad: every way there crossed a tile in reach, so it went from post to post
+// (POST_STUCK) without firing.
+const TANK_TICKS = 2;            // a creep at full speed: the tick it steps on, and one of margin
 const TANK_SHARE = 0.5;
 const EXPOSED_COST = 30;
 function exposeThreatZones(room, intel, matrix, creep) {
@@ -554,8 +596,10 @@ function exposeThreatZones(room, intel, matrix, creep) {
     const budget = creep && creep.hits ? creep.hits * TANK_SHARE : 0;
     for (const [key, hit] of damage) {
         const x = Math.floor(key / 50), y = key % 50;
-        if (budget && hit * TANK_TICKS <= budget) {
-            if (matrix.get(x, y) < EXPOSED_COST) matrix.set(x, y, EXPOSED_COST);
+        const ticks = creep ? exposedTicks(creep, room, x, y) : TANK_TICKS;
+        if (budget && hit * ticks <= budget) {
+            const cost = Math.min(0xfe, EXPOSED_COST * (ticks - 1));
+            if (matrix.get(x, y) < cost) matrix.set(x, y, cost);
         } else {
             matrix.set(x, y, 0xff);
         }
@@ -672,5 +716,6 @@ creep_combat.skirmish = skirmish;
 creep_combat.notePostProgress = notePostProgress;
 creep_combat.POST_STUCK = POST_STUCK;
 creep_combat.handleBoosting = handleBoosting;
+creep_combat.exposedTicks = exposedTicks;
 
 module.exports = creep_combat;
