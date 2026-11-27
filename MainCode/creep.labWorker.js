@@ -132,6 +132,14 @@ var creep_labWorker = {
             }
         }
 
+        // Batteries in and out of the factory (system.batteries.haulTask): started empty-handed only.
+        if (!foundWork && !creep.memory.sweep && (creep.memory.batteryTo || (!currentTarget && _.sum(creep.carry) == 0))) {
+            foundWork = batteryWork(creep);
+            if (foundWork) {
+                debugSay(creep, "battery");
+            }
+        }
+
         // Clearing labs: one round collecting every wrong mineral and the products, fullest first.
         if (!foundWork && (creep.memory.sweep || (!currentTarget && _.sum(creep.carry) == 0))) {
             foundWork = sweep(creep, ctx, terminal);
@@ -512,6 +520,42 @@ function handleFactoryOverflow(creep, terminal, storage) {
     }
 
     return true;
+}
+
+// One battery move (system.batteries.haulTask): withdraw, then deliver to memory.batteryTo. A refused
+// delivery is left to deliverLeftovers.
+function batteryWork(creep) {
+    const m = creep.memory;
+    const carried = _.findKey(creep.carry);
+    if (m.batteryTo) {
+        const to = Game.getObjectById(m.batteryTo);
+        if (!carried || !to || to.store.getFreeCapacity(carried) <= 0) {
+            delete m.batteryTo;
+            return false;
+        }
+        const result = creep.transfer(to, carried);
+        if (result === ERR_NOT_IN_RANGE) creep.travelTo(to, { maxRooms: 1, ignoreRoads: true });
+        else {
+            delete m.batteryTo;
+            clearTravelMemory(creep);
+        }
+        return true;
+    }
+    if (carried) return false;
+    const task = require('system.batteries').haulTask(creep.room, creep.carryCapacity);
+    if (!task) return false;
+    const result = creep.withdraw(task.from, task.resource, Math.min(task.amount, creep.carryCapacity));
+    if (result === ERR_NOT_IN_RANGE) {
+        creep.travelTo(task.from, { maxRooms: 1, ignoreRoads: true });
+        return true;
+    }
+    if (result === OK) {
+        clearInstructions(creep);
+        m.batteryTo = task.to.id;
+        goTo(creep, task.to);
+        return true;
+    }
+    return false;
 }
 
 const STUCK_CARRY_TICKS = 100;

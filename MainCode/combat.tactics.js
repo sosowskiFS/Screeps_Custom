@@ -198,13 +198,49 @@ function kiteRoom(room) {
 }
 const KITE_TRIGGER = 2;          // ticks to spare (past its own step) before a hostile could hit it
 const DIRECTION = { '0,-1': 1, '1,-1': 2, '1,0': 3, '1,1': 4, '0,1': 5, '-1,1': 6, '-1,0': 7, '-1,-1': 8 };
-// The kite planner's step for this creep: true when it moved.
+// The kite planner's step for this creep: true when it moved. A loaded creep backed into a corner by
+// swamp (lighten) drops just enough energy to cross swamp without fatigue, and takes the step that
+// opens up.
 function kiteStep(creep, k) {
     const { weight, move } = moveStats(creep);
-    const step = kite.plan(k.grid, { x: creep.pos.x, y: creep.pos.y, weight, power: move * 2, fatigue: creep.fatigue || 0 }, k.hitAt);
-    if (!step) return false;
-    creep.move(DIRECTION[step.dx + ',' + step.dy]);
+    const me = { x: creep.pos.x, y: creep.pos.y, weight, power: move * 2, fatigue: creep.fatigue || 0 };
+    const step = kite.plan(k.grid, me, k.hitAt);
+    const light = lighten(creep, k, me, step);
+    const take = light ? light.step : step;
+    if (!take) return false;
+    if (light) creep.drop(RESOURCE_ENERGY, light.drop);
+    creep.move(DIRECTION[take.dx + ',' + take.dy]);
     return true;
+}
+
+// Loaded, a CARRY/MOVE hauler pays swamp fatigue (10 per full CARRY part a step, 2 a tick off per MOVE):
+// held 5 ticks a swamp step, it would not step into swamp and went back and forth on firm ground while
+// its chaser closed in (shardX E22N31, 19,6 and 20,5). At most power / 10 parts that weigh, a swamp step
+// costs no more fatigue than it sheds in the tick: it crosses swamp every tick, and its chaser, who
+// pays for the swamp, falls behind. So when its own step is not safe, or keeps under CORNERED tiles of
+// room to run, it plans again as that light creep. If that gives a safe step keeping at least twice the
+// room, it drops the energy above what the light load holds (the first CARRY parts, filled in body
+// order) and takes it: { step, drop }, else null. Parts that weigh besides CARRY count against the load;
+// with too many of them no load is light enough, and it keeps what it carries.
+const CORNERED = 40;
+function lighten(creep, k, me, step) {
+    const energy = (creep.store && creep.store[RESOURCE_ENERGY]) || 0;
+    if (energy <= 0 || me.power <= 0 || typeof creep.drop !== 'function') return null;
+    if (step && step.safe && step.score >= CORNERED) return null;
+    let other = 0, carry = 0;
+    for (const part of creep.body || []) {
+        if (part.type === CARRY) carry++;
+        else if (part.type !== MOVE) other++;
+    }
+    const parts = Math.min(carry, Math.floor(me.power / kite.TERRAIN.swamp) - other);
+    if (parts < 0 || me.weight <= other + parts) return null;       // never light enough, or light already
+    const per = typeof CARRY_CAPACITY === 'number' ? CARRY_CAPACITY : 50;
+    const used = typeof creep.store.getUsedCapacity === 'function' ? creep.store.getUsedCapacity() : energy;
+    const keep = Math.max(0, parts * per - (used - energy));          // other resources fill parts first
+    if (keep >= energy) return null;
+    const lighter = kite.plan(k.grid, Object.assign({}, me, { weight: other + Math.ceil((used - energy + keep) / per) }), k.hitAt);
+    if (!lighter || !lighter.safe || (step && step.safe && lighter.score < step.score * 2)) return null;
+    return { step: lighter, drop: energy - keep };
 }
 
 // Close in on a target (to range) without stepping back into danger: with armed hostiles about, one step
@@ -289,6 +325,91 @@ function escape(creep) {
         return true;
     }
     return false;
+}
+
+// ---------------------------------------------------------------- border hops (the multi-room flee)
+// Fleeing over a room's edge (escape: a safe exit counts for as much as open ground) loses most chasers,
+// whose logic often stalls once their target leaves their sight, and a short wait can see them give up
+// and leave. Walking straight back in put them in reach again at once (and a creep left on an exit tile
+// is put back over the border by the game itself). So in the room it hopped to: off the edge on the
+// first tick, then it waits HOP_WAIT ticks, and with sight of the room it left (our other creeps, an
+// observer) until no armed creep stands within REENTRY_SAFE of where it crossed, HOP_MAX at most.
+// Kiting still comes first meanwhile (escape counts hostiles in sight across the border). Harassers and
+// civilians (avoidDanger) both: remote haulers fled over a border and walked straight back into the
+// campers they had just got away from.
+const HOP_FLED = 3;          // ticks between fleeing and the room change for it to count as a hop
+const HOP_WAIT = 4;
+const HOP_MAX = 60;
+const REENTRY_SAFE = 6;
+
+// Once a tick, after escape (fled: it kited this tick). A room change within HOP_FLED ticks of fleeing is
+// a hop out of the room it was in: memory.hop = { r: that room, x, y: where it crossed, t }. Its last
+// position (memory.lp) is kept only while a hop can still follow.
+function noteHop(creep, fled) {
+    const m = creep.memory, prev = m.lp, here = creep.room.name;
+    if (fled) m.fled = Game.time;
+    else if (prev && prev[2] !== here && Game.time - m.fled <= HOP_FLED) m.hop = { r: prev[2], x: prev[0], y: prev[1], t: Game.time };
+    if (m.fled !== undefined && Game.time - m.fled < HOP_FLED) m.lp = [creep.pos.x, creep.pos.y, here];
+    else {
+        delete m.lp;
+        delete m.fled;
+    }
+}
+
+// The rooms its trip from here to `target` goes through, the target included and this room not:
+// Traveler's room route (the one its travel takes; cached). Without one, the target alone; a failed
+// route is not asked for again for NO_ROUTE_RETRY ticks (Traveler logs every failure).
+const NO_ROUTE_RETRY = 100;
+const noRoute = Object.create(null);
+function roomsAhead(creep, target) {
+    const here = creep.room.name;
+    if (!target || target === here) return [];
+    const key = here + '>' + target;
+    if (typeof Game.map.findRoute !== 'function' || noRoute[key] > Game.time) return [target];
+    const route = Traveler.findRoute(here, target);
+    if (!route) {
+        noRoute[key] = Game.time + NO_ROUTE_RETRY;
+        return [target];
+    }
+    delete noRoute[key];
+    return Object.keys(route).filter(r => r !== here);
+}
+
+// True while it waits after a hop (noteHop): off the edge, then out of the room it left, as above.
+// target: where it is going. It waits only while its way there leads back into that room: a hauler
+// that fled out toward home carries on. Back in that room, or HOP_MAX ticks on, the hop is over.
+function hopWait(creep, target) {
+    const m = creep.memory, hop = m.hop;
+    if (!hop) return false;
+    if (creep.room.name === hop.r || Game.time - hop.t > HOP_MAX) {
+        delete m.hop;
+        return false;
+    }
+    if (target && !roomsAhead(creep, target).includes(hop.r)) return false;
+    const { x, y } = creep.pos;
+    if (x === 0 || y === 0 || x === 49 || y === 49) {
+        stepInward(creep);
+        return true;
+    }
+    if (Game.time - hop.t < HOP_WAIT) return true;
+    const left = Game.rooms[hop.r];
+    if (left && armedThreats(left).some(t => Math.max(Math.abs(t.pos.x - hop.x), Math.abs(t.pos.y - hop.y)) <= REENTRY_SAFE)) return true;
+    delete m.hop;
+    return false;
+}
+
+// Off the exit tile, into the room: straight in, else a diagonal in.
+function stepInward(creep) {
+    const { x, y } = creep.pos;
+    const dx = x === 0 ? 1 : x === 49 ? -1 : 0, dy = y === 0 ? 1 : y === 49 ? -1 : 0;
+    const terrain = Game.map.getRoomTerrain(creep.room.name);
+    const tries = dx && dy ? [[dx, dy], [dx, 0], [0, dy]] : dx ? [[dx, 0], [dx, -1], [dx, 1]] : [[0, dy], [-1, dy], [1, dy]];
+    for (const [ox, oy] of tries) {
+        const nx = x + ox, ny = y + oy;
+        if (nx < 0 || ny < 0 || nx > 49 || ny > 49 || terrain.get(nx, ny) & TERRAIN_MASK_WALL) continue;
+        creep.move(creep.pos.getDirectionTo(nx, ny));
+        return;
+    }
 }
 
 // Step toward a target that is a few tiles away without a full pathfinding search.
@@ -503,31 +624,62 @@ function fight(creep, opts = {}) {
 
 // Civilians (miners, haulers, claimers, collectors). Returns true when it has taken over
 // movement for this tick. workRoom: where the creep is headed to work (null when going home).
+// The multi-room flee harassers use, every tick: kite anything armed that could hit it soon, in this room
+// or seen across its borders (escape), and after a kite over a border keep out of the room it left while
+// its way leads back in and its chasers are at the crossing (noteHop, hopWait). Otherwise it carries on
+// with its work, rooms held by armed hostiles included: through a room it only passes, round their reach
+// (routeAround in it, routeAhead before it); in its work room it works, and when they close on it the kite
+// planner runs it off and keeps them chasing, as the shardX decoys do. Remote haulers used to kite only
+// with hostiles in their own room and walk straight back over the border into the campers they had just
+// got away from. And creeps waited at home while their work room or a room on their way was held, idle
+// for as long as the campers stayed (shardX E23N31's remotes behind E22N31 and E24N31).
+// A struck remote still gets no new creeps until its back-off is over (remoteMining.isDisabled, in
+// spawn.BuildFarCreeps): the creeps already out work it. Only a remote another player has claimed or
+// reserved (remoteMining.workable: nothing can be harvested or reserved there) keeps them at home.
 function avoidDanger(creep, workRoom) {
-    const roomIntel = intel.roomIntel(creep.room);
-    if (roomIntel.threats.length) {
-        // Always step out of reach of armed hostiles, even if our guards are winning.
-        // escape(): toward a tower or our guards if that path stays out of every hostile's reach,
-        // otherwise away from all of them (neighbouring rooms' hostiles counted too).
-        if (escape(creep)) return true;
-        if (roomIntel.verdict !== 'win' && creep.room.name === workRoom) {
-            goHome(creep);
-            return true;
-        }
+    // Always step out of reach of armed hostiles, even if our guards are winning. escape(): the kite
+    // planner, else toward a tower or our guards if that path stays out of every hostile's reach,
+    // otherwise away from all of them (neighbouring rooms' hostiles counted too).
+    const fled = escape(creep);
+    noteHop(creep, fled);
+    if (fled) return true;
+    const target = workRoom || homeRoomOf(creep);
+    if (hopWait(creep, target)) return true;
+    if (armedThreats(creep.room).length) {
         // Out of reach: carry on, around them (routeAround).
         routeAround(creep);
+    } else {
+        const held = roomsAhead(creep, target).filter(r => armedThreats(Game.rooms[r]).length > 0);
+        if (held.length) routeAhead(creep, held);
+        else delete creep.memory.ahead;
     }
-    if (workRoom && remoteMining.isDisabled(workRoom)) {
-        // Remote disabled after player attacks: wait at home (alive) until it is re-enabled, clear of the core.
+    if (workRoom && remoteMining.isDisabled(workRoom) && !remoteMining.workable(workRoom)) {
+        // Another player's now: wait at home (alive) until it is re-enabled, clear of the core.
         if (!goHome(creep) && !stepOffBorder(creep)) parkAtHome(creep);
         return true;
     }
-    if (workRoom && workRoom !== creep.room.name && unsafeToEnter(workRoom)) {
-        // Wait outside until our guards have dealt with it (at home: clear of the core).
-        if (!stepOffBorder(creep) && creep.room.name === homeRoomOf(creep)) parkAtHome(creep);
-        return true;
-    }
     return false;
+}
+
+// Armed hostiles seen in a room further on its way (roomsAhead; visible: our creeps or an observer there).
+// Its travel this tick keeps out of their reach in every room it can see (avoidReach), planned afresh
+// once each time the set of such rooms changes (memory.ahead) rather than every tick. It goes through
+// their room as through any other while a way round their reach is left. With none there, Traveler
+// widens the route to the rooms beside it, and with no way at all it goes as near as it safely can and
+// waits for one to open. In their room routeAround takes over, planned afresh every tick as they move.
+function routeAhead(creep, held) {
+    const key = held.join(',');
+    if (creep.memory.ahead !== key) {
+        creep.memory.ahead = key;
+        if (creep.memory._trav) delete creep.memory._trav.path;
+    }
+    if (creep._routeAhead || creep._routeAround) return;
+    const travelTo = creep.travelTo;
+    if (typeof travelTo !== 'function') return;
+    creep._routeAhead = true;
+    creep.travelTo = (target, options = {}) => travelTo.call(creep, target, Object.assign({}, options, {
+        roomCallback: (name, matrix) => avoidReach(name, options.roomCallback ? options.roomCallback(name, matrix) || matrix : matrix),
+    }));
 }
 
 // ---------------------------------------------------------------- repairing under fire
@@ -540,48 +692,100 @@ const REPAIR_RANGE = 3;
 const OBSTACLES = () => new Set([STRUCTURE_WALL, STRUCTURE_SPAWN, STRUCTURE_EXTENSION, STRUCTURE_LINK, STRUCTURE_STORAGE, STRUCTURE_TOWER,
     STRUCTURE_OBSERVER, STRUCTURE_POWER_SPAWN, STRUCTURE_LAB, STRUCTURE_TERMINAL, STRUCTURE_NUKER, STRUCTURE_FACTORY, STRUCTURE_CONTROLLER, STRUCTURE_EXTRACTOR]);
 
-// Tiles (x * 50 + y) an armed hostile in the room can hit where it stands.
+// When the armed hostiles in the room could first hit each tile: hitTimes(room).time[x * 50 + y] is the
+// steps they need to get within reach of it (0: in reach where they stand now, NEVER: they can't get there).
+// Steps are walked over the ground they can stand on: not walls, not our structures, and not our
+// ramparts, which stay shut to them. Our sturdy ramparts are shelter (hitTimes(room).shelter): a creep on
+// one can't be hit (an attack hits the rampart), while one SHELTER_TICKS of all their damage can't break.
+// The old reach was a square round the hostile whatever stood between: a border hopper on shard2 E12N15's
+// north exit, boxed in a 5-tile pocket outside the ring, made the three rampart layers by it danger, and
+// the core's only way out ran over them. The repairers inside had no path and jammed the core.
 // Every place an armed hostile stood in the last SEEN_TICKS ticks counts: border hoppers are in the
 // room one tick and out the next, and a danger zone that came and went with them sent W1N9's
-// repairers back and forth. Heap: room -> { t, at: { id: [x, y, reach, tick] } }.
+// repairers back and forth. Heap: room -> { t, at: { id: [x, y, reach, tick, damage] } }.
 const SEEN_TICKS = 10;
+const SHELTER_TICKS = 50;
+const NEVER = 255;
 const seen = Object.create(null);
-function hitTiles(room) {
-    const s = seen[room.name] || (seen[room.name] = { t: -1, at: Object.create(null), tiles: null });
-    if (s.t !== Game.time) {
-        for (const t of armedThreats(room)) s.at[t.id] = [t.pos.x, t.pos.y, intel.assess(t).ranged > 0 ? 3 : 1, Game.time];
-        for (const id in s.at) if (Game.time - s.at[id][3] > SEEN_TICKS) delete s.at[id];
-        const tiles = new Set();
-        for (const id in s.at) {
-            const [hx, hy, reach] = s.at[id];
-            for (let dx = -reach; dx <= reach; dx++) for (let dy = -reach; dy <= reach; dy++) {
-                const x = hx + dx, y = hy + dy;
-                if (x >= 0 && y >= 0 && x <= 49 && y <= 49) tiles.add(x * 50 + y);
+function hitTimes(room) {
+    const s = seen[room.name] || (seen[room.name] = { t: -1, at: Object.create(null), times: null });
+    if (s.t === Game.time) return s.times;
+    for (const t of armedThreats(room)) {
+        const stats = intel.assess(t);
+        s.at[t.id] = [t.pos.x, t.pos.y, stats.ranged > 0 ? 3 : 1, Game.time, stats.dps + (stats.dismantle || 0)];
+    }
+    for (const id in s.at) if (Game.time - s.at[id][3] > SEEN_TICKS) delete s.at[id];
+    s.t = Game.time;
+    const threats = Object.values(s.at);
+    if (!threats.length) return (s.times = null);
+    const terrain = room.getTerrain();
+    const closed = new Uint8Array(2500);
+    const shelter = new Set();
+    const damage = threats.reduce((n, t) => n + (t[4] || 0), 0);
+    const obstacles = OBSTACLES();
+    for (const st of runtimeCache.find(room, FIND_STRUCTURES)) {
+        const k = st.pos.x * 50 + st.pos.y;
+        if (obstacles.has(st.structureType)) closed[k] = 1;
+        else if (st.structureType === STRUCTURE_RAMPART && st.my) {
+            if (!st.isPublic) closed[k] = 1;
+            if (st.hits >= damage * SHELTER_TICKS) shelter.add(k);
+        }
+    }
+    const time = new Uint8Array(2500).fill(NEVER);
+    for (const reach of [1, 3]) {
+        // Steps from the nearest hostile of this reach, over the ground they can walk (several at once).
+        const steps = new Uint8Array(2500).fill(NEVER);
+        const queue = [];
+        for (const [hx, hy, r] of threats) {
+            if (r !== reach || hx < 0 || hy < 0 || hx > 49 || hy > 49) continue;
+            const k = hx * 50 + hy;
+            if (steps[k]) { steps[k] = 0; queue.push(k); }
+        }
+        if (!queue.length) continue;
+        for (let h = 0; h < queue.length; h++) {
+            const k = queue[h], x = Math.floor(k / 50), y = k % 50, d = steps[k] + 1;
+            if (d >= NEVER) continue;
+            for (let dx = -1; dx <= 1; dx++) for (let dy = -1; dy <= 1; dy++) {
+                const nx = x + dx, ny = y + dy, n = nx * 50 + ny;
+                if (nx < 0 || ny < 0 || nx > 49 || ny > 49 || steps[n] <= d || closed[n] || terrain.get(nx, ny) & TERRAIN_MASK_WALL) continue;
+                steps[n] = d;
+                queue.push(n);
             }
         }
-        s.t = Game.time;
-        s.tiles = tiles;
+        // Then reach: a tile is hit after the fewest steps that bring it within `reach` (a min over the
+        // square round it, along x then along y).
+        const across = new Uint8Array(2500);
+        for (let x = 0; x < 50; x++) for (let y = 0; y < 50; y++) {
+            let m = NEVER;
+            for (let ax = Math.max(0, x - reach); ax <= Math.min(49, x + reach); ax++) m = Math.min(m, steps[ax * 50 + y]);
+            across[x * 50 + y] = m;
+        }
+        for (let x = 0; x < 50; x++) for (let y = 0; y < 50; y++) {
+            let m = time[x * 50 + y];
+            for (let ay = Math.max(0, y - reach); ay <= Math.min(49, y + reach); ay++) m = Math.min(m, across[x * 50 + ay]);
+            time[x * 50 + y] = m;
+        }
     }
-    return s.tiles;
+    return (s.times = { time, shelter });
 }
 
 
-// Tiles (x * 50 + y) this creep must keep clear of: each armed hostile's reach (hitTiles), plus the
-// ticks the creep would be stuck on the tile before it could step away again. Attacks land where creeps
-// stood at the start of a tick, and a hostile closes a tile a tick, so a creep at the very edge of a
-// ranger's reach (4 tiles off) is shot the tick after it steps in, and one still fatigued from its last
+// Tiles (x * 50 + y) this creep must keep clear of: those the armed hostiles can hit (hitTimes) within
+// the ticks the creep would be stuck on the tile before it could step away again. Attacks land where
+// creeps stood at the start of a tick, and a hostile closes a tile a tick, so a creep at the very edge of
+// a ranger's reach (4 tiles off) is shot the tick after it steps in, and one still fatigued from its last
 // step is caught before it can go: a loaded repairer (a MOVE per two parts) is stuck 2 ticks on plain
 // and 10 on swamp. Its own tile counts its fatigue now. Repairers and workers stood or were pushed at
-// the edge of a quad's reach and were shot before they could react. Per creep per tick.
+// the edge of a quad's reach and were shot before they could react. Our sturdy ramparts are never
+// danger. Per creep per tick.
 const dangerCache = Object.create(null);
 function workerDanger(creep) {
     const room = creep.room;
     const c = dangerCache[creep.name];
     if (c && c.t === Game.time && c.room === room.name) return c.tiles;
-    hitTiles(room);
-    const threats = Object.values((seen[room.name] || {}).at || {});
+    const hit = hitTimes(room);
     const tiles = new Set();
-    if (threats.length) {
+    if (hit) {
         const { weight, move } = moveStats(creep);
         const power = move * 2;
         const terrain = room.getTerrain();
@@ -594,12 +798,9 @@ function workerDanger(creep) {
             return Math.max(1, Math.ceil(cost * weight / power));
         };
         for (let x = 0; x < 50; x++) for (let y = 0; y < 50; y++) {
-            if (terrain.get(x, y) & TERRAIN_MASK_WALL) continue;
             const k = x * 50 + y;
-            const ticks = stuck(k, x, y);
-            for (const [hx, hy, reach] of threats) {
-                if (Math.max(Math.abs(x - hx), Math.abs(y - hy)) <= reach + ticks) { tiles.add(k); break; }
-            }
+            if (hit.time[k] === NEVER || hit.shelter.has(k) || terrain.get(x, y) & TERRAIN_MASK_WALL) continue;
+            if (hit.time[k] <= stuck(k, x, y)) tiles.add(k);
         }
     }
     dangerCache[creep.name] = { t: Game.time, room: room.name, tiles };
@@ -838,4 +1039,5 @@ function seekRepair(creep) {
     return true;
 }
 
-module.exports = { safeApproach, parkAtHome, workTiles, kiteRoom, workerDanger, unsafeFor, stepOut, moveStats, terrainCosts, threatsAround, escape, avoidReach, routeAround, guardRepairs, safeWorkTile, unsafeToEnter, armedThreats, markDanger, fight, act, flee, avoidDanger, regroup, startRegroup, incomingDamage, crippled, healerNear, stranded, repaired, seekRepair };
+module.exports = { safeApproach, parkAtHome, workTiles, kiteRoom, workerDanger, unsafeFor, stepOut, moveStats, terrainCosts, threatsAround, escape,
+    noteHop, hopWait, stepInward, roomsAhead, routeAhead, HOP_WAIT, HOP_MAX, avoidReach, routeAround, guardRepairs, safeWorkTile, unsafeToEnter, armedThreats, markDanger, fight, act, flee, avoidDanger, regroup, startRegroup, incomingDamage, crippled, healerNear, stranded, repaired, seekRepair };

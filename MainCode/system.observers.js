@@ -34,6 +34,12 @@ function handleRoomOperations(thisRoom) {
         updateObserverList(thisRoom, roomName);
     }
 
+    // A border hopper by our ramparts: every tick but the sweep's, the room it hops into, for healers
+    // waiting there (defense.hopper). A sighting counts a few ticks.
+    const hopRoom = Game.time % 20 !== 0 && Memory.observerList[roomName] && Memory.observerList[roomName].length > 0 &&
+        require('defense.hopper').observeRequest(roomName);
+    if (hopRoom) operateObserver(roomName, hopRoom);
+
     // Operate observers every 20 ticks
     if (Game.time % 20 === 0 && observationPointer && Memory.observerList[roomName] && Memory.observerList[roomName].length > 0) {
         // A disabled remote due its safety check takes priority over the normal sweep.

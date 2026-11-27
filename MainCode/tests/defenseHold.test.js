@@ -304,7 +304,6 @@ test('split cover: a group the defenders cannot beat gets none; with only one gr
     ci.assess = c => ({ dps: 440 });
     let heal = { n1: 4000, n2: 4000, s1: 300, s2: 300 };
     ci.supportHealing = t => heal[t.id];
-    staffing.toughFactor = () => 1;
     const north = [{ id: 'n1', pos: { x: 25, y: 15 } }, { id: 'n2', pos: { x: 26, y: 15 } }];
     const south = [{ id: 's1', pos: { x: 25, y: 28 } }, { id: 's2', pos: { x: 26, y: 28 } }];
     const defs = Array.from({ length: 6 }, (_, i) => ({ id: 'd' + i, pos: { x: 22, y: 16 + i * 3 }, memory: { priority: 'defender' } }));
@@ -387,4 +386,97 @@ test('exposed tiles count the fatigue of stepping onto them: a road-built defend
     const hurt = { body: body(33, 17) };
     for (let i = 0; i < 6; i++) hurt.body[33 + i].hits = 0;
     assert.equal(combat.exposedTicks(hurt, room, 8, 8), 4);
+});
+
+// shardX E27N39: the west ring on x 2, the strip x 0-1 outside it, E26N39 across the border.
+function hopCase({ westSafe = true, westVisible = true } = {}) {
+    const { h, g } = base();
+    const combat = h.load('creep.combat');
+    g.Game.time = 500;
+    const outside = new Uint8Array(2500);
+    for (let y = 0; y < 50; y++) for (const x of [0, 1]) outside[x * 50 + y] = 1;   // west strip
+    for (let x = 20; x < 30; x++) outside[x * 50 + 0] = 1;                            // and some of the top
+    h.load('system.safeMode').flood = () => ({ open: false, outside });
+    h.load('combat.intel').assess = () => ({ ranged: 0, melee: 0 });
+    const west = { name: 'E26N39' };
+    if (westVisible) g.Game.rooms.E26N39 = west;
+    g.Game.rooms.E27N40 = { name: 'E27N40' };
+    g.Game.map.describeExits = () => ({ 1: 'E27N40', 7: 'E26N39' });
+    h.load('combat.tactics').armedThreats = r => (r === west && !westSafe ? [{}] : []);
+    const room = { name: 'E27N39', find: () => [] };
+    g.Game.rooms.E27N39 = room;
+    const matrix = () => { const m = new Uint8Array(2500); return { get: (x, y) => m[x * 50 + y], set: (x, y, v) => { m[x * 50 + y] = v; } }; };
+    return { h, g, combat, room, matrix };
+}
+const inside = (x, y) => ({ id: 'd', hits: 4000, pos: { x, y }, memory: { priority: 'defender' } });
+
+test('border hop: by a visible, safe room the strip outside the ring along that border is open to a defender\'s path', () => {
+    const { combat, room, matrix } = hopCase();
+    const edges = combat.hopEdges(room);
+    assert.deepEqual(Object.keys(edges).sort(), ['1', '7']);
+    const m = combat.exposeThreatZones(room, { threats: [] }, matrix(), inside(2, 23), edges);
+    assert.equal(m.get(1, 22), 0, 'strip by the west border: open');
+    assert.equal(m.get(0, 21), 0, 'the exit tile itself');
+    assert.equal(m.get(25, 0), 0, 'top strip too (E27N40 safe)');
+    const shut = combat.exposeThreatZones(room, { threats: [] }, matrix(), inside(2, 23), {});
+    assert.equal(shut.get(1, 22), 0xff, 'no hop rooms: outside stays shut');
+});
+
+test('border hop: never through a room with armed hostiles, or one we cannot see', () => {
+    for (const opts of [{ westSafe: false }, { westVisible: false }]) {
+        const { combat, room } = hopCase(opts);
+        assert.deepEqual(Object.keys(combat.hopEdges(room)), ['1']);
+    }
+});
+
+test('border hop: the path is let into the next room only near the border, and the hop goes on from there', () => {
+    const { g, combat, room } = hopCase();
+    g.RoomPosition = function (x, y, roomName) { Object.assign(this, { x, y, roomName }); };
+    g.Memory.roomsUnderAttack = ['E27N39'];
+    let opts = null;
+    const d = Object.assign(inside(2, 23), { room, travelTo: (to, o) => { opts = Object.assign({ to }, o); } });
+    combat.travelToPost(d, room, { threats: [] }, { x: 2, y: 19 });
+    assert.equal(opts.maxRooms, 2);
+    assert.deepEqual(plain(d.memory.hop), { r: 'E27N39', x: 2, y: 19, t: 500 });
+    const m = { v: new Uint8Array(2500), get(x, y) { return this.v[x * 50 + y]; }, set(x, y, val) { this.v[x * 50 + y] = val; } };
+    opts.roomCallback('E26N39', m);
+    assert.equal(m.get(48, 20), 0, 'by our border: open');
+    assert.equal(m.get(40, 20), 0xff, 'deep in: shut');
+    assert.equal(opts.roomCallback('E28N39', m), false, 'any other room: no');
+    // Next tick, in E26N39: not under attack there, but it goes on to its post.
+    g.Game.time = 502;
+    d.room = g.Game.rooms.E26N39;
+    let to = null;
+    d.travelTo = t => { to = t; };
+    assert.equal(combat.hopOn(d), true);
+    assert.deepEqual([to.x, to.y, to.roomName], [2, 19, 'E27N39']);
+    // Too long over there, or the attack over: it lets go.
+    g.Game.time = 600;
+    assert.equal(combat.hopOn(d), false);
+    assert.equal(d.memory.hop, undefined);
+});
+
+test('posts weigh how soon their rampart can fall: off a weak one beside the squad, and off one about to break', () => {
+    // Ramparts along y=10; the squad at 15,7 (2,800 ranged a tick); a defender on 15,10.
+    const post = (x, hits) => ({ x, y: 10, hits });
+    const enemy = { pos: { x: 15, y: 7 }, body: [], stats: { ranged: 2800, melee: 0, dismantle: 0 } };
+    const run = weak => {
+        const posts = Array.from({ length: 11 }, (_, i) => post(10 + i, 10 + i === 15 ? weak : 5000000));
+        return chaseCase({ defenders: [defender('a', 15, 10)], posts, threats: [enemy], others: [enemy] }).plan().a;
+    };
+    assert.deepEqual(run(5000000), { x: 15, y: 10, hits: 5000000 }, 'sound: it holds its post');
+    const risky = run(50000);     // 18 ticks of that fire
+    assert.ok(risky.x !== 15 && Math.abs(risky.x - 15) <= 3, 'a young shell beside the squad: the next sound one in range: ' + risky.x);
+    const breaking = run(20000);  // 7 ticks
+    assert.ok(breaking.x !== 15, 'about to break: it steps off');
+});
+
+test('the fire a rampart is taking counts too, even from out of reach of the hostiles now in the room', () => {
+    const { h, g } = base();
+    const combat = h.load('creep.combat');
+    g.Game.time = 900;
+    const ci = h.load('combat.intel');
+    ci.barriersUnderFire = () => [{ structure: { structureType: g.STRUCTURE_RAMPART, pos: { x: 30, y: 30 } }, ttb: 40 }];
+    const risk = combat.postRisk({ name: 'R', find: () => [] }, { threats: [] }, [{ x: 30, y: 30, hits: 100000 }, { x: 31, y: 30, hits: 100000 }]);
+    assert.deepEqual(plain([...risk.entries()]), [[30 * 50 + 30, 40]]);
 });

@@ -330,8 +330,9 @@ var creep_Helper = {
             delete creep.memory.onPoint;
             return;
         }
-        // While armed hostiles are in this room, every move keeps out of their reach.
-        if (combat.armedThreats(creep.room).length) {
+        // While armed hostiles are in this room, every move keeps out of their reach; a camp helper's
+        // too while they hold its room (in each room it can see, their reach is a wall).
+        if (combat.armedThreats(creep.room).length || (creep.memory.camp && combat.unsafeToEnter(creep.memory.destination))) {
             const travelTo = creep.travelTo;
             creep.travelTo = (target, options = {}) => travelTo.call(creep, target, Object.assign({}, options, {
                 roomCallback: (name, matrix) => combat.avoidReach(name, options.roomCallback ? options.roomCallback(name, matrix) || matrix : matrix),
@@ -340,7 +341,10 @@ var creep_Helper = {
         if (creep.room.name !== creep.memory.destination) {
             delete creep.memory.onPoint;
             // Its room holds armed hostiles (seen, or recently marked): wait outside, off the border.
-            if (combat.unsafeToEnter(creep.memory.destination)) {
+            // Not a camp helper (system.shardX, memory.camp): sent as the room's one helper while it is
+            // held, on a decoy's body, it goes on in as a decoy does (creep.xBait): round their reach,
+            // kited off by escape when they close on it, in when that leaves a way through.
+            if (!creep.memory.camp && combat.unsafeToEnter(creep.memory.destination)) {
                 const { x, y } = creep.pos;
                 if (x <= 1 || y <= 1 || x >= 48 || y >= 48) creep.travelTo(new RoomPosition(25, 25, creep.room.name), { range: 20, maxRooms: 1 });
                 return;
@@ -379,8 +383,30 @@ var creep_Helper = {
             creep.memory.currentState = 2;   // spend what it has instead of waiting
         }
         release(creep);
+        // Occupied (armed hostiles in the room): building is wasted, they break what goes up. Towers
+        // topped up first, then the controller, as the decoys do (creep.xBait).
+        if (require('combat.tactics').armedThreats(creep.room).length && occupiedWork(creep)) return;
         work(creep);
     }
 };
+
+// In an occupied room: every tower of ours with room for energy, nearest first; then the controller.
+// True when it did one (false: not a room of ours, the usual jobs).
+function occupiedWork(creep) {
+    const room = creep.room, c = room.controller;
+    if (!c || !c.my) return false;
+    delete creep.memory.job;
+    const towers = runtimeCache.find(room, FIND_MY_STRUCTURES).filter(s => s.structureType === STRUCTURE_TOWER && s.store.getFreeCapacity(RESOURCE_ENERGY) > 0);
+    const tower = towers.length > 1 ? creep.pos.findClosestByRange(towers) : towers[0];
+    if (tower) {
+        if (creep.transfer(tower, RESOURCE_ENERGY) === ERR_NOT_IN_RANGE) creep.travelTo(tower, { range: 1 });
+        return true;
+    }
+    const result = creep.upgradeController(c);
+    if (result === ERR_NOT_IN_RANGE) creep.travelTo(c, { range: 3 });
+    else if (result === OK) creep._working = true;
+    return true;
+}
+creep_Helper.occupiedWork = occupiedWork;
 
 module.exports = creep_Helper;

@@ -10,7 +10,9 @@
 //     least MIN_HISTORY_VOLUME traded (system.mineralBuy.history), a deal per run, and at most
 //     SPEND_SHARE of the credits above the floor (it once spent 27M on shardX, near all there was).
 //   - loadLab(creep): its distributors keep the lab at LAB_FILL XKHO2 and LAB_ENERGY energy (no lab
-//     worker for one lab), emptying any other mineral first. creep.combat boosts from it.
+//     worker for one lab), emptying any other mineral first. creep.combat boosts from it. Below RCL8,
+//     while the room is quiet and holds XGH2O, the lab holds that instead, for the upgraders
+//     (system.xBoost.labMineral); under a player attack it swaps back to the ranged boost.
 // Memory.mineralBuys logs the purchases with the base mineral ones.
 //
 // Any ranged tier counts (defense.rangedBoost): XKHO2, KHO2 (x3), KO (x2, invaders drop it). Stock is
@@ -55,8 +57,10 @@ function ownRooms() {
     return Object.values(Game.rooms).filter(r => r.controller && r.controller.my && r.terminal);
 }
 
+// A donor keeps READY, and what it holds for a shardX boost trip (system.xBoost.hold). Rescue (below)
+// doesn't wait for that: a room under attack comes first.
 function supply() {
-    fill(ownRooms().filter(wantsBoost), new Set(), () => READY);
+    fill(ownRooms().filter(wantsBoost), new Set(), d => READY + require('system.xBoost').held(d.name, rangedBoost.best()));
 }
 
 // A player in the room and the attack flag on it.
@@ -137,17 +141,29 @@ function buy(room, need) {
 
 // A distributor's turn at the boost lab: true when it acted. Loads (memory.boostLoad) are carried
 // to the lab, or back to the terminal when the lab cannot take them.
+// The lab's mineral (system.xBoost.labMineral): XGH2O for the upgraders while the room is quiet below
+// RCL8 and holds some, the ranged boost under attack; a swap empties the other one back first.
 function loadLab(creep) {
     const room = creep.room;
     if (room.name !== (creep.memory.homeRoom || room.name)) return false;
     const lab = boostLab(room);
     const terminal = room.terminal;
-    const res = rangedBoost.forRoom(room);
     const carrying = Object.keys(creep.store).find(r => creep.store[r] > 0);
+    // What it carries counts toward the room's stock: picking up 1,000 of 1,250 XGH2O left 250 in the
+    // room, under xBoost.MIN_UPGRADE, so the lab flipped to the ranged boost and the load went straight
+    // back into the terminal, every other tick (shardX E28N31).
+    const res = lab ? labMineral(room, carrying ? { [carrying]: creep.store[carrying] } : undefined) : rangedBoost.forRoom(room);
+    // Any ranged tier goes into a ranged lab (creep.combat boosts from any): the best tier on hand can
+    // change as the load is picked up, as above.
+    const fits = r => r === res || (rangedBoost.isRanged(r) && rangedBoost.isRanged(res));
     const go = (target, act) => { if (act() === ERR_NOT_IN_RANGE) creep.travelTo(target, { range: 1, maxRooms: 1 }); return true; };
+    // Empty-handed with a load set: still on its way to fetch it, or just delivered. Decided afresh below
+    // (it walks on to the terminal). It used to give the tick up here, so a distributor sent off to the
+    // terminal turned back to its own work the next tick and only loaded the lab when it stood beside the
+    // terminal already: shardX E28N31 and E23N31 held XGH2O in the terminal for good, the lab empty.
+    if (creep.memory.boostLoad && !carrying) delete creep.memory.boostLoad;
     if (creep.memory.boostLoad) {
-        if (!carrying) { delete creep.memory.boostLoad; return false; }
-        const into = lab && ((carrying === res && (!lab.mineralType || lab.mineralType === res) && lab.store.getFreeCapacity(res) > 0) ||
+        const into = lab && ((fits(carrying) && (!lab.mineralType || lab.mineralType === carrying) && lab.store.getFreeCapacity(carrying) > 0) ||
             (carrying === RESOURCE_ENERGY && lab.store.getFreeCapacity(RESOURCE_ENERGY) > 0)) ? lab : terminal;
         if (!into) { delete creep.memory.boostLoad; return false; }
         return go(into, () => creep.transfer(into, carrying));
@@ -159,9 +175,11 @@ function loadLab(creep) {
         return go(lab, () => creep.withdraw(lab, lab.mineralType));
     }
     const short = LAB_FILL - ((lab.store && lab.store[res]) || 0);
-    if (short >= 100 && (terminal.store[res] || 0) >= 100) {
+    // From the terminal, else the storage (a boost hauler's load before the terminal stood: creep.xBoostHauler).
+    const from = [terminal, room.storage].find(s => s && s.my !== false && (s.store[res] || 0) >= 100);
+    if (short >= 100 && from) {
         creep.memory.boostLoad = res;
-        return go(terminal, () => creep.withdraw(terminal, res, Math.min(free, short, terminal.store[res])));
+        return go(from, () => creep.withdraw(from, res, Math.min(free, short, from.store[res])));
     }
     const energyShort = LAB_ENERGY - ((lab.store && lab.store[RESOURCE_ENERGY]) || 0);
     const source = require('creep.logistics').homeEnergy(room, 100);
@@ -172,4 +190,17 @@ function loadLab(creep) {
     return false;
 }
 
-module.exports = { supply, rescue, loadLab, boostLab, wantsBoost, READY, LAB_FILL, MAX_LABS, DONOR_KEEP };
+function labMineral(room, carried) {
+    return require('system.xBoost').labMineral(room, carried);
+}
+
+// The boost lab is to hold XGH2O but doesn't hold `amount` with the energy for it yet: a new upgrader
+// keeps working and comes back for it (creep.upgrader) instead of giving up on boosting.
+function upgradePending(room, amount, energy) {
+    const lab = boostLab(room);
+    const res = require('system.xBoost').UPGRADE();
+    if (!lab || labMineral(room) !== res) return false;
+    return !(lab.mineralType === res && (lab.store[res] || 0) >= amount && (lab.store[RESOURCE_ENERGY] || 0) >= energy);
+}
+
+module.exports = { supply, rescue, loadLab, boostLab, wantsBoost, underAttack, labMineral, upgradePending, READY, LAB_FILL, MAX_LABS, DONOR_KEEP };

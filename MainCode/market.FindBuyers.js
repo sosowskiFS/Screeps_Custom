@@ -14,10 +14,13 @@ var market_buyers = {
         if (thisRoom.controller.level >= 6) {
             neededMinerals.push(
                 RESOURCE_CATALYZED_KEANIUM_ALKALIDE, // Ranged boost, defenders
-                RESOURCE_CATALYZED_GHODIUM_ACID,     // Upgrade boost
                 RESOURCE_CATALYZED_LEMERGIUM_ACID    // Repair boost
             );
-            GH2OPriority = 0;
+            // Upgrade boost: not for a shardX room at RCL8 (system.xBoost.shareLeftover sends its own on).
+            if (require('system.xBoost').upgradeBoostUsed(thisRoom)) {
+                neededMinerals.push(RESOURCE_CATALYZED_GHODIUM_ACID);
+                GH2OPriority = 0;
+            }
         }
         if (thisRoom.controller.level === 8) {
             neededMinerals.push(RESOURCE_GHODIUM);
@@ -100,7 +103,16 @@ var market_buyers = {
                 }
             }
 
-            if (!hasSent && TerminalEnergy >= 50000 && Memory.energyNeedRooms.length && Memory.energyNeedRooms[0] !== thisRoom.name && thisRoom.storage && thisRoom.storage.store[RESOURCE_ENERGY] >= 250000) {
+            // A queue head that can crack batteries gets those instead of energy (system.batteries):
+            // a tenth of the send cost. Energy donors leave it to a room that has batteries to spare.
+            const batteries = require('system.batteries');
+            if (!hasSent && Memory.energyNeedRooms.length && batteries.serve(thisRoom, Memory.energyNeedRooms[0])) {
+                Memory.energyNeedRooms.splice(0, 1);
+                hasSent = true;
+            }
+
+            if (!hasSent && TerminalEnergy >= 50000 && Memory.energyNeedRooms.length && Memory.energyNeedRooms[0] !== thisRoom.name && thisRoom.storage && thisRoom.storage.store[RESOURCE_ENERGY] >= 250000 &&
+                !batteries.awaitsBatteries(Memory.energyNeedRooms[0])) {
                 // Send energy to requesting room
                 const targetTerminal = Game.rooms[Memory.energyNeedRooms[0]].terminal;
                 const amountAvailable = TerminalEnergy - 30000;
@@ -218,7 +230,8 @@ function sendMineral(thisMineral, thisTerminal, targetRoom, saveFlag) {
         
         const guardBoosts = require('system.guardBoosts');
         const reserve = guardBoosts.reserved(thisTerminal.room.name, thisMineral);
-        const spare = guardBoosts.stock(thisTerminal.room, thisMineral) - reserve;
+        // ...and what a shardX sponsor holds for its next boost trip (system.xBoost.hold).
+        const spare = guardBoosts.stock(thisTerminal.room, thisMineral) - reserve - require('system.xBoost').held(thisTerminal.room.name, thisMineral);
         amountAvailable = Math.min(amountAvailable, spare);
         const targetReserve = guardBoosts.reserved(targetRoom, thisMineral);
         if (targetReserve) {

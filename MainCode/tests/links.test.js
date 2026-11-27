@@ -113,3 +113,154 @@ test('the upgrade link dry and an upgrader beside it out of energy: the supplier
     g.Game.time++;
     assert.equal(sup.energyTarget(creep, up, null), null);
 });
+
+
+// shardX: big upgraders idle by a dry upgrade link, the storage full.
+function feedCase({ upEnergy = 50, hubEnergy = 800, stored = 500000, upgraderAt = [31, 31], attacked = false } = {}) {
+    const { h, g } = base();
+    const up = link('up', 30, 30, upEnergy), hub = link('hub', 10, 10, hubEnergy);
+    const sent = [];
+    for (const l of [up, hub]) l.transferEnergy = (to, n) => { sent.push([l.id, to.id, n]); return g.OK; };
+    g.Memory.linkRoles = { R: { up: 'up', store: 'hub', senders: [] } };
+    g.Game.getObjectById = id => ({ up, hub })[id];
+    const creeps = upgraderAt ? [{ memory: { priority: 'upgrader' }, pos: near(upgraderAt[0], upgraderAt[1]) }] : [];
+    const room = { name: 'R', controller: { my: true, level: 7, ticksToDowngrade: 200000 }, storage: { store: { energy: stored } },
+        find: type => (type === g.FIND_MY_CREEPS ? creeps : []) };
+    g.Memory.roomsUnderAttack = attacked ? ['R'] : [];
+    g.CONTROLLER_DOWNGRADE = { 7: 150000 };
+    return { h, g, room, up, hub, sent, links: h.load('system.links') };
+}
+
+test('the storage link feeds a low upgrade link while an upgrader stands by it', () => {
+    let c = feedCase();
+    assert.equal(c.links.feedUpgrade(c.room), true);
+    c.links.runLinks(c.room);
+    assert.deepEqual(c.sent, [['hub', 'up', 750]], 'what fits');
+    // Half a load: it waits for the rest (a send costs the same cooldown whatever it carries).
+    c = feedCase({ hubEnergy: 400 });
+    c.links.runLinks(c.room);
+    assert.deepEqual(c.sent, [], 'waits for a full load');
+    c = feedCase({ hubEnergy: 400, upEnergy: 450 });
+    c.links.runLinks(c.room);
+    assert.deepEqual(c.sent, []);
+    c = feedCase({ hubEnergy: 400, upEnergy: 150 });
+    c.links.runLinks(c.room);
+    assert.deepEqual(c.sent, [], '650 of room: 400 is not enough');
+    // No upgrader in place, the link not low, the storage short, or under attack: no feed.
+    for (const opts of [{ upgraderAt: null }, { upgraderAt: [40, 40] }, { upEnergy: 300 }, { stored: 5000 }, { attacked: true }]) {
+        c = feedCase(opts);
+        c.links.runLinks(c.room);
+        assert.deepEqual(c.sent, [], JSON.stringify(opts));
+    }
+});
+
+test('while it feeds, haulers leave the storage link alone and the upgrade supplier fills it from the storage', () => {
+    const c = feedCase({ hubEnergy: 100 });
+    const logistics = c.h.load('creep.logistics');
+    const hauler = { room: c.room, store: { getFreeCapacity: () => 500 } };
+    assert.equal(logistics.overflowSource(hauler), null, 'the hub link is for the upgraders now');
+    // The supplier, loaded, at the storage: the hub link, not a walk to the controller.
+    const calls = [];
+    const sup = c.h.load('creep.upsupplier');
+    sup.energyTarget = () => c.up;
+    const creep = { room: c.room, memory: { priority: 'upSupplier', linkTarget: 'up' }, ticksToLive: 1000, carry: { energy: 400 }, store: { energy: 400 },
+        pos: Object.assign(near(11, 11), { findInRange: () => [] }), getActiveBodyparts: () => 0,
+        transfer: (t, r) => { calls.push(['transfer', t.id]); return c.g.OK; }, travelTo: t => calls.push(['travel', t.id]) };
+    c.g.Memory.powerSpawnList = { R: [] };
+    sup.run(creep);
+    assert.deepEqual(calls[0], ['transfer', 'hub']);
+});
+
+
+// shardX E27N39: two 36-WORK upgraders, the upgrade link 20 tiles from the storage link.
+function hubCase({ work = 36, upgraders = 2, upEnergy = 500, hubEnergy = 0, upAt = [24, 15], hubAt = [4, 24] } = {}) {
+    const { h, g } = base();
+    const up = link('up', upAt[0], upAt[1], upEnergy), hub = link('hub', hubAt[0], hubAt[1], hubEnergy);
+    const sent = [];
+    for (const l of [up, hub]) l.transferEnergy = (to, n) => { sent.push([l.id, to.id, n]); return g.OK; };
+    g.Memory.linkRoles = { R: { up: 'up', store: 'hub', senders: [] } };
+    const storage = { id: 'storage', pos: near(5, 24), store: { energy: 168000, power: 0 } };
+    g.Game.getObjectById = id => ({ up, hub, storage })[id];
+    const body = Array.from({ length: work }, () => ({ type: 'WORK', hits: 100 }));
+    const creeps = Array.from({ length: upgraders }, () => ({ memory: { priority: 'upgrader' }, pos: near(upAt[0] + 1, upAt[1]), body }));
+    const room = { name: 'R', controller: { my: true, level: 7, ticksToDowngrade: 200000 }, storage, find: type => (type === g.FIND_MY_CREEPS ? creeps : []) };
+    g.Memory.roomsUnderAttack = [];
+    g.CONTROLLER_DOWNGRADE = { 7: 150000 };
+    g.WORK = 'WORK';
+    g.Memory.powerSpawnList = { R: [] };
+    return { h, g, room, up, hub, storage, sent, links: h.load('system.links') };
+}
+
+test('hub mode: upgraders burning more during a walk than a load holds keep the supplier at the storage link', () => {
+    const c = hubCase();
+    assert.equal(c.links.upgradeDraw(c.room, c.up), 72);
+    assert.equal(c.links.hubMode(c.room), true, '72 a tick for 20 tiles: 1,440 against a 400 load');
+    assert.equal(c.links.feedUpgrade(c.room), true, 'fed even with 500 in the upgrade link');
+    assert.equal(hubCase({ work: 4, upgraders: 1, upAt: [18, 24] }).links.hubMode(hubCase({ work: 4, upgraders: 1, upAt: [18, 24] }).room), false, '4 a tick for 14 tiles: walking still pays');
+});
+
+test('in hub mode the supplier fills the storage link, waits by it when full, and never walks to the controller', () => {
+    const c = hubCase({ hubEnergy: 300 });
+    const calls = [];
+    const creep = { room: c.room, memory: { priority: 'upSupplier', linkTarget: 'up' }, ticksToLive: 1000, carry: { energy: 400 }, store: { energy: 400 },
+        pos: Object.assign(near(5, 23), { findInRange: () => [] }), getActiveBodyparts: () => 0,
+        transfer: (t, r) => { calls.push(['transfer', t.id]); return c.g.OK; }, withdraw: (t, r) => { calls.push(['withdraw', t.id]); return c.g.OK; },
+        travelTo: t => calls.push(['travel', t.id]), upgradeController: () => calls.push(['upgrade']) };
+    const sup = c.h.load('creep.upsupplier');
+    sup.run(creep);
+    assert.deepEqual(calls[0], ['transfer', 'hub'], 'room in the link: in it goes');
+    // The link full (cooling down after a send): it waits beside it, loaded.
+    calls.length = 0;
+    c.hub.store.energy = 800; c.hub.store.getFreeCapacity = () => 0;
+    c.g.Game.time++;
+    sup.run(creep);
+    assert.ok(!calls.some(x => x[0] === 'travel' && x[1] === 'up') && !calls.some(x => x[0] === 'upgrade'), JSON.stringify(calls));
+    // Empty-handed: the next load from the storage.
+    calls.length = 0;
+    creep.carry = { energy: 0 }; creep.store = { energy: 0 };
+    c.g.Game.time++;
+    sup.run(creep);
+    assert.deepEqual(calls[0], ['withdraw', 'storage']);
+});
+
+
+test('upgrade throughput: the storage link\'s feed (800 less 3% every tile-distance ticks) plus the upgrade miner\'s source', () => {
+    const c = hubCase();                                  // links 20 apart
+    c.g.Memory.sourceList = { R: ['s0', 's1'] };
+    const source = { id: 's1', energyCapacity: 3000, pos: near(26, 17) };
+    const minerLink = link('m', 25, 16, 0);
+    c.g.Memory.linkRoles.R.senders = ['m'];
+    const get = c.g.Game.getObjectById;
+    c.g.Game.getObjectById = id => (id === 's1' ? source : id === 'm' ? minerLink : get(id));
+    c.g.LINK_LOSS_RATIO = 0.03;
+    c.g.ENERGY_REGEN_TIME = 300;
+    assert.equal(Math.round(c.links.upgradeThroughput(c.room) * 10) / 10, 48.5, '38.8 by the link and 9.7 from the miner');
+    c.g.Memory.linkRoles.R.store = null;
+    assert.equal(c.links.upgradeThroughput(c.room), Infinity, 'no storage link: nothing to size by');
+});
+
+test('upgrader WORK is capped to what can reach it: fewer upgraders first, the rest shared evenly', () => {
+    const { harness } = require('./harness');
+    const h = harness(), g = h.context;
+    h.load('runtime.memory').ensureInitialized();
+    const s5 = h.load('spawn.BuildCreeps5');
+    let rate = 48.5;
+    h.load('system.links').upgradeThroughput = () => rate;
+    const room = { name: 'R', controller: { level: 7 } };
+    const big = [].concat(Array(36).fill(g.WORK), Array(9).fill(g.MOVE), [g.CARRY]);
+    const work = b => b.filter(p => p === g.WORK).length;
+    let r = s5.capUpgraders(room, 2, big);
+    assert.equal(r.upgraderMax, 2);
+    assert.equal(work(r.upgraderConfig), 24, '2 x 24 = 48 of the 48.5 a tick, not 72');
+    assert.equal(r.upgraderConfig.filter(p => p === g.MOVE).length, 6);
+    rate = 30;
+    r = s5.capUpgraders(room, 2, big);
+    assert.deepEqual([r.upgraderMax, work(r.upgraderConfig)], [1, 30], 'one smaller upgrader');
+    rate = 100;
+    r = s5.capUpgraders(room, 2, big);
+    assert.deepEqual([r.upgraderMax, work(r.upgraderConfig)], [2, 36], 'fits: unchanged');
+    room.controller.level = 8;
+    rate = 10;
+    r = s5.capUpgraders(room, 1, big);
+    assert.equal(work(r.upgraderConfig), 36, 'RCL8: the game caps it');
+});

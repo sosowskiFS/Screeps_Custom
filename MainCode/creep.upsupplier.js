@@ -6,6 +6,10 @@ var creep_upSupplier = {
             creep.memory.priority = 'upSupplierNearDeath';
         }
 
+        // Hub mode (system.links.hubMode): it stays by the storage link, keeping it full, and leaves the
+        // walk to the link (upgraders burn a walked load before it arrives).
+        if (hubDuty(creep)) return;
+
         if (_.sum(creep.carry) == 0) {
             //Get from storage
             //Get power if available and powerSpawn is empty
@@ -91,6 +95,14 @@ var creep_upSupplier = {
                 }
                 delete creep.memory.onPoint;
                 var upLink = target || creep.room.storage;
+                // The upgrade link being fed (system.links.feedUpgrade): into the storage link beside the
+                // storage instead, which sends it on; no walk to the controller.
+                const links = require('system.links');
+                const hub = links.storageLink(creep.room);
+                if (target && target === links.upgradeLink(creep.room) && hub && links.feedUpgrade(creep.room) &&
+                    hub.store.getFreeCapacity(RESOURCE_ENERGY) > 0) {
+                    upLink = hub;
+                }
                 if (upLink) {
                     var transferResult = creep.transfer(upLink, RESOURCE_ENERGY);
                     if (transferResult == ERR_NOT_IN_RANGE) {
@@ -106,6 +118,35 @@ var creep_upSupplier = {
         }
     }
 };
+
+// Hub mode: power runs as usual (the power spawn is by the storage); otherwise a load of energy from the
+// storage, into the storage link whenever it has room, waiting beside it when it is full. True when it
+// handled the tick.
+function hubDuty(creep) {
+    const links = require('system.links');
+    if (!links.hubMode(creep.room) || (creep.carry[RESOURCE_POWER] || 0) > 0) return false;
+    const hub = links.storageLink(creep.room);
+    const storage = creep.room.storage;
+    const held = creep.carry[RESOURCE_ENERGY] || 0;
+    if (held > 0 && hub.store.getFreeCapacity(RESOURCE_ENERGY) > 0) {
+        if (creep.transfer(hub, RESOURCE_ENERGY) === ERR_NOT_IN_RANGE) creep.travelTo(hub, { range: 1, maxRooms: 1 });
+        else if (_.sum(creep.carry) <= hub.store.getFreeCapacity(RESOURCE_ENERGY) && !creep.pos.isNearTo(storage)) creep.travelTo(storage, { range: 1, maxRooms: 1 });
+        return true;
+    }
+    if (held === 0 && _.sum(creep.carry) === 0) {
+        // Power to run first, as always (the power spawn takes it from the storage too).
+        const pSpawn = powerSpawnOf(creep.room);
+        if (pSpawn && pSpawn.store.getFreeCapacity(RESOURCE_POWER) >= 50 && storage.store[RESOURCE_POWER] > 0) return false;
+        const result = creep.withdraw(storage, RESOURCE_ENERGY);
+        if (result === ERR_NOT_IN_RANGE) creep.travelTo(storage, { range: 1, maxRooms: 1 });
+        else if (result === OK && !creep.pos.isNearTo(hub)) creep.travelTo(hub, { range: 1, maxRooms: 1 });
+        return true;
+    }
+    // Loaded, the link full (cooling down): wait beside it, ready.
+    if (!creep.pos.isNearTo(hub)) creep.travelTo(hub, { range: 1, maxRooms: 1 });
+    handleMovementCoordination(creep);
+    return true;
+}
 
 function powerSpawnOf(room) {
     var list = Memory.powerSpawnList && Memory.powerSpawnList[room.name];
@@ -219,6 +260,7 @@ function handleMovementCoordination(creep) {
 }
 
 creep_upSupplier.energyTarget = energyTarget;
+creep_upSupplier.hubDuty = hubDuty;
 creep_upSupplier.linkLow = linkLow;
 creep_upSupplier.upgradersStarved = upgradersStarved;
 module.exports = creep_upSupplier;

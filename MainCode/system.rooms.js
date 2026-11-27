@@ -8,6 +8,35 @@ const { leastHits } = require('util.common');
 const market_buyers = require('market.FindBuyers');
 const maintenance = require('system.maintenance');
 
+// Walls held (pre-RCL8): once the weakest of a room's ramparts and walls has WALL_HOLD hits, nothing
+// more goes into them while it isn't under attack. The repair target leaves them out (so towers,
+// repairers, mules and workers skip them), no repairers are staffed (spawn.BuildCreeps5,
+// system.energyFlow.staffing), and what the repairs took goes to upgrading: reaching RCL8 matters
+// more than walls past 10M. It holds till the weakest is under WALL_RESUME (decay, or a new rampart),
+// so it doesn't flip with every tick of decay. Memory.wallHold[room] = 1 while held, checked every
+// WALL_CHECK ticks. shardX E19N44 kept 3 repairers on 10M ramparts on a small income.
+const WALL_HOLD = 10000000;
+const WALL_RESUME = 9000000;
+const WALL_CHECK = 100;
+function wallsHeld(room) {
+    return !!(room && Memory.wallHold && Memory.wallHold[room.name]) && (Memory.roomsUnderAttack || []).indexOf(room.name) === -1;
+}
+function updateWallHold(room) {
+    const hold = Memory.wallHold || (Memory.wallHold = {});
+    const was = !!hold[room.name];
+    let weakest = Infinity;
+    if (room.controller && room.controller.my && room.controller.level < 8) {
+        for (const s of runtimeCache.find(room, FIND_STRUCTURES)) {
+            if ((s.structureType === STRUCTURE_RAMPART && s.my) || (s.structureType === STRUCTURE_WALL && s.hitsMax)) weakest = Math.min(weakest, s.hits);
+        }
+    }
+    if (weakest !== Infinity && weakest >= WALL_HOLD) hold[room.name] = 1;
+    else if (weakest === Infinity || weakest < WALL_RESUME) delete hold[room.name];
+    // Changed: the repair target is picked again (it may be a wall, or should be one again).
+    if (was !== !!hold[room.name] && Memory.repairTarget) Memory.repairTarget[room.name] = undefined;
+    if (!Object.keys(hold).length) delete Memory.wallHold;
+}
+
 function processRoomManagement(thisRoom) {
     // Enter/leave low-CPU maintenance mode (finished RCL8 rooms with a healthy stockpile).
     maintenance.update(thisRoom);
@@ -76,14 +105,17 @@ function manageRoomStructures(thisRoom) {
         const siege = !!require('system.guardBoosts').roomState(thisRoom.name);
         const storageTarget = siege ? 500000 : 250000;
         const terminalTarget = siege ? 150000 : 50000;
-        if (Memory.energyNeedRooms.indexOf(thisRoom.name) === -1 && thisRoom.storage.store[RESOURCE_ENERGY] < storageTarget && thisRoom.terminal.store[RESOURCE_ENERGY] < terminalTarget) {
+        // Batteries it can crack count toward the storage target (system.batteries.stockCredit: not
+        // while defending or nearly dry), so it cracks its own before asking.
+        const stored = thisRoom.storage.store[RESOURCE_ENERGY] + require('system.batteries').stockCredit(thisRoom);
+        if (Memory.energyNeedRooms.indexOf(thisRoom.name) === -1 && stored < storageTarget && thisRoom.terminal.store[RESOURCE_ENERGY] < terminalTarget) {
             if (siege || thisRoom.storage.store[RESOURCE_ENERGY] < 100000) {
                 Memory.energyNeedRooms.unshift(thisRoom.name);
             } else {
                 Memory.energyNeedRooms.push(thisRoom.name);
             }
         } else if (Memory.energyNeedRooms.indexOf(thisRoom.name) != -1 &&
-            (thisRoom.storage.store[RESOURCE_ENERGY] >= storageTarget + 5000 || thisRoom.terminal.store[RESOURCE_ENERGY] >= terminalTarget)) {
+            (stored >= storageTarget + 5000 || thisRoom.terminal.store[RESOURCE_ENERGY] >= terminalTarget)) {
             let tempIndex = Memory.energyNeedRooms.indexOf(thisRoom.name);
             Memory.energyNeedRooms.splice(tempIndex, 1);
         }
@@ -125,6 +157,9 @@ function manageRoomStructures(thisRoom) {
     // Manage nuker
     manageNukerOperations(thisRoom);
 
+    if (Game.time % WALL_CHECK === 0) updateWallHold(thisRoom);
+    const held = wallsHeld(thisRoom);
+
     // Find repair target for room
     // An empty result is stored as "" (falsy), which used to force a full structure scan
     // every tick in rooms with nothing to repair. Retry those rooms every 50 ticks instead.
@@ -144,6 +179,7 @@ function manageRoomStructures(thisRoom) {
         const repairTarget = leastHits(runtimeCache.find(thisRoom, FIND_STRUCTURES, {
             filter: (structure) => {
                 if (young && structure.structureType === STRUCTURE_RAMPART && !guardSquads.shellRampartDue(thisRoom, structure)) return false;
+                if (held && (structure.structureType === STRUCTURE_RAMPART || structure.structureType === STRUCTURE_WALL)) return false;   // walls held
                 return (structure.structureType != STRUCTURE_ROAD && structure.structureType != STRUCTURE_CONTAINER && structure.hitsMax - structure.hits >= 200) ||
                     (structure.structureType == STRUCTURE_CONTAINER && structure.hitsMax - structure.hits >= 50000);
             }
@@ -258,4 +294,4 @@ function handleRoomFlags(thisRoom) {
     // For now, keeping this as a placeholder to maintain functionality
 }
 
-module.exports = { processRoomManagement, manageRoomStructures, handleRoomFlags, clearSourceContainers };
+module.exports = { processRoomManagement, manageRoomStructures, handleRoomFlags, clearSourceContainers, wallsHeld, updateWallHold, WALL_HOLD, WALL_RESUME };

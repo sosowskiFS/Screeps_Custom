@@ -64,6 +64,7 @@ test('RCL5+ defenders move at full speed unboosted: a MOVE for every RANGED_ATTA
 test('the MOVE-light defender (1 MOVE per 4 ranged) only with enough XZHO2 ready in a lab to boost its MOVE', () => {
     const { h, g } = setup();
     Object.assign(g, { LAB_BOOST_MINERAL: 30, LAB_BOOST_ENERGY: 20 });
+    g.Memory.settings.boostDefenders = 'always';     // when to boost is defense.boostGate's (boostGate.test.js)
     const s5 = h.load('spawn.BuildCreeps5');
     const lab = { id: 'lab', structureType: g.STRUCTURE_LAB, mineralType: 'RESOURCE_CATALYZED_ZYNTHIUM_ALKALIDE', mineralAmount: 100, store: { energy: 2000 } };
     const room = { name: 'W1N9', find: type => (type === g.FIND_MY_STRUCTURES ? [lab] : []) };
@@ -74,11 +75,17 @@ test('the MOVE-light defender (1 MOVE per 4 ranged) only with enough XZHO2 ready
     g.Game.time++;
     body = s5.buildOptimalDefender(5600, room);
     assert.deepEqual([moves(body), body.length - moves(body)], [8, 32], 'boostable: 8 MOVE carry 32 ranged');
+    // Before the attack proves serious (defense.boostGate closed): pairs, whatever the lab holds.
+    delete g.Memory.settings.boostDefenders;
+    g.Game.time++;
+    body = s5.buildOptimalDefender(5600, room);
+    assert.equal(moves(body) * 2, body.length, 'gate closed: pairs');
 });
 
 // shardX E23N31: whole bodies boosted against any boosted attacker, though it ran when outgunned.
 test('ranged boosts: none while defenders and towers already beat the healing; just enough parts when they do not', () => {
     const { g, room, staffing, h } = setup();
+    g.Memory.settings.boostDefenders = 'always';     // when to boost is defense.boostGate's (boostGate.test.js)
     g.BOOSTS.ranged_attack = { XKHO2: { rangedAttack: 4 } };
     g.BOOSTS[g.RANGED_ATTACK] = { XKHO2: { rangedAttack: 4 } };
     g.RESOURCE_CATALYZED_KEANIUM_ALKALIDE = 'XKHO2';
@@ -114,20 +121,96 @@ test('the ring standing with roads on its swamp tiles: defenders built for roads
     assert.deepEqual(count(s5.buildOptimalDefender(12900, room)), [25, 25], 'no ring roads: full speed anywhere');
 });
 
-test('ring roads are ready only when the ring holds and every swamp tile on it has its road', () => {
+test('ring roads are ready only when the ring holds, every swamp tile on it has its road, and 90% of its plain ones', () => {
     const { h, g } = setup();
     const s5 = h.load('spawn.BuildCreeps5');
     const builder = h.load('base.builder');
-    const roads = [{ structureType: g.STRUCTURE_ROAD, pos: { x: 10, y: 10 } }];
-    const room = { name: 'R', controller: { my: true, level: 8 }, find: type => (type === g.FIND_STRUCTURES ? roads : []) };
+    const road = (x, y) => ({ structureType: g.STRUCTURE_ROAD, pos: { x, y } });
+    const structures = [road(10, 10)];
+    const room = { name: 'R', controller: { my: true, level: 8 }, find: type => (type === g.FIND_STRUCTURES ? structures : []) };
     builder.planOf = () => ({});
     let holds = true;
     builder.ringHolds = () => holds;
     builder.ringSwampRoads = () => [10 * 50 + 10, 11 * 50 + 10];
-    assert.equal(s5.ringRoadsReady(room), false, 'a swamp tile without its road');
-    roads.push({ structureType: g.STRUCTURE_ROAD, pos: { x: 11, y: 10 } });
-    g.Game.time++;
-    assert.equal(s5.ringRoadsReady(room), true);
+    // Two swamp tiles, ten plain ones on y=20 (x 0-9), one of them under an old extension.
+    builder.ringRoads = () => [10 * 50 + 10, 11 * 50 + 10].concat(Array.from({ length: 10 }, (_, x) => x * 50 + 20));
+    structures.push({ structureType: g.STRUCTURE_EXTENSION, pos: { x: 9, y: 20 } });
+    for (let x = 0; x < 9; x++) structures.push(road(x, 20));
+    const ready = () => { g.Game.time++; return s5.ringRoadsReady(room); };
+    assert.equal(ready(), false, 'a swamp tile without its road');
+    structures.push(road(11, 10));
+    assert.equal(ready(), true, 'all 9 plain tiles a road can go on');
+    structures.splice(structures.findIndex(s => s.pos.x === 0 && s.pos.y === 20), 1);
+    assert.equal(ready(), false, '8 of 9 plain: under 90%, half speed on too much of it');
+    structures.push(road(0, 20));
     holds = false;
-    assert.equal(s5.ringRoadsReady(room), false, 'the ring not standing');
+    assert.equal(ready(), false, 'the ring not standing');
+});
+
+test('ringRoads: every ring tile a road can go on (no terrain wall, nothing planned there); the swamp ones a subset', () => {
+    const { h, g } = setup();
+    const builder = h.load('base.builder');
+    g.TERRAIN_MASK_SWAMP = 2;
+    g.Game.map.getRoomTerrain = () => ({ get: (x, y) => (x === 3 ? 1 : x === 4 ? 2 : 0) });
+    const room = { name: 'R', controller: { my: true, level: 6 } };
+    const plan = { structures: { [g.STRUCTURE_EXTENSION]: [5 * 50 + 10], [g.STRUCTURE_CONTAINER]: [6 * 50 + 10] } };
+    const ring = { r: [2 * 50 + 10, 3 * 50 + 10, 4 * 50 + 10, 5 * 50 + 10, 6 * 50 + 10], d: [] };
+    assert.deepEqual([...builder.ringRoads(room, plan, ring)], [2 * 50 + 10, 4 * 50 + 10, 6 * 50 + 10], 'not the wall, not the extension; a container is fine');
+    assert.deepEqual([...builder.ringSwampRoads(room, plan, ring)], [4 * 50 + 10]);
+    room.controller.level = 5;
+    assert.equal(builder.ringRoads(room, plan, ring).length, 0, 'below the ring level');
+});
+
+// Boosted TOUGH as the engine applies it: front to back, each part soaking hits / ratio, the rest in full.
+function toughMember(g, toughHits = 100) {
+    g.BOOSTS.tough = { XGHO2: { damage: 0.3 } };
+    return { id: 'm', hits: 5000, body: [].concat(
+        Array(10).fill(null).map((_, i) => ({ type: g.TOUGH, hits: i === 9 ? toughHits : 100, boost: 'XGHO2' })),
+        Array(40).fill({ type: g.RANGED_ATTACK, hits: 100 })) };
+}
+
+test('T3 TOUGH is a layer: 10 parts soak 3,333 raw at 0.3, everything past it lands in full', () => {
+    const { g, staffing } = setup();
+    const m = toughMember(g);
+    assert.equal(staffing.effectiveDamage(m, 1000), 300, 'inside the layer: 30%');
+    assert.equal(staffing.effectiveDamage(m, 3333), 1000);
+    assert.equal(staffing.effectiveDamage(m, 5333), 3000, 'the layer (1,000) and 2,000 past it');
+    assert.equal(staffing.effectiveDamage({ body: [{ type: g.RANGED_ATTACK, hits: 100 }] }, 800), 800, 'no TOUGH: all of it');
+    assert.equal(staffing.effectiveDamage({}, 800), 800, 'no body (power creep): all of it');
+});
+
+test('a broken layer soaks only what is left of it (healing refills the front last)', () => {
+    const { g, staffing } = setup();
+    const m = toughMember(g);
+    m.body = m.body.map((p, i) => (i < 9 ? Object.assign({}, p, { hits: 0 }) : p));   // one TOUGH left at 100
+    assert.equal(staffing.effectiveDamage(m, 2000), 1767, 'the last part soaks 333 raw (100 of it lands), the rest 1,667 in full');
+});
+
+test('rawNeeded inverts it: healing + 2,333 per 10 T3 TOUGH, not healing / 0.3', () => {
+    const { g, staffing } = setup();
+    const m = toughMember(g);
+    assert.equal(Math.round(staffing.rawNeeded(m, 1536)), 3869);
+    assert.equal(Math.round(staffing.rawNeeded(m, 600)), 2000, 'inside the layer');
+    for (const raw of [500, 3000, 4000, 9000]) assert.ok(Math.abs(staffing.effectiveDamage(m, staffing.rawNeeded(m, staffing.effectiveDamage(m, raw))) - staffing.effectiveDamage(m, raw)) <= 1);
+    assert.equal(staffing.rawNeeded({ body: [{ type: g.MOVE, hits: 100 }] }, 700), 700);
+});
+
+test('staffing against a T3-TOUGH member counts the layer once, not healing / 0.3', () => {
+    const { g, room, staffing } = setup({ towersEnergy: 0 });
+    g.BOOSTS.tough = { XGHO2: { damage: 0.3 } };
+    const lone = { id: 'x', owner: { username: 'Harabi' }, pos: { x: 24, y: 4, roomName: 'W1N9', getRangeTo: () => 0 },
+        body: [].concat(Array(10).fill({ type: g.TOUGH, hits: 100, boost: 'XGHO2' }), Array(30).fill({ type: g.RANGED_ATTACK, hits: 100 }),
+            Array(10).fill({ type: g.HEAL, hits: 100, boost: 'XLHO2' })) };
+    const find = room.find;
+    room.find = (type, opts) => (type === g.FIND_HOSTILE_CREEPS ? [lone] : find(type, opts));
+    g.Game.time++;
+    // 480 healing x 1.3 = 624 through 1,000 of TOUGH: 2,080 raw, 7 defenders of 320 (it was 624 / 0.3 = 2,080 too: inside the layer).
+    assert.equal(staffing.needed(room, 320), 7);
+    lone.body = lone.body.concat([]);
+    for (let i = 0; i < 10; i++) lone.body[40 + i] = { type: g.HEAL, hits: 100, boost: 'XLHO2' };
+    // Twice the healing: 1,248 effective = the whole layer (3,333 raw) + 248 past it = 3,581; healing / 0.3 said 4,160.
+    room.find = (type, opts) => (type === g.FIND_HOSTILE_CREEPS ? [lone, Object.assign({}, lone, { id: 'y', pos: lone.pos })] : find(type, opts));
+    g.Game.time++;
+    const n = staffing.needed(room, 320);
+    assert.ok(n < Math.ceil(4160 * 1.3 / 320), 'fewer than the flat model: ' + n);
 });

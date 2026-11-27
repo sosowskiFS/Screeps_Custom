@@ -90,7 +90,8 @@ function playerHostiles(room) {
 // Creeps in the room that would take each default boost now (the rules their roles boost by:
 // creep.upgrader, creep.repair, creep.combat). Another boost (WarBoosts staging): always wanted.
 const WANTS = {
-    [RESOURCE_CATALYZED_GHODIUM_ACID]: (room, creeps) => room.controller && room.controller.level >= 6 &&
+    // Not in a shardX room at RCL8 (system.xBoost.upgradeBoostUsed): emptied, its XGH2O is sent on.
+    [RESOURCE_CATALYZED_GHODIUM_ACID]: (room, creeps) => room.controller && room.controller.level >= 6 && require('system.xBoost').upgradeBoostUsed(room) &&
         creeps.some(c => c.memory.priority === 'upgrader' && !c.memory.hasBoosted && !c.memory.previousPriority),
     [RESOURCE_CATALYZED_LEMERGIUM_ACID]: (room, creeps) => Memory.roomsUnderAttack && Memory.roomsUnderAttack.includes(room.name) &&
         playerHostiles(room).length > 0 &&

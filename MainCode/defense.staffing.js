@@ -7,9 +7,10 @@
 // damage for free.
 // needed(room, perDefender): for each armed hostile, the raw damage it takes to beat the healing it
 // receives this tick (its own and its neighbours', supportHealing) by MARGIN, through its boosted
-// TOUGH (damage multiplier); less what our towers do to it at their range (energy permitting).
-// The easiest target sets the count: the towers and defenders focus one target. At least one
-// defender against a player, at most MAX_DEFENDERS.
+// TOUGH (rawNeeded); less what our towers do to it at their range (energy permitting). With a closed
+// rampart ring that is weighed over every spot the enemy can attack from (plan, below): only the
+// defenders the ramparts there can hold count, and boosts only go on where they beat it everywhere it
+// can step. At least one defender against a player, at most MAX_DEFENDERS.
 const runtimeCache = require('runtime.cache');
 const combatIntel = require('combat.intel');
 
@@ -29,19 +30,232 @@ function towerDamage(range) {
     return power * (1 - falloff * (range - near) / (far - near));
 }
 
-// Share of each hit a creep takes while its boosted TOUGH lasts (1 without).
-function toughFactor(creep) {
-    let factor = 1;
+// Boosted TOUGH as the engine applies it (the creep tick): the damage landing on a creep in a tick is
+// walked through its body front to back, each part soaking its hits / ratio of it at that ratio (boosted
+// TOUGH 0.3 to 0.7, every other part 1). Once the TOUGH is used up the rest lands in full. A part at 0
+// hits soaks nothing, and healing refills a body from the back, so a creep missing any hits has lost its
+// front TOUGH first. It used to be a flat multiplier on all damage (toughFactor): healing / 0.3 to beat a
+// full T3 member (5,120 for 1,536 healing) where healing + 2,333 per 10 TOUGH does it (3,869), and still
+// 0.3 with one TOUGH part left at 10 hits, just when a follow-up burst was closest to a kill.
+function damageRatio(part) {
+    if (part.type !== TOUGH || !part.boost || typeof BOOSTS === 'undefined' || !BOOSTS[TOUGH]) return 1;
+    const b = BOOSTS[TOUGH][part.boost];
+    return b && b.damage > 0 ? b.damage : 1;
+}
+// Hits a creep loses to `raw` damage this tick (before its healing).
+function effectiveDamage(creep, raw) {
+    if (!(raw > 0)) return 0;
+    let left = raw, reduce = 0;
     for (const part of creep.body || []) {
-        if (part.type !== TOUGH || part.hits <= 0 || !part.boost || typeof BOOSTS === 'undefined') continue;
-        const b = BOOSTS[TOUGH] && BOOSTS[TOUGH][part.boost];
-        if (b && b.damage !== undefined) factor = Math.min(factor, b.damage);
+        if (left <= 0) break;
+        const ratio = damageRatio(part);
+        const used = Math.min((part.hits || 0) / ratio, left);
+        reduce += used * (1 - ratio);
+        left -= used;
     }
-    return factor;
+    return raw - Math.round(reduce);
+}
+// The raw damage that takes `effective` hits off it this tick (the inverse of effectiveDamage).
+function rawNeeded(creep, effective) {
+    if (!(effective > 0)) return 0;
+    let left = effective, raw = 0;
+    for (const part of creep.body || []) {
+        if (left <= 0) break;
+        const hits = part.hits || 0;
+        if (hits <= 0) continue;
+        const ratio = damageRatio(part);
+        const take = Math.min(hits, left);
+        raw += take / ratio;
+        left -= take;
+    }
+    return raw + Math.max(0, left);
 }
 
 function rangeBetween(a, b) {
     return Math.max(Math.abs(a.x - b.x), Math.abs(a.y - b.y));
+}
+
+function activeTowers(room) {
+    return runtimeCache.find(room, FIND_MY_STRUCTURES, { filter: { structureType: STRUCTURE_TOWER } })
+        .filter(t => !t.store || (t.store[RESOURCE_ENERGY] || 0) >= 10);
+}
+function towersOn(towers, pos) {
+    return towers.reduce((n, t) => n + towerDamage(rangeBetween(t.pos, pos)), 0);
+}
+// The damage it takes to beat the healing on one hostile this tick by MARGIN, through its TOUGH.
+function beatHealing(target, intel) {
+    return rawNeeded(target, combatIntel.supportHealing(target, intel) * MARGIN);
+}
+
+// ---------------------------------------------------------------- where the enemy can stand
+// A quad beaten where it stands does not stay there: it backs off to heal, or shifts along the wall to
+// a spot fewer of our ramparts and towers reach (Harabi's squads retreat on a single hit of ~1,000 and
+// step straight back in; overpowered, they change target). So a group is sized for the region it can
+// attack from, not the tile it is on: every tile outside the ring, within 3 of one of our ramparts and
+// within REGION of the group (spotTable). At each such spot, what can land on the group's easiest
+// member: the towers' damage there, and one defender on each walkable rampart within 3 of it.
+//   deny   every spot in the region is beaten unboosted: defenders enough for its hardest spot.
+//   boost  every spot is beaten with the room's ranged boost on the defenders there, some only so: the
+//          defenders those spots hold, and the boosted parts the hardest of them needs. Not with the
+//          boost stock short of it.
+//   hold   some spot in reach is not beaten even fully boosted. The group can always step there, so
+//          more defenders or boosts would only move it. No boosts; HOLD_DEFENDERS, or up to HOLD_MAX
+//          when that many beat it where it is now (pressure where it stands, cheaply). They still fire,
+//          burst with the towers and take dismantlers; the walls are held by repairs.
+// It used to order defenders and boosts as if every defender reached the easiest target wherever it
+// stood: the cap of 8 (44,800 energy at RCL7, about all a shardX room's storage held) against a quad
+// parked by a corner that one rampart reaches, while the repairers waited for them to spawn.
+// Harabi with his speech trusted (combat.harabi): the whole force works his committed squad, and what
+// moves it is a burst of BURST_MIN on one member, not out-healing it, so that is the need.
+// No closed ring (young rooms), or an enemy inside it: the old rule, every defender on the easiest target.
+const REGION = 10;
+const HOLD_DEFENDERS = 2;
+const HOLD_MAX = 4;
+const SPOT_TTL = 50;
+const GROUP_LINK = 3;
+const spotTables = Object.create(null);    // heap: room -> { t, table }
+const modes = Object.create(null);         // heap: room -> last logged plan
+const lastEach = Object.create(null);      // heap: room -> the defender damage the spawner last sized for
+const DEFAULT_EACH = 250;
+
+// { spots: [{ x, y, posts }], outside } for a room with a closed ring, else null. Kept SPOT_TTL ticks (the
+// towers' damage at each spot is reckoned every tick, groupPlan: they run dry mid-siege).
+function spotTable(room) {
+    const hit = spotTables[room.name];
+    if (hit && Game.time >= hit.t && Game.time - hit.t < SPOT_TTL) return hit.table;
+    let table = null;
+    try { table = buildSpots(room); } catch (e) { table = null; }
+    spotTables[room.name] = { t: Game.time, table };
+    return table;
+}
+function buildSpots(room) {
+    if (typeof room.getTerrain !== 'function') return null;
+    const ring = require('system.safeMode').flood(room);
+    if (!ring || ring.open) return null;
+    const terrain = room.getTerrain();
+    const solid = new Set(), ramparts = [];
+    for (const s of runtimeCache.find(room, FIND_STRUCTURES)) {
+        if (s.structureType === STRUCTURE_RAMPART) { if (s.my) ramparts.push(s.pos); }
+        else if (s.structureType !== STRUCTURE_ROAD && s.structureType !== STRUCTURE_CONTAINER) solid.add(s.pos.x * 50 + s.pos.y);
+    }
+    if (!ramparts.length) return null;
+    const posts = ramparts.filter(r => !solid.has(r.x * 50 + r.y));
+    const near = new Uint8Array(2500);
+    for (const r of ramparts) for (let dx = -3; dx <= 3; dx++) for (let dy = -3; dy <= 3; dy++) {
+        const x = r.x + dx, y = r.y + dy;
+        if (x >= 1 && y >= 1 && x <= 48 && y <= 48) near[x * 50 + y] = 1;
+    }
+    const spots = [];
+    for (let k = 0; k < 2500; k++) {
+        if (!near[k] || !ring.outside[k] || solid.has(k)) continue;
+        const x = Math.floor(k / 50), y = k % 50;
+        if (terrain.get(x, y) & TERRAIN_MASK_WALL) continue;
+        let n = 0;
+        for (const p of posts) if (Math.max(Math.abs(p.x - x), Math.abs(p.y - y)) <= 3) n++;
+        spots.push({ x, y, posts: n });
+    }
+    return { spots, outside: ring.outside };
+}
+
+// Enemy groups: threats off the exit tiles within GROUP_LINK of one another. Against Harabi with his speech
+// trusted, his committed squad alone (the whole force goes there), its need a BURST_MIN burst.
+function groupsOf(room, intel) {
+    const harabi = require('combat.harabi');
+    const o = harabi.observe(room);
+    if (o && o.trusted) {
+        const squad = harabi.commitSquad(room, o);
+        const members = squad ? squad.members.filter(t => !combatIntel.onExit(t.pos)) : [];
+        if (members.length) return [{ members, burst: harabi.BURST_MIN }];
+    }
+    const threats = (intel.threats || []).filter(t => !combatIntel.onExit(t.pos));
+    const root = threats.map((_, i) => i);
+    const find = i => (root[i] === i ? i : (root[i] = find(root[i])));
+    for (let i = 0; i < threats.length; i++) for (let j = i + 1; j < threats.length; j++) {
+        if (rangeBetween(threats[i].pos, threats[j].pos) <= GROUP_LINK) root[find(i)] = find(j);
+    }
+    const groups = new Map();
+    threats.forEach((t, i) => {
+        const k = find(i);
+        if (!groups.has(k)) groups.set(k, { members: [] });
+        groups.get(k).members.push(t);
+    });
+    return [...groups.values()];
+}
+
+// One group's plan: { mode, defenders, parts }. each: one defender's unboosted damage; gain: what the
+// room's ranged boost adds a part; stock: boosted parts the room holds the mineral for.
+function groupPlan(group, intel, table, towers, each, gain, stock) {
+    let target = null, need = Infinity;
+    for (const m of group.members) {
+        const n = group.burst ? rawNeeded(m, group.burst) : beatHealing(m, intel);
+        if (n < need) { need = n; target = m; }
+    }
+    if (!target) return { mode: 'deny', defenders: 0, parts: 0 };
+    // Not near the walls yet (on its way in): it can go to any of them.
+    let region = table.spots.filter(s => group.members.some(m => rangeBetween(s, m.pos) <= REGION));
+    if (!region.length) region = table.spots;
+    const perPart = each / RANGED_POWER;
+    let mode = 'deny', defenders = 0, parts = 0;
+    for (const s of region) {
+        const short = need - towersOn(towers, s);
+        if (short <= 0) continue;
+        const cap = Math.min(s.posts, MAX_DEFENDERS);
+        if (cap * each >= short) { defenders = Math.max(defenders, Math.ceil(short / each)); continue; }
+        const extra = gain > 0 ? Math.ceil((short - cap * each) / gain) : Infinity;
+        if (extra <= cap * perPart && extra <= stock) {
+            mode = 'boost';
+            defenders = Math.max(defenders, cap);
+            parts = Math.max(parts, extra);
+            continue;
+        }
+        mode = 'hold';
+        break;
+    }
+    if (mode !== 'hold') return { mode, defenders, parts };
+    // Where it stands now: the spot nearest the target.
+    let here = null;
+    for (const s of region) if (!here || rangeBetween(s, target.pos) < rangeBetween(here, target.pos)) here = s;
+    const now = here ? Math.max(0, need - towersOn(towers, here)) : Infinity;
+    const k = here && now <= Math.min(here.posts, HOLD_MAX) * each ? Math.ceil(now / each) : 0;
+    return { mode, defenders: Math.max(HOLD_DEFENDERS, Math.min(HOLD_MAX, k)), parts: 0 };
+}
+
+// The room's plan for defenders of damage `each`: { mode, defenders, parts } summed over its groups, or
+// null where the geometry does not apply (no closed ring, or an enemy inside it). Cached per tick.
+function plan(room, each) {
+    const tick = runtimeCache.current();
+    const cache = tick.defenseGeometry || (tick.defenseGeometry = Object.create(null));
+    const key = room.name + ':' + each;
+    if (cache[key] !== undefined) return cache[key];
+    const intel = combatIntel.roomIntel(room);
+    const table = (intel.threats || []).length ? spotTable(room) : null;
+    if (!table || !table.spots.length || intel.threats.some(t => !combatIntel.onExit(t.pos) && !table.outside[t.pos.x * 50 + t.pos.y])) {
+        return (cache[key] = null);
+    }
+    const rangedBoost = require('defense.rangedBoost');
+    const tier = rangedBoost.forRoom(room);
+    const gain = boostGain(room);
+    // No boosts until the attack proves serious (defense.boostGate): planned with none, it holds instead.
+    const stock = require('defense.boostGate').open(room)
+        ? Math.floor(rangedBoost.stockOf(room, tier) / (typeof LAB_BOOST_MINERAL !== 'undefined' ? LAB_BOOST_MINERAL : 30)) : 0;
+    const towers = activeTowers(room);
+    const out = { mode: 'deny', defenders: 0, parts: 0, groups: 0 };
+    let left = stock;
+    for (const group of groupsOf(room, intel)) {
+        const p = groupPlan(group, intel, table, towers, Math.max(1, each), gain, left);
+        out.defenders += p.defenders;
+        out.parts += p.parts;
+        left -= p.parts;
+        out.groups++;
+        if (p.mode === 'hold' || (p.mode === 'boost' && out.mode === 'deny')) out.mode = p.mode;
+    }
+    return (cache[key] = out);
+}
+function noteMode(room, p) {
+    const was = modes[room.name];
+    const now = p ? p.mode + ' ' + p.defenders + (p.parts ? '+' + p.parts + 'b' : '') : 'legacy';
+    if (was !== now && p) console.log('[defense] ' + room.name + ': ' + now + ' (' + p.groups + ' group' + (p.groups === 1 ? '' : 's') + ')');
+    modes[room.name] = now;
 }
 
 // Defenders wanted now. perDefender: the damage one new defender deals a tick (its ranged parts).
@@ -49,25 +263,25 @@ function needed(room, perDefender) {
     const intel = combatIntel.roomIntel(room);
     const threats = intel.threats || [];
     if (!threats.length) return 0;
-    const towers = runtimeCache.find(room, FIND_MY_STRUCTURES, { filter: { structureType: STRUCTURE_TOWER } })
-        .filter(t => !t.store || (t.store[RESOURCE_ENERGY] || 0) >= 10);
     const each = Math.max(1, perDefender || 0);
-    let best = Infinity;
-    for (const target of threats) {
-        const heal = combatIntel.supportHealing(target, intel);
-        const required = heal * MARGIN / toughFactor(target);
-        const tower = towers.reduce((n, t) => n + towerDamage(rangeBetween(t.pos, target.pos)), 0);
-        best = Math.min(best, Math.ceil(Math.max(0, required - tower) / each));
-    }
+    lastEach[room.name] = each;
     const floor = intel.players ? 1 : 0;
+    const p = plan(room, each);
+    noteMode(room, p);
+    if (p) return Math.min(MAX_DEFENDERS, Math.max(floor, p.defenders));
+    const towers = activeTowers(room);
+    let best = Infinity;
+    for (const target of threats) best = Math.min(best, Math.ceil(Math.max(0, beatHealing(target, intel) - towersOn(towers, target.pos)) / each));
     return Math.min(MAX_DEFENDERS, Math.max(floor, best));
 }
 
-// Boosted ranged parts the defenders need right now: what the easiest target's healing still out-lasts,
-// after the towers and every defender in the room as it is (boosted parts counted boosted), at the extra
-// damage a part gets from the room's ranged boost (defense.rangedBoost.forRoom: 30 for XKHO2, 20 KHO2,
-// 10 KO). 0 when they already win: a quad that is outgunned runs, and shardX E23N31's defenders
-// boosted whole bodies whenever any attacker was boosted at all. Cached per tick.
+// Boosted ranged parts the defenders still need: with the geometry, those its plan boosts (only where
+// boosting beats the whole region the enemy can attack from), less the boosted ranged parts the room's
+// defenders already carry. Without it, what the easiest target's healing still out-lasts after the towers
+// and every defender as it is. 0 when they already win, or cannot even boosted: a quad outgunned runs, one
+// out of reach steps aside, and shardX E23N31's defenders boosted whole bodies whenever any attacker was
+// boosted at all. At the extra damage a part gets from the room's ranged boost (defense.rangedBoost.forRoom:
+// 30 for XKHO2, 20 KHO2, 10 KO). Cached per tick.
 function boostGain(room) {
     const rangedBoost = require('defense.rangedBoost');
     return RANGED_POWER * rangedBoost.multOf(rangedBoost.forRoom(room)) - RANGED_POWER;
@@ -79,18 +293,23 @@ function boostShortfall(room) {
     const intel = combatIntel.roomIntel(room);
     const threats = intel.threats || [];
     let parts = 0;
-    if (threats.length) {
-        const towers = runtimeCache.find(room, FIND_MY_STRUCTURES, { filter: { structureType: STRUCTURE_TOWER } })
-            .filter(t => !t.store || (t.store[RESOURCE_ENERGY] || 0) >= 10);
-        const ours = runtimeCache.find(room, FIND_MY_CREEPS).filter(c => c.memory && c.memory.priority === 'defender')
-            .reduce((n, c) => n + combatIntel.assess(c).ranged, 0);
-        let short = Infinity;
-        for (const target of threats) {
-            const required = combatIntel.supportHealing(target, intel) * MARGIN / toughFactor(target);
-            const tower = towers.reduce((n, t) => n + towerDamage(rangeBetween(t.pos, target.pos)), 0);
-            short = Math.min(short, required - tower - ours);
+    // None until the attack proves serious: long, a rampart critical, or one breached (defense.boostGate).
+    if (threats.length && require('defense.boostGate').open(room)) {
+        const defenders = runtimeCache.find(room, FIND_MY_CREEPS).filter(c => c.memory && c.memory.priority === 'defender');
+        // One defender's unboosted damage: the room's defenders' average.
+        const ranged = defenders.reduce((n, c) => n + (c.body || []).filter(b => b.type === RANGED_ATTACK && b.hits > 0).length, 0);
+        const boosted = defenders.reduce((n, c) => n + (c.body || []).filter(b => b.type === RANGED_ATTACK && b.hits > 0 && b.boost).length, 0);
+        // None out yet: the size the spawner last asked for (needed).
+        const each = defenders.length ? Math.round(ranged * RANGED_POWER / defenders.length) : (lastEach[room.name] || DEFAULT_EACH);
+        const p = plan(room, Math.max(1, each));
+        if (p) parts = Math.max(0, p.parts - boosted);
+        else {
+            const towers = activeTowers(room);
+            const ours = defenders.reduce((n, c) => n + combatIntel.assess(c).ranged, 0);
+            let short = Infinity;
+            for (const target of threats) short = Math.min(short, beatHealing(target, intel) - towersOn(towers, target.pos) - ours);
+            parts = short > 0 ? Math.ceil(short / boostGain(room)) : 0;
         }
-        parts = short > 0 ? Math.ceil(short / boostGain(room)) : 0;
     }
     return (cache[room.name] = parts);
 }
@@ -99,4 +318,5 @@ function rangedDamage(body) {
     return body.filter(p => p === RANGED_ATTACK).length * RANGED_POWER;
 }
 
-module.exports = { needed, boostShortfall, towerDamage, toughFactor, rangedDamage, MARGIN, MAX_DEFENDERS };
+module.exports = { needed, boostShortfall, plan, spotTable, towerDamage, effectiveDamage, rawNeeded, rangedDamage,
+    MARGIN, MAX_DEFENDERS, REGION, HOLD_DEFENDERS, HOLD_MAX };

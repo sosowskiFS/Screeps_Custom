@@ -183,6 +183,25 @@ test('closed / out-of-borders rooms are never scout targets, routes or candidate
     assert.match(expansion.invalidReason('E41N41', { t: g.Game.time, c: [1, 1], n: 2 }, { mine: [], bad: {} }), /closed/);
 });
 
+test('a walled-in bait room: its sponsor orders a deconstructor as large as it pays for, no CLAIM, with no free GCL slot', () => {
+    const { g, x } = setup('shard2', {
+        shardX: { progress: {}, bt: [{ r: 'E26N31', t: 'E28N31', h: 'shard2:E32N33', e: 'E30N30', cl: 0, k: 420, n: 0, wh: 79422836 }], bf: 0 },
+    });
+    g.Game.rooms = { E32N33: Object.assign(owned(g, 'E32N33'), { energyCapacityAvailable: 12900 }) };
+    g.Game.creeps = {};
+    g.Memory.xs = { mode: 'done', targets: [{ r: 'E28N31', h: 'shard2:E32N33', e: 'E30N30', t: 300 }] };
+    g.Game.time = 5025;
+    x.run();
+    const order = g.Memory.xs.queue.E32N33;
+    assert.equal(order && order.kind, 'xBait');
+    assert.equal(order.memory.dig, 1);
+    assert.equal(order.memory.claim, 0);
+    const body = x.spawnOrder('E32N33').body;
+    assert.equal(body.length, 50);
+    assert.equal(body.filter(p => p === g.WORK).length, 25);
+    assert.ok(!body.includes(g.CLAIM));
+});
+
 test('bait rooms: shardX reports them with its free GCL slots; once done, the target\'s sponsor still orders their creeps', () => {
     const { g, x, local } = setup('shard1', {
         shard2: { mode: 'done', targets: [{ r: 'E36N36', h: 'shard1:E28N48', e: 'E40N40', t: 300 }] },
@@ -258,7 +277,7 @@ test('while focused, a claimer or helper still on its way to a bait centre goes 
     g.Memory.xs = {};
     g.RoomPosition = function (x, y, roomName) { Object.assign(this, { x, y, roomName }); };
     const calls = [];
-    const traveller = memory => ({ name: memory.priority, memory, room: { name: 'E1N16' },
+    const traveller = memory => ({ name: memory.priority, memory, room: { name: 'E1N16' }, store: { getFreeCapacity: () => 0 },
         travelTo: target => calls.push([memory.priority, 'travel', target.roomName]), suicide: () => calls.push([memory.priority, 'suicide']) });
     // Its home is not a room here any more (this fixture): recall retires it on the spot.
     assert.equal(x.portalStep(traveller({ priority: 'helper', destination: 'W1N22', xTarget: 1, xShard: { c: 'W0N20' }, homeRoom: 'E1N16' })), true);
@@ -425,4 +444,20 @@ test('on shardX a promoted bait room leaves the bait rooms and is not fortified'
     x.run();
     assert.equal(g.Memory.bait.rooms.E5N15, undefined);
     assert.ok(!(g.Memory.xs.fortify || {}).E5N15);
+});
+
+test('a decoy bound for shardX takes a full load from its home before the portal, as helpers do', () => {
+    const { g, x } = setup('shard2', { shard2: { mode: 'claim', targets: [{ r: 'W1N9', h: 'shard2:E3N12', e: 'E0N10' }] } });
+    g.Memory.xs = { mode: 'claim', targets: [{ r: 'W1N9', h: 'shard2:E3N12', e: 'E0N10' }] };
+    g.RoomPosition = function (x, y, roomName) { Object.assign(this, { x, y, roomName }); };
+    g.RESOURCE_ENERGY = 'energy';
+    const storage = { my: true, store: { energy: 50000 } };
+    g.Game.rooms.E3N12 = { name: 'E3N12', storage, controller: { my: true } };
+    const calls = [];
+    const decoy = { name: 'b', memory: { priority: 'xBait', destination: 'W1N22', homeRoom: 'E3N12', claim: 0, xShard: { c: 'E0N10' } },
+        room: g.Game.rooms.E3N12, store: { getFreeCapacity: () => 100 },
+        withdraw: t => { calls.push(['withdraw', t === storage]); return g.ERR_NOT_IN_RANGE; },
+        travelTo: t => calls.push(['travel', t === storage ? 'storage' : t.roomName]) };
+    assert.equal(x.portalStep(decoy), true);
+    assert.deepEqual(calls, [['withdraw', true], ['travel', 'storage']], 'to the storage first, not the corner');
 });

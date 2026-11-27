@@ -149,18 +149,49 @@ test('scouts are requested for unknown or due-for-check rooms, never for observe
     assert.equal(remote.observeRequest('E5N5'), 'E6N5');
 });
 
-test('civilians wait at home while their remote is disabled', () => {
+test('a struck remote gets no new creeps but the ones out keep working it; one another player holds keeps them at home', () => {
     const { h, g, remote } = world();
     const tactics = h.load('combat.tactics');
     g.Game.time = 50;
-    remote.noteIncident('E6N5', 'test');
+    remote.noteIncident('E6N5', 'attacked by rival');
+    assert.equal(remote.isDisabled('E6N5'), true, 'spawning for it waits out the back-off');
     const moves = [];
     const creep = { room: { name: 'E5N6', find: () => [] }, pos: { x: 20, y: 20, roomName: 'E5N6' },
         memory: { homeRoom: 'E5N5' }, travelTo: target => moves.push(target.roomName || target.pos.roomName), move() {} };
     g.Game.rooms.E5N5 = { name: 'E5N5', storage: { pos: { x: 25, y: 25, roomName: 'E5N5' } } };
     g.Game.rooms.E5N6 = creep.room;
-    assert.equal(tactics.avoidDanger(creep, 'E6N5'), true);
-    assert.deepEqual(moves, ['E5N5']);
+    assert.equal(remote.workable('E6N5'), true);
+    assert.equal(tactics.avoidDanger(creep, 'E6N5'), false, 'it goes on to work it (it used to wait at home)');
+    assert.deepEqual(moves, []);
+    // Claimed, or reserved, by another player (last seen so): nothing to do there, it waits at home.
+    for (const seen of [{ o: 'rival' }, { r: 'rival' }]) {
+        g.Memory.remoteIntel = { E6N5: Object.assign({ t: 50, s: [], c: 1 }, seen) };
+        assert.equal(remote.workable('E6N5'), false);
+        moves.length = 0;
+        g.Game.time++;
+        assert.equal(tactics.avoidDanger(creep, 'E6N5'), true);
+        assert.deepEqual(moves, ['E5N5']);
+    }
+    g.Memory.remoteIntel = { E6N5: { t: 50, s: [], c: 1, r: 'Invader' } };
+    assert.equal(remote.workable('E6N5'), true, 'an Invader reservation is ours to break');
+    // In sight, its controller decides.
+    g.Game.rooms.E6N5 = { name: 'E6N5', controller: { reservation: { username: 'rival' } }, find: () => [] };
+    assert.equal(remote.workable('E6N5'), false);
+    g.Game.rooms.E6N5.controller = { reservation: { username: 'Montblanc' } };
+    assert.equal(remote.workable('E6N5'), true);
+    // Its miner died there and a mule is short: nothing new for it while its back-off runs, and not
+    // until it has been seen clear after that.
+    g.Memory.FarRoomsUnderAttack = []; g.Memory.FarClaimerNeeded = {};
+    g.Memory.remotePlan = { E5N5: { t: 1, list: [{ r: 'E6N5', id: 'a', x: 10, y: 10, trip: 136 }] } };
+    const far = h.load('spawn.BuildFarCreeps');
+    const room = { name: 'E5N5', energyCapacityAvailable: 1300 };
+    const out = [{ memory: { priority: 'farMule', homeRoom: 'E5N5', node: { id: 'a', r: 'E6N5' } } }];
+    assert.equal(far.nodeJob(room, out, false, false), null, 'struck: no miner, no more mules');
+    g.Game.time = g.Memory.remoteStatus.E6N5.until;
+    assert.equal(far.nodeJob(room, out, false, false), null, 'back-off over, not yet seen clear');
+    delete g.Game.rooms.E6N5;
+    remote.inspectRoom({ name: 'E6N5', controller: { reservation: { username: 'Montblanc' } }, find: () => [] });
+    assert.equal(far.nodeJob(room, out, false, false).role, 'farMiner', 'seen clear: staffed again');
 });
 
 test('round trips are cached and a large first plan spreads its path searches over ticks', () => {

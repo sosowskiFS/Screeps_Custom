@@ -3,6 +3,7 @@ const runtimeCache = require('runtime.cache');
 const defenseWatch = require('defense.watch');
 const maintenance = require('system.maintenance');
 const roads = require('system.roads');
+const hopper = require('defense.hopper');
 var tower_Operate = {
     run: function(tower, attackDuration, towerNum, roomIntel) {
         //My bit that computes "how much damage could my towers do to creep x?" counted inactive towers
@@ -74,7 +75,7 @@ var tower_Operate = {
             let defenders = _.filter(runtimeCache.current().roomCreeps[thisRoom.name], (creep) => creep.memory.priority == 'defender');
 
             let closestHostile = Game.getObjectById(Memory.towerPickedTarget[thisRoom.name]);
-            if (closestHostile && (closestHostile.pos.roomName != thisRoom.name || (isBorderPos(closestHostile.pos) && !killNow(closestHostile, thisRoom)))) {
+            if (closestHostile && (closestHostile.pos.roomName != thisRoom.name || (isBorderPos(closestHostile.pos) && !killNow(closestHostile, thisRoom) && !hopper.clear(thisRoom, closestHostile)))) {
                 closestHostile = null;
                 Memory.towerPickedTarget[thisRoom.name] = '';
             }
@@ -85,13 +86,14 @@ var tower_Operate = {
                 let allTowers = [];
 
                 if (roomIntel && roomIntel.hostiles && roomIntel.pHostiles && roomIntel.allTowers) {
-                    // On the border only when one volley kills it (killNow): it hops out otherwise.
-                    allHostiles = roomIntel.hostiles.filter((eCreep) => !isBorderPos(eCreep.pos) || killNow(eCreep, thisRoom));
+                    // On the border only when one volley kills it (killNow): it hops out otherwise. Or when
+                    // nothing waits across the border to heal it (defense.hopper.clear): it heals only itself there.
+                    allHostiles = roomIntel.hostiles.filter((eCreep) => !isBorderPos(eCreep.pos) || killNow(eCreep, thisRoom) || hopper.clear(thisRoom, eCreep));
                     pHostiles = roomIntel.pHostiles.filter((eCreep) => !isBorderPos(eCreep.pos));
                     allTowers = roomIntel.allTowers;
                 } else {
                     allHostiles = runtimeCache.find(tower.room, FIND_HOSTILE_CREEPS, {
-                        filter: (eCreep) => (!Memory.whiteList.includes(eCreep.owner.username) && (!isBorderPos(eCreep.pos) || killNow(eCreep, thisRoom)))
+                        filter: (eCreep) => (!Memory.whiteList.includes(eCreep.owner.username) && (!isBorderPos(eCreep.pos) || killNow(eCreep, thisRoom) || hopper.clear(thisRoom, eCreep)))
                     });
                     pHostiles = runtimeCache.find(tower.room, FIND_HOSTILE_POWER_CREEPS, {
                         filter: (eCreep) => (!Memory.whiteList.includes(eCreep.owner.username) && !isBorderPos(eCreep.pos))
@@ -121,7 +123,8 @@ var tower_Operate = {
                 let engagedDamage = 0;
                 const consider = (hostile, net, engaged, defenderDamage) => {
                     if (engaged) engagedDamage = Math.max(engagedDamage, defenderDamage);
-                    if (!(net > 0 || engaged) || isDrainBait(hostile, net)) return;
+                    // In safe mode they cannot heal (no intent but moving works): nothing is drain bait.
+                    if (!(net > 0 || engaged) || (!thisRoom.controller.safeMode && isDrainBait(hostile, net, thisRoom))) return;
                     if (!(net > 0) && !jointFireAllowed(thisRoom.name, defenderDamage)) return;
                     // A creep taking our walls down comes first (combat.intel.wallThreat), the fastest breaker
                     // first; then the quickest kill.
@@ -182,14 +185,11 @@ var tower_Operate = {
 
                     //Subtract target's TOUGH & HEAL damage soak
                     let damageReduction = 0;
-                    let boostedTough = undefined;
 
                     if (!thisRoom.controller.safeMode) {
                         allHostiles[thisHostile].body.forEach(function(thisPart) {
                             if (thisPart.hits > 0) {
-                                if (thisPart.type == TOUGH && thisPart.boost) {
-                                    boostedTough = thisPart.boost;
-                                } else if (thisPart.type == HEAL && thisPart.boost) {
+                                if (thisPart.type == HEAL && thisPart.boost) {
                                     damageReduction += HEAL_POWER * BOOSTS['heal'][thisPart.boost]['heal']
                                 } else if (thisPart.type == HEAL) {
                                     damageReduction += HEAL_POWER
@@ -221,12 +221,10 @@ var tower_Operate = {
                             });
                         }
 
-                        //Factor in damage reduction from Tough parts
-                        if (boostedTough) {
-                            flatDamage = flatDamage * BOOSTS['tough'][boostedTough]['damage']
-                        }
+                        // Through its boosted TOUGH, front to back as the engine does (defense.staffing).
+                        flatDamage = require('defense.staffing').effectiveDamage(allHostiles[thisHostile], flatDamage);
                     }
-                    
+
 
                     //Display the calculated damage total under the target
                     let dColor = 'green';
@@ -287,14 +285,11 @@ var tower_Operate = {
 
                     //Subtract target's TOUGH & HEAL damage soak
                     let damageReduction = 0;
-                    let boostedTough = undefined;
 
                     if (!thisRoom.controller.safeMode && pHostiles[thisHostile] && pHostiles[thisHostile].body) {
                         pHostiles[thisHostile].body.forEach(function(thisPart) {
                             if (thisPart.hits > 0) {
-                                if (thisPart.type == TOUGH && thisPart.boost) {
-                                    boostedTough = thisPart.boost;
-                                } else if (thisPart.type == HEAL && thisPart.boost) {
+                                if (thisPart.type == HEAL && thisPart.boost) {
                                     damageReduction += HEAL_POWER * BOOSTS['heal'][thisPart.boost]['heal']
                                 } else if (thisPart.type == HEAL) {
                                     damageReduction += HEAL_POWER
@@ -328,10 +323,7 @@ var tower_Operate = {
                         });
                     }
 
-                    //Factor in damage reduction from Tough parts
-                    if (boostedTough) {
-                        flatDamage = flatDamage * BOOSTS['tough'][boostedTough]['damage']
-                    }
+                    flatDamage = require('defense.staffing').effectiveDamage(pHostiles[thisHostile], flatDamage);
 
                     //Display the calculated damage total under the target
                     let dColor = 'green';
@@ -367,6 +359,13 @@ var tower_Operate = {
             // whenever the target was near full hits: a quad tops its members up every tick, so the
             // towers healed a scratched defender in the middle of a joint burst.
             const healCritical = c => !closestHostile || c.hits < c.hitsMax * HEAL_CRITICAL;
+            // A defender in reach of the enemy with damage parts shot off is mended before the towers
+            // shoot anything they can't kill this volley (mendTarget).
+            const mend = mendTarget(thisRoom, defenders, closestHostile, tower);
+            if (mend) {
+                tower.heal(mend);
+                didHeal = true;
+            }
             if (runtimeCache.current().roomCreeps[thisRoom.name]) {
                 if (Game.flags[thisRoom.name + "RoomOperator"]) {
                     const powerCreep = tower.pos.findClosestByRange(FIND_MY_POWER_CREEPS);
@@ -427,6 +426,10 @@ var tower_Operate = {
                     // with the defenders). A 2,000 storage + terminal floor kept W1N9's full towers
                     // silent after its stores ran low.
                     tower.attack(closestHostile);
+                } else {
+                    // Holding fire: mend the wall the enemy is breaking (fireRepair).
+                    const wall = fireRepair(tower, thisRoom);
+                    if (wall) tower.repair(wall);
                 }
             }
         } else if (tower.energy >= 10 && oneShotTarget(thisRoom, roomIntel)) {
@@ -526,6 +529,44 @@ function healCompare(a, b) {
 // True for boosted player creeps. (The old version returned from inside forEach: always false.)
 const HEAL_CRITICAL = 0.4;
 
+// Towers fire beside the defenders when together they out-damage the enemy's healing, but that sum
+// counts only the defenders' working parts. A defender with RANGED_ATTACK or ATTACK parts shot off
+// adds nothing for them, and the towers healed it only below HEAL_CRITICAL while they had a target:
+// it stood there crippled while the towers fired short of the heal. Now, in a fight (a defender
+// within 3 of a hostile, in position) where the towers' target isn't a kill this volley (killNow),
+// they heal such a defender first: each heal brings parts back that add their damage every tick
+// after. The one with the most damage parts down first, then the most hits missing. Heals already
+// given this tick are counted, so the towers spread over defenders rather than overheal one.
+// Returns the defender to heal, or null.
+let mendPlan = { t: -1, given: Object.create(null) };
+function towerHeal(range) {
+    const r = Math.min(Math.max(range, TOWER_OPTIMAL_RANGE), TOWER_FALLOFF_RANGE);
+    return TOWER_POWER_HEAL * (1 - TOWER_FALLOFF * (r - TOWER_OPTIMAL_RANGE) / (TOWER_FALLOFF_RANGE - TOWER_OPTIMAL_RANGE));
+}
+function deadDamageParts(creep) {
+    return (creep.body || []).filter(p => p.hits <= 0 && (p.type === RANGED_ATTACK || p.type === ATTACK)).length;
+}
+function mendTarget(room, defenders, target, tower) {
+    if (!defenders || !defenders.length) return null;
+    if (target && killNow(target, room)) return null;
+    if (mendPlan.t !== Game.time) mendPlan = { t: Game.time, given: Object.create(null) };
+    const white = Memory.whiteList || [];
+    const hostiles = runtimeCache.find(room, FIND_HOSTILE_CREEPS).filter(h => !(h.owner && white.includes(h.owner.username)));
+    if (!hostiles.length) return null;
+    let best = null, bestDead = 0, bestMissing = 0;
+    for (const d of defenders) {
+        const missing = d.hitsMax - d.hits - (mendPlan.given[d.id] || 0);
+        if (missing <= 0) continue;
+        const dead = deadDamageParts(d);
+        if (!dead || !hostiles.some(h => d.pos.inRangeTo(h, 3))) continue;
+        if (dead > bestDead || (dead === bestDead && missing > bestMissing)) {
+            best = d; bestDead = dead; bestMissing = missing;
+        }
+    }
+    if (best) mendPlan.given[best.id] = (mendPlan.given[best.id] || 0) + towerHeal(tower.pos.getRangeTo(best));
+    return best;
+}
+
 // A tower's repair at a range against its best (800 at TOWER_OPTIMAL_RANGE or less, a quarter from
 // TOWER_FALLOFF_RANGE): the same 10 energy buys a quarter of the hits from far off.
 function repairEfficiency(tower, target) {
@@ -547,6 +588,28 @@ function worthRepair(tower, target) {
     if (target.structureType === STRUCTURE_ROAD) return true;
     if (repairEfficiency(tower, target) >= REPAIR_MIN_EFFICIENCY) return true;
     return target.hits < CRITICAL_BARRIER;
+}
+
+// Under attack the towers never repaired: holding fire (no target worth a shot, the Harabi hold, joint fire
+// suspended) they stood idle at full energy while a quad wore a rampart down. Now a tower holding fire mends
+// the barrier under fire that falls soonest (combat.intel.barriersUnderFire), when it is within FIRE_URGENT
+// ticks of breaking, or FIRE_ALONE with no repairer in the room. Only at REPAIR_MIN_EFFICIENCY or better
+// (a repairer does 100 hits an energy, a tower 80 within 5 tiles), and never below FIRE_RESERVE energy:
+// the burst comes first. Returns the structure to repair, or null.
+const FIRE_RESERVE = 500;
+const FIRE_URGENT = 300;
+const FIRE_ALONE = 1500;
+function fireRepair(tower, room) {
+    if ((tower.store ? tower.store[RESOURCE_ENERGY] || 0 : tower.energy || 0) < FIRE_RESERVE) return null;
+    const list = require('combat.intel').barriersUnderFire(room);
+    if (!list.length) return null;
+    const creeps = (runtimeCache.current().roomCreeps || {})[room.name] || [];
+    const alone = !creeps.some(c => c.memory && typeof c.memory.priority === 'string' && c.memory.priority.indexOf('repair') === 0);
+    for (const b of list) {
+        if (repairEfficiency(tower, b.structure) < REPAIR_MIN_EFFICIENCY) continue;
+        return b.ttb < FIRE_URGENT || (alone && b.ttb < FIRE_ALONE) ? b.structure : null;
+    }
+    return null;
 }
 
 // Ticks between tower repairs from the room's spare energy (system.energyFlow.budget): the towers
@@ -620,10 +683,13 @@ function determineCreepThreat(eCreep, totalHostiles) {
 
 // Tower-drain bait: within 2 tiles of an exit (it steps out to heal before dying) and not
 // killable within 2 ticks. Shooting it only spends energy. Creeps damaging structures are
-// always worth shooting.
-function isDrainBait(hostile, netDamage) {
+// always worth shooting. Nor is it bait with nothing to heal it across the border (defense.hopper:
+// our vision or the observer there) while a visit costs it more than a tick out heals back: shard2
+// E12N15's 21-HEAL hopper (252 a tick) lost ~2,100 a visit and was never shot.
+function isDrainBait(hostile, netDamage, room) {
     if (defenseWatch.edgeDistance(hostile.pos) > 2) return false;
     if (netDamage * 2 >= hostile.hits) return false;
+    if (room && hopper.fireAt(room, hostile, netDamage)) return false;
     return !defenseWatch.isSieging(hostile);
 }
 
@@ -640,15 +706,17 @@ function killNow(hostile, room) {
         if ((t.store ? t.store[RESOURCE_ENERGY] || 0 : t.energy || 0) < 10 || (t.isActive && !t.isActive())) continue;
         damage += staffing.towerDamage(t.pos.getRangeTo(hostile));
     }
-    damage *= staffing.toughFactor(hostile);
+    damage = staffing.effectiveDamage(hostile, damage);
     const healOf = (creep, adjacent) => (creep.body || []).reduce((n, p) => {
         if (p.type !== HEAL || p.hits <= 0) return n;
         const table = typeof BOOSTS !== 'undefined' && BOOSTS.heal;
         const boost = p.boost && table && table[p.boost] ? table[p.boost][adjacent ? 'heal' : 'rangedHeal'] : 1;
         return n + (adjacent ? HEAL_POWER : RANGED_HEAL_POWER) * boost;
     }, 0);
-    let heal = healOf(hostile, true);
-    for (const other of runtimeCache.find(room, FIND_HOSTILE_CREEPS)) {
+    // In safe mode hostiles can only move: no healing counts against the volley.
+    const safe = !!(room.controller && room.controller.safeMode);
+    let heal = safe ? 0 : healOf(hostile, true);
+    for (const other of safe ? [] : runtimeCache.find(room, FIND_HOSTILE_CREEPS)) {
         if (other.id === hostile.id) continue;
         const r = other.pos.getRangeTo(hostile);
         if (r <= 3) heal += healOf(other, r <= 1);
@@ -674,9 +742,11 @@ function isBorderPos(pos) {
 
 tower_Operate.isDrainBait = isDrainBait; // exposed for tests
 tower_Operate.killNow = killNow;
+tower_Operate.mendTarget = mendTarget;
 tower_Operate.budgetRepairDelay = budgetRepairDelay;
 tower_Operate.worthRepair = worthRepair;
 tower_Operate.repairEfficiency = repairEfficiency;
 tower_Operate.oneShotTarget = oneShotTarget;
+tower_Operate.fireRepair = fireRepair;
 tower_Operate.PROBE_TICKS = PROBE_TICKS;
 module.exports = tower_Operate;

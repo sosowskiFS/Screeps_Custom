@@ -120,6 +120,8 @@ function overflowLink(room) {
     return require('system.links').storageLink(room);   // the storage receiver
 }
 function overflowSource(creep) {
+    // Feeding the upgrade link (system.links.feedUpgrade): its energy is for the upgraders.
+    if (creep.room && require('system.links').feedUpgrade(creep.room)) return null;
     const link = creep.room && overflowLink(creep.room);
     const free = creep.store ? creep.store.getFreeCapacity(RESOURCE_ENERGY) : 0;
     const have = link ? link.store[RESOURCE_ENERGY] || 0 : 0;

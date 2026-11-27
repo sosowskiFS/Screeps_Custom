@@ -5,7 +5,8 @@
 // the free tiles next to the controller, one site at a time, and keeps those walls at WALL_HITS
 // (light: a lone declaimer can't reach the controller, the attacker has to bring something to break a
 // wall). At RCL3 it places one tower, builds it, and keeps it full (TOWER_FILL). From the claim on it
-// also keeps a spawn site in the room, built to SPAWN_BAIT below RCL3 (spawnBait).
+// also keeps a spawn site in the room, built to SPAWN_BAIT below RCL3 (spawnBait). Both go on the room's
+// planned tiles (spotFor), so a decoy promoted to a full room needs nothing moved.
 // From RCL3 it builds the room's whole planned base, one site at a time (buildBase,
 // base.builder.decoyNext), so it looks like a full room: the attacker went past bare decoys for
 // the primary rooms. It upgrades when there is nothing more its level allows, and sooner when the
@@ -14,6 +15,10 @@
 // (fillSpawning). Any creep arriving from the sponsor works alongside it.
 // A controller it can do nothing with (owned or reserved by someone else, upgrade-blocked) is noted
 // for system.bait (not sent to again until the block ends) and the creep is recycled.
+// Walled in (creep.breach: the weakest way through, shardX E26N31's 47,36): every creep breaking a way
+// notes what is left in it (system.bait noteWalls). A claimer facing more than DIG_HITS, and more than
+// it breaks before it dies, goes: the sponsor sends a deconstructor (memory.dig) instead, which flees
+// and kites as every decoy does (run), breaks the same way through, and goes once it is open.
 const combat = require('combat.tactics');
 const bait = require('system.bait');
 
@@ -48,6 +53,14 @@ function towerSpot(room) {
         }
     }
     return best;
+}
+
+// The tile for the spawn bait or the first tower: the room's plan (base.builder.decoySpot; planned from the
+// claim), so a decoy promoted to a full room has them where its base needs them. null: wait (not planned
+// yet, or the planned tiles are taken for now). Only a room no base fits uses towerSpot.
+function spotFor(room, kind) {
+    const spot = require('base.builder').decoySpot(room, kind);
+    return spot === undefined ? towerSpot(room) : spot;
 }
 
 // The free tiles next to the controller to wall: none next to a source (harvesting tiles), and none
@@ -130,6 +143,16 @@ function harvest(creep) {
 }
 
 // Tower work at RCL3+: a site placed, built, the tower filled. Returns true when it used the tick.
+// Occupied room: every tower of ours with room for energy, nearest first, filled to the top.
+function fillTowers(creep) {
+    const towers = creep.room.find(FIND_MY_STRUCTURES, { filter: { structureType: STRUCTURE_TOWER } })
+        .filter(t => t.store.getFreeCapacity(RESOURCE_ENERGY) > 0);
+    const target = towers.length > 1 ? creep.pos.findClosestByRange(towers) : towers[0];
+    if (!target) return false;
+    if (creep.transfer(target, RESOURCE_ENERGY) === ERR_NOT_IN_RANGE) creep.travelTo(target, { range: 1 });
+    return true;
+}
+
 function tower(creep) {
     const room = creep.room, c = room.controller;
     if (!(CONTROLLER_STRUCTURES[STRUCTURE_TOWER][c.level] > 0)) return false;
@@ -142,7 +165,7 @@ function tower(creep) {
     }
     const site = room.find(FIND_MY_CONSTRUCTION_SITES, { filter: { structureType: STRUCTURE_TOWER } })[0];
     if (!site) {
-        const spot = towerSpot(room);
+        const spot = spotFor(room, 'tower');
         if (!spot) return false;
         room.createConstructionSite(spot.x, spot.y, STRUCTURE_TOWER);
         return false;
@@ -164,7 +187,7 @@ function spawnBait(creep) {
         return true;
     }
     if (room.find(FIND_MY_SPAWNS).length || (mark.spawnAt !== undefined && Game.time < mark.spawnAt + SPAWN_RETRY)) return false;
-    const spot = towerSpot(room);
+    const spot = spotFor(room, 'spawn');
     if (spot && room.createConstructionSite(spot.x, spot.y, STRUCTURE_SPAWN) === OK) mark.spawnAt = Game.time;
     return false;
 }
@@ -214,6 +237,14 @@ function work(creep) {
     if (creep.memory.full && !creep.store[RESOURCE_ENERGY]) creep.memory.full = false;
     if (!creep.memory.full && !creep.store.getFreeCapacity(RESOURCE_ENERGY)) creep.memory.full = true;
     if (!creep.memory.full) return harvest(creep);
+    // Occupied (armed hostiles in the room): building is wasted, they break sites and new walls as
+    // they go up. Towers filled to the top first, then the controller (its timer low, the controller
+    // before anything).
+    if (combat.armedThreats(creep.room).length) {
+        if (!timerLow(creep) && fillTowers(creep)) return;
+        if (creep.upgradeController(c) === ERR_NOT_IN_RANGE) creep.travelTo(c, { range: 3 });
+        return;
+    }
     if (!timerLow(creep)) {
         if (walls(creep)) return;
         if (spawnBait(creep)) return;
@@ -224,6 +255,32 @@ function work(creep) {
     if (creep.upgradeController(c) === ERR_NOT_IN_RANGE) creep.travelTo(c, { range: 3 });
 }
 
+// A walled-in room's deconstructor (system.bait digBody): breaks the way to the controller, the same
+// weakest-first one the claimers take (creep.breach), and notes what is left for the sponsor's next
+// order. The way open (or the room ours), it goes: a claimer comes next.
+function dig(creep, c) {
+    const room = creep.room, user = creep.owner.username;
+    if (c.my) {
+        bait.noteWalls(room.name, 0);
+        return creep.suicide();
+    }
+    if (c.owner || (c.reservation && c.reservation.username !== user)) {
+        require('system.expansion').record(room);
+        return give(creep, Game.time + BLOCK_RETRY);
+    }
+    if (!creep.getActiveBodyparts(WORK)) return creep.suicide();
+    const breach = require('creep.breach');
+    const busy = breach.breach(creep, c, 1);
+    const left = breach.left(creep);
+    if (left !== undefined) bait.noteWalls(room.name, left);
+    if (busy) return;
+    if (left === 0 || creep.pos.inRangeTo(c, 1)) {
+        bait.noteWalls(room.name, 0);
+        return creep.suicide();
+    }
+    creep.travelTo(c, { range: 1 });     // between searches (creep.breach CHECK_EVERY)
+}
+
 function run(creep) {
     const dest = creep.memory.destination;
     if (Game.shard.name !== 'shardX' || !dest) {
@@ -231,24 +288,25 @@ function run(creep) {
         return;
     }
     if (combat.escape(creep)) return;
-    // While armed hostiles are in this room, every move keeps out of their reach.
-    if (combat.armedThreats(creep.room).length) {
+    // While armed hostiles are in this room, or hold the one it is going to, every move keeps out of
+    // their reach: in each room it can see (ours nearby give it vision), their reach is a wall.
+    // A decoy doesn't wait outside a camped room (as helpers do): it goes on in, round their reach,
+    // and when they close on it escape kites it away, over a border if need be. They chase it off
+    // their post, and it slips in to the controller when that leaves a way through. Decoys used to
+    // park in the highway as soon as they saw their room held (shardX E27N39).
+    if (combat.armedThreats(creep.room).length || combat.unsafeToEnter(dest)) {
         const travelTo = creep.travelTo;
         creep.travelTo = (target, options = {}) => travelTo.call(creep, target, Object.assign({}, options, {
             roomCallback: (name, matrix) => combat.avoidReach(name, options.roomCallback ? options.roomCallback(name, matrix) || matrix : matrix),
         }));
     }
     if (creep.room.name !== dest) {
-        if (combat.unsafeToEnter(dest)) {
-            const { x, y } = creep.pos;
-            if (x <= 1 || y <= 1 || x >= 48 || y >= 48) creep.travelTo(new RoomPosition(25, 25, creep.room.name), { range: 20, maxRooms: 1 });
-            return;
-        }
         creep.travelTo(new RoomPosition(25, 25, dest), { range: 20 });
         return;
     }
     const c = creep.room.controller;
     if (!c) return give(creep, Game.time + 100000);
+    if (creep.memory.dig) return dig(creep, c);
     if (c.my) return work(creep);
     const user = creep.owner.username;
     if (c.owner || (c.reservation && c.reservation.username !== user)) {
@@ -258,11 +316,19 @@ function run(creep) {
     }
     if (c.upgradeBlocked > 0) return give(creep, Game.time + c.upgradeBlocked);
     if (!creep.getActiveBodyparts(CLAIM)) return give(creep, Game.time + 1);
+    require('creep.claimer').signClaim(creep, c);   // signed as it claims (creep.claimer CLAIM_SIGN)
     const result = creep.claimController(c);
     if (result === ERR_NOT_IN_RANGE) {
         // Walls (our own old ones, left up by the attacker) or someone's ramparts closing the
         // controller off, next to it or further out: break the first on the way (creep.breach).
-        if (!require('creep.breach').breach(creep, c, 1)) creep.travelTo(c, { range: 1 });
+        // More than a deconstructor's worth, and more than it breaks in the life it has left: it goes,
+        // and the sponsor sends a deconstructor (system.bait) next.
+        const breach = require('creep.breach');
+        const busy = breach.breach(creep, c, 1);
+        const left = breach.left(creep);
+        if (left !== undefined) bait.noteWalls(dest, left);
+        if (left >= bait.DIG_HITS && left > breach.power(creep) * (creep.ticksToLive || 0)) return creep.suicide();
+        if (!busy) creep.travelTo(c, { range: 1 });
     }
     else if (result === OK) bait.claimed(dest, creep.memory.baitFor);
     else if (result === ERR_GCL_NOT_ENOUGH) {

@@ -85,6 +85,8 @@ function tier(resource) {
 
 function keepFloor(room, resource) {
     if (resource === RESOURCE_OPS) return OPS_KEEP;
+    // Banked energy (system.batteries): only what is above its largest stockpile is excess.
+    if (resource === RESOURCE_BATTERY) return require('system.batteries').BATTERY_CAP;
     if (disposable(resource)) return 0;
     const reserved = require('system.guardBoosts').reserved(room.name, resource);
     if (reserved) return Math.max(KEEP_USEFUL, reserved);

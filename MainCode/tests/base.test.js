@@ -109,6 +109,19 @@ test('one due room looks for a step each tick; a room with nothing due does not 
     assert.equal(turn(false, true, true), null, 'one room a tick');
 });
 
+test('a new migration target starts a new migration: no done mark or step left from the last target', () => {
+    const existing = [];
+    const { g, room, builder } = builderRoom(6, existing);
+    builder.planRoom(room);
+    const storage = builder.planOf('W1N1').structures.storage[0];
+    existing.push({ id: 'st', structureType: g.STRUCTURE_STORAGE, my: true, pos: { x: X(storage), y: Y(storage), roomName: 'W1N1', lookFor: () => [] } });
+    g.Memory.baseMigrate = { W1N1: { done: 500, next: 550, step: { id: 'old', kind: 'extension', phase: 'destroy' } } };
+    g.Game.time = 900;
+    assert.ok(builder.planMigration(room), 'a target fits round the storage');
+    assert.equal(g.Memory.basePlan.W1N1.mg, 1);
+    assert.equal(g.Memory.baseMigrate.W1N1, undefined);
+});
+
 test('planned tiles behind terrain move once: a factory and an extension across a wall come back to the core side', () => {
     const { g, room, builder } = builderRoom(8);
     builder.planRoom(room);
@@ -663,7 +676,7 @@ test('while extension sites are unfinished, an unstarted terminal site goes; a s
 
 test('below RCL8 an established room ramparts its spawns, towers and storage only, and unstarted ramparts elsewhere go', () => {
     const existing = [];
-    const { g, room, sites, builder } = builderRoom(7, existing);
+    const { h, g, room, sites, builder } = builderRoom(7, existing);
     room.terminal = { my: true, store: { energy: 0 } };          // established
     builder.planRoom(room);
     buildCore(g, builder, room, existing);
@@ -890,9 +903,23 @@ test('nothing for the base behind a terrain wall: E19N44\'s spawn at 36,30, near
     assert.equal(builder.behindWall(room, plan, 36 * 50 + 30, g.STRUCTURE_LINK), false, 'links go where their job is');
 });
 
+// The core a wiped room puts back before its ring (base.builder.coreStands): what the level below has.
+function standCore(g, builder, room, existing, rcl) {
+    const plan = builder.planOf(room.name);
+    const types = { spawn: g.STRUCTURE_SPAWN, tower: g.STRUCTURE_TOWER, storage: g.STRUCTURE_STORAGE, extension: g.STRUCTURE_EXTENSION };
+    for (const kind in types) {
+        const n = kind === 'spawn' ? 1 : g.CONTROLLER_STRUCTURES[types[kind]][rcl - 1];
+        for (const t of plan.structures[kind].slice(0, n)) {
+            existing.push({ id: kind + t, structureType: types[kind], my: true, hits: 1000, pos: { x: X(t), y: Y(t), roomName: room.name, lookFor: () => [] } });
+        }
+    }
+}
+
 test('a young RCL6 room keeps its ring ramparts at the shell cap: they count as protected, so they get repaired', () => {
-    const { h, g, room, builder } = builderRoom(6);
+    const existing = [];
+    const { h, g, room, builder } = builderRoom(6, existing);
     builder.planRoom(room);
+    standCore(g, builder, room, existing, 6);
     const guards = h.load('system.guardSquads');
     const ring = builder.ringTiles(room, builder.planOf(room.name)).r;
     assert.ok(ring.length > 0);
@@ -902,6 +929,42 @@ test('a young RCL6 room keeps its ring ramparts at the shell cap: they count as 
     assert.equal(guards.shellRampartDue(room, rampart(ring[0], 60000)), false, 'at its cap: left');
     const off = [X(ring[0]) * 50 + 1].find(t => !ring.includes(t));
     assert.equal(guards.protectedRampart(room, rampart(off, 100)), false, 'a stray rampart is not');
+});
+
+// shardX E27N39, wiped at RCL7: its outer ramparts went up alongside its spawn, towers and extensions.
+test('a room wiped at its level puts its core back before its ring: no ring sites or ring repairs till then', () => {
+    const existing = [];
+    const { h, g, room, sites, builder } = builderRoom(7, existing);
+    builder.planRoom(room);
+    const plan = builder.planOf(room.name);
+    const ring = builder.ringTiles(room, plan);
+    const ringAll = new Set(ring.r.concat(ring.d));
+    // A spawn and one tower back up; an old ring site not started yet.
+    for (const [kind, type] of [['spawn', g.STRUCTURE_SPAWN], ['tower', g.STRUCTURE_TOWER]]) {
+        const t = plan.structures[kind][0];
+        existing.push({ id: kind, structureType: type, my: true, hits: 1000, pos: { x: X(t), y: Y(t), roomName: room.name, lookFor: () => [] } });
+    }
+    const removed = [];
+    const old = { structureType: g.STRUCTURE_RAMPART, progress: 0, pos: { x: X(ring.r[0]), y: Y(ring.r[0]), roomName: room.name }, remove: () => removed.push('ring') };
+    const find = room.find;
+    room.find = (type, opts) => (type === g.FIND_MY_CONSTRUCTION_SITES ? [old] : find(type, opts));
+    assert.equal(builder.coreStands(room, plan), false);
+    builder.buildRoom(room);
+    assert.ok(removed.length > 0, 'the unstarted ring site goes');
+    const ringSite = ([x, y, type]) => ringAll.has(x * 50 + y) && (type === g.STRUCTURE_RAMPART || type === g.STRUCTURE_ROAD);
+    assert.ok(!sites.some(ringSite), 'no ring ramparts or roads (the controller walls stay): ' + sites.filter(ringSite));
+    assert.ok(sites.some(([, , type]) => type === g.STRUCTURE_TOWER), 'the towers come first');
+    assert.equal(builder.onRing(room, ring.r[0]), false, 'ring ramparts are not repaired to its cap meanwhile');
+
+    // Everything the level below had stands again: the ring comes back.
+    existing.length = 0;
+    standCore(g, builder, room, existing, 7);
+    g.Game.time++;
+    assert.equal(builder.coreStands(room, plan), true);
+    assert.equal(builder.onRing(room, ring.r[0]), true);
+    room.find = find;
+    builder.buildRoom(room);
+    assert.ok(sites.some(([x, y, type]) => type === g.STRUCTURE_RAMPART && ring.r.includes(x * 50 + y)), 'ring sites');
 });
 
 test('a ring three-quarters built is finished whatever the storage holds; a new one, or a finished one, is not', () => {
@@ -995,4 +1058,23 @@ test('a miner work tile walled in by the plan is found, with the extensions besi
     // One neighbour left free: fine. The Supply tile (walled in on purpose) is never checked.
     plan.structures.extension = [I(41, 43), I(40, 45)];
     assert.deepEqual(plain(builder.sealedWorkTiles(plan, () => false, fixed)), []);
+});
+
+
+test('open ground just behind the ring is in its depth (E39N34 13,11: in neither the ring nor the depth before)', () => {
+    const { harness } = require('./harness');
+    const h = harness(), g = h.context;
+    h.load('runtime.memory').ensureInitialized();
+    g.Game.time = 1;
+    const room = { name: 'R', controller: { my: true, level: 8, pos: { x: 40, y: 40 } }, getTerrain: () => ({ get: () => 0 }), find: () => [] };
+    // A base filling 20..30 x 20..30 but for a one-tile inlet at x 25, y 20..21 (open ground, no plan on it).
+    const tiles = [];
+    for (let x = 20; x <= 30; x++) for (let y = 20; y <= 30; y++) if (!(x === 25 && (y === 20 || y === 21))) tiles.push(x * 50 + y);
+    const plan = { anchor: 25 * 50 + 25, structures: { extension: tiles }, roads: [] };
+    const ring = h.load('base.builder').ringTiles(room, plan);
+    const inR = (x, y) => ring.r.includes(x * 50 + y), inD = (x, y) => ring.d.includes(x * 50 + y);
+    assert.ok(inR(25, 19) && inR(24, 19) && inR(26, 19), 'the ring runs across the inlet mouth');
+    for (const [x, y] of [[25, 20], [25, 21]]) assert.ok(inR(x, y) || inD(x, y), x + ',' + y + ' covered (ring or depth)');
+    assert.ok(inD(25, 21), 'the inlet behind the ring is depth');
+    assert.ok(!inD(25, 17), 'outside the ring never is');
 });

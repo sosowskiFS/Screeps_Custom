@@ -13,7 +13,7 @@
 // (runtime.cpuGovernor 'harasser'), the home is missing an essential creep, or is under attack.
 // Observers no longer send harassers at any room they see reserved.
 const LOST_TTL = 100000;
-const HARASS_GAP = 3000;
+const HARASS_GAP = 1500;
 const WHITE = () => new Set(['Montblanc', 'Invader', 'Source Keeper'].concat(Memory.whiteList || []));
 
 function lost() {

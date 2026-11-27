@@ -177,3 +177,16 @@ test('ring ramparts: affordable on income after spawning and the usual reserve; 
     delete g.Memory.energyFlow.E23N31;
     assert.equal(flow.ringAffordable(r), true, 'no data yet: allowed');
 });
+
+test('staffing: a hardened room with its walls held (capped) staffs no repairers; their share goes to upgrading', () => {
+    const { g, room, flow } = setup();
+    const r = room('W1N9');
+    g.Game.shard = { name: 'shardX' };
+    g.Memory.xs = { losses: { W1N9: 1 } };
+    g.Memory.energyFlow = { W1N9: { n: 40, in: 40, up: 10, bu: 6, re: 8, sp: 12, nb: 7, bank: 50000 } };
+    const open = flow.staffing(r, { upgrade: 12, repair: 4 }, { upgraderMax: 2, repairMax: 1 });
+    const held = flow.staffing(r, { upgrade: 12, repair: 4, repairCapped: true }, { upgraderMax: 2, repairMax: 1 });
+    assert.ok(open.repairMax > 0);
+    assert.equal(held.repairMax, 0);
+    assert.ok(held.upgraderModules > open.upgraderModules, held.upgraderModules + ' vs ' + open.upgraderModules);
+});

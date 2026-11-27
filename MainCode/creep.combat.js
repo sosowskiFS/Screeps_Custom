@@ -27,6 +27,13 @@ const defenseWatch = require('defense.watch');
 //    3, fire, step back out of reach) to force the breakers off. Any other armed group anywhere in the
 //    room, or a defender below half its hits, and they go straight back to the ring.
 //  * It travels along ramparts; open tiles inside hostile reach are treated as impassable.
+//  * Border hop (hopEdges): where the ring runs along the room's edge, the strip between it and the
+//    border (the two edge rows) and the next room are open to its paths, when that room is visible and
+//    has no armed hostiles. It can step out over the border and back in beside a post it can't reach
+//    inside the ring without crossing ground in the enemy's reach (shardX E27N39: the west ring on x 2,
+//    most of it over extensions, its corner rampart reachable only past the squad; the defenders got
+//    no path, passed the post over, and backed away). Tiles in reach still cost what exposeThreatZones
+//    says, so it takes the way it is out in the open least.
 //  * It focuses the towers' target, so towers and defenders kill the same creep.
 //  * It leaves the ramparts only to chase unarmed intruders, and never during a border drain
 //    (that is exactly what the drainer wants).
@@ -41,6 +48,7 @@ var creep_combat = {
 
     /** @param {Creep} creep **/
     run: function(creep) {
+        if (hopOn(creep)) return;
         if (Memory.roomsUnderAttack.indexOf(creep.room.name) == -1) {
             delete creep.memory.atSpot;
             idle(creep);
@@ -59,7 +67,17 @@ var creep_combat = {
         const posts = rampartPosts(room);
 
         if (!intel.hostiles.length) {
-            // Under-attack status lingers briefly after hostiles leave: hold position.
+            // Under-attack status lingers briefly after hostiles leave: hold position. A border hopper
+            // out for a tick (defense.hopper) comes straight back: one on its way keeps going to its post.
+            if (!creep.memory.atSpot && posts.length && require('defense.hopper').anchor(room.name)) {
+                const post = choosePost(creep, room, posts, intel, null);
+                const onPost = !!post && creep.pos.x === post.x && creep.pos.y === post.y;
+                creep.memory.atSpot = onPost;
+                if (post && !onPost) {
+                    notePostProgress(creep, post);
+                    travelToPost(creep, room, intel, post);
+                }
+            }
             return;
         }
 
@@ -77,13 +95,7 @@ var creep_combat = {
         const onPost = !!post && creep.pos.x === post.x && creep.pos.y === post.y;
         creep.memory.atSpot = onPost;
         if (post && !onPost) notePostProgress(creep, post);
-        if (post && !onPost) {
-            creep.travelTo(new RoomPosition(post.x, post.y, room.name), {
-                maxRooms: 1,
-                range: 0,
-                roomCallback: (roomName, matrix) => roomName === room.name ? exposeThreatZones(room, intel, matrix, creep) : matrix,
-            });
-        }
+        if (post && !onPost) travelToPost(creep, room, intel, post);
         if (focus && creep.pos.inRangeTo(focus, 3)) {
             speech.say(creep, "（งΦ Д Φ）ง", true);
         }
@@ -104,7 +116,7 @@ function groupNeed(room, intel, group, each) {
         .filter(t => !t.store || (t.store[RESOURCE_ENERGY] || 0) >= 10);
     let best = Infinity;
     for (const t of group.members) {
-        const required = combatIntel.supportHealing(t, intel) * staffing.MARGIN / staffing.toughFactor(t);
+        const required = staffing.rawNeeded(t, combatIntel.supportHealing(t, intel) * staffing.MARGIN);
         const tower = towers.reduce((n, tw) => n + staffing.towerDamage(Math.max(Math.abs(tw.pos.x - t.pos.x), Math.abs(tw.pos.y - t.pos.y))), 0);
         best = Math.min(best, Math.max(0, required - tower));
     }
@@ -222,7 +234,9 @@ function postAnchor(creep, intel, focus) {
     const last = creep.memory.anchor;
     if (last && Game.time - last.t <= ANCHOR_KEEP) return { pos: { x: last.x, y: last.y } };
     const any = intel.threats.length ? intel.threats : intel.hostiles;
-    return any.length ? nearestOf(any, creep.pos) : null;
+    if (any.length) return nearestOf(any, creep.pos);
+    // A border hopper out of the room (defense.hopper): the tile it stood on here, to sit in range of.
+    return creep.room ? require('defense.hopper').anchor(creep.room.name) : null;
 }
 const ANCHOR_KEEP = 100;
 
@@ -242,7 +256,7 @@ function rampartPosts(room) {
             blocked.add(structure.pos.x * 50 + structure.pos.y);
         }
     }
-    const posts = ramparts.filter(r => !blocked.has(r.pos.x * 50 + r.pos.y)).map(r => ({ x: r.pos.x, y: r.pos.y }));
+    const posts = ramparts.filter(r => !blocked.has(r.pos.x * 50 + r.pos.y)).map(r => ({ x: r.pos.x, y: r.pos.y, hits: r.hits }));
     cache[room.name] = { posts, claimed: new Set(), keys: new Set(posts.map(p => p.x * 50 + p.y)) };
     return posts;
 }
@@ -422,8 +436,8 @@ function threatDamage(room, intel) {
         const stats = combatIntel.assess(threat);
         const reach = stats.ranged > 0 ? 3 : (stats.melee > 0 ? 1 : 0);
         if (!reach) continue;
-        for (let x = Math.max(1, threat.pos.x - reach); x <= Math.min(48, threat.pos.x + reach); x++) {
-            for (let y = Math.max(1, threat.pos.y - reach); y <= Math.min(48, threat.pos.y + reach); y++) {
+        for (let x = Math.max(0, threat.pos.x - reach); x <= Math.min(49, threat.pos.x + reach); x++) {
+            for (let y = Math.max(0, threat.pos.y - reach); y <= Math.min(49, threat.pos.y + reach); y++) {
                 const key = x * 50 + y;
                 if (ramparts.has(key)) continue;
                 const range = Math.max(Math.abs(x - threat.pos.x), Math.abs(y - threat.pos.y));
@@ -502,6 +516,40 @@ function insideRing(room) {
     return outside;
 }
 
+// How soon each post's rampart could fall: the fire it is taking (combat.intel.barriersUnderFire), or all
+// the damage the hostiles in reach could put on it if they switched to it (their ranged within 3, melee
+// and dismantling beside it), whichever is sooner. A defender on a rampart that falls is in the open at
+// range 3 or less of the squad that broke it: Harabi's 2,800 a tick take a 5,000-hit defender in 2 ticks.
+// Posts never weighed it, so they held ramparts at a young room's 50k shell (18 ticks against that) as
+// readily as 10M ones. Within POST_BREAK ticks a post is not used (its defender steps off); within
+// POST_RISKY it costs up to RISK_COST more (about four steps nearer the enemy). Map key -> ticks, for
+// posts with hits that are at risk at all.
+const POST_BREAK = 10;
+const POST_RISKY = 150;
+const RISK_COST = 30;
+function postRisk(room, intel, posts) {
+    const out = new Map();
+    const fire = new Map();
+    for (const b of combatIntel.barriersUnderFire(room)) {
+        if (b.structure.structureType === STRUCTURE_RAMPART) fire.set(b.structure.pos.x * 50 + b.structure.pos.y, b.ttb);
+    }
+    for (const p of posts) {
+        if (!(p.hits > 0)) continue;
+        const key = p.x * 50 + p.y;
+        let potential = 0;
+        for (const t of intel.threats || []) {
+            const r = cheb(p, t.pos);
+            if (r > FIRE_RANGE || !t.body) continue;
+            const st = combatIntel.assess(t);
+            potential += st.ranged + (r <= 1 ? st.melee + st.dismantle : 0);
+        }
+        let ttb = fire.has(key) ? fire.get(key) : Infinity;
+        if (potential > 0) ttb = Math.min(ttb, p.hits / potential);
+        if (ttb < Infinity) out.set(key, ttb);
+    }
+    return out;
+}
+
 // Every defender in the room, its tile. Cheapest pairing first, so each tile goes to the defender it
 // suits best and each defender to its best free tile. Open tiles only in range of the enemy, never
 // during a border drain (that is what the drainer wants), and only where a creep can stand.
@@ -526,6 +574,7 @@ function planPosts(room, posts, intel, focus) {
         for (const c of runtimeCache.find(room, FIND_CREEPS)) if (!(c.my && c.memory && c.memory.priority === 'defender')) blocked.add(c.pos.x * 50 + c.pos.y);
     }
     const depths = terrain ? postDepths(room, posts, damage, terrain, blocked) : new Map();
+    const risk = postRisk(room, intel, posts);
     const pairs = [];
     for (const creep of defenders) {
         const anchor = postAnchor(creep, intel, focus);
@@ -540,7 +589,10 @@ function planPosts(room, posts, intel, focus) {
         for (const post of posts) {
             const key = post.x * 50 + post.y;
             if (bad[key] > Game.time && key !== own) continue;
-            pairs.push([tileCost(creep, post, anchor, 0, intel.threats, depths.get(key) || 0) + lead, creep.id, key, post]);
+            const ttb = risk.get(key);
+            if (ttb < POST_BREAK) continue;     // about to fall: not even its own tile, it steps off
+            const danger = ttb < POST_RISKY ? RISK_COST * (1 - ttb / POST_RISKY) : 0;
+            pairs.push([tileCost(creep, post, anchor, 0, intel.threats, depths.get(key) || 0) + lead + danger, creep.id, key, post]);
         }
         if (!terrain) continue;
         for (let x = Math.max(1, anchor.pos.x - FIRE_RANGE); x <= Math.min(48, anchor.pos.x + FIRE_RANGE); x++) {
@@ -581,6 +633,72 @@ function notePostProgress(creep, post) {
     }
 }
 
+// ---------------------------------------------------------------- border hop
+// Exit directions (1 top, 3 right, 5 bottom, 7 left) to rooms a defender may hop through: visible, with
+// no armed hostiles. Per room per tick.
+const HOP_DEPTH = 3;          // how far into the next room its path may go from the border
+const HOP_TTL = 15;           // ticks a hop may take before it gives up and acts where it is
+const STRIP = { 1: (x, y) => y <= 1, 3: (x, y) => x >= 48, 5: (x, y) => y >= 48, 7: (x, y) => x <= 1 };
+const NEAR_US = { 1: (x, y) => y >= 49 - HOP_DEPTH, 3: (x, y) => x <= HOP_DEPTH, 5: (x, y) => y <= HOP_DEPTH, 7: (x, y) => x >= 49 - HOP_DEPTH };
+function hopEdges(room) {
+    const tick = runtimeCache.current();
+    const cache = tick.hopEdges || (tick.hopEdges = Object.create(null));
+    if (cache[room.name]) return cache[room.name];
+    const out = {};
+    const exits = Game.map && typeof Game.map.describeExits === 'function' ? Game.map.describeExits(room.name) || {} : {};
+    for (const dir in exits) {
+        const next = Game.rooms[exits[dir]];
+        if (next && !combat.armedThreats(next).length) out[dir] = exits[dir];
+    }
+    return (cache[room.name] = out);
+}
+
+// The next room's tiles a hop may use: those within HOP_DEPTH of our border; the rest are walls.
+function hopMatrix(dir, matrix) {
+    const near = NEAR_US[dir];
+    for (let x = 0; x < 50; x++) for (let y = 0; y < 50; y++) if (!near(x, y)) matrix.set(x, y, 0xff);
+    return matrix;
+}
+
+// Off to its post, through the next room when that is the way (hopEdges). memory.hop keeps the post
+// while it is over the border, where the room isn't under attack and it would otherwise idle.
+function travelToPost(creep, room, intel, post) {
+    const edges = hopEdges(room);
+    const byRoom = {};
+    for (const dir in edges) byRoom[edges[dir]] = dir;
+    const hop = Object.keys(byRoom).length > 0;
+    creep.travelTo(new RoomPosition(post.x, post.y, room.name), {
+        maxRooms: hop ? 2 : 1,
+        range: 0,
+        roomCallback: (roomName, matrix) => roomName === room.name ? exposeThreatZones(room, intel, matrix, creep, edges)
+            : byRoom[roomName] ? hopMatrix(byRoom[roomName], matrix) : false,
+    });
+    if (hop) creep.memory.hop = { r: room.name, x: post.x, y: post.y, t: Game.time };
+    else delete creep.memory.hop;
+}
+
+// Over the border on a hop: on to the post while its room is still under attack. True when it moved.
+function hopOn(creep) {
+    const hop = creep.memory.hop;
+    if (!hop) return false;
+    const home = Game.rooms[hop.r];
+    if (creep.room.name === hop.r || !home || Game.time - hop.t > HOP_TTL || Memory.roomsUnderAttack.indexOf(hop.r) === -1) {
+        if (creep.room.name !== hop.r) delete creep.memory.hop;
+        return false;
+    }
+    const intel = combatIntel.roomIntel(home);
+    const edges = hopEdges(home);
+    const dir = Object.keys(edges).find(d => edges[d] === creep.room.name);
+    if (!dir) { delete creep.memory.hop; return false; }
+    creep.travelTo(new RoomPosition(hop.x, hop.y, hop.r), {
+        maxRooms: 2,
+        range: 0,
+        roomCallback: (roomName, matrix) => roomName === hop.r ? exposeThreatZones(home, intel, matrix, creep, edges)
+            : roomName === creep.room.name ? hopMatrix(dir, matrix) : false,
+    });
+    return true;
+}
+
 // Path cost matrix for moving between posts: open tiles a hostile can hit this tick are walls.
 // With creep given, an open tile is crossed (at EXPOSED_COST for each tick past the first it is out
 // there) when the creep can take the damage every hostile in reach deals there for as long as it is in
@@ -591,7 +709,7 @@ function notePostProgress(creep, post) {
 const TANK_TICKS = 2;            // a creep at full speed: the tick it steps on, and one of margin
 const TANK_SHARE = 0.5;
 const EXPOSED_COST = 30;
-function exposeThreatZones(room, intel, matrix, creep) {
+function exposeThreatZones(room, intel, matrix, creep, edges) {
     const damage = threatDamage(room, intel);
     const budget = creep && creep.hits ? creep.hits * TANK_SHARE : 0;
     for (const [key, hit] of damage) {
@@ -608,7 +726,13 @@ function exposeThreatZones(room, intel, matrix, creep) {
     const outside = insideRing(room);
     if (outside && creep && !outside[creep.pos.x * 50 + creep.pos.y]) {
         const ramparts = rampartKeys(room);
-        for (let k = 0; k < 2500; k++) if (outside[k] && !ramparts.has(k)) matrix.set(Math.floor(k / 50), k % 50, 0xff);
+        const strips = Object.keys(edges || {}).map(dir => STRIP[dir]).filter(Boolean);
+        for (let k = 0; k < 2500; k++) {
+            if (!outside[k] || ramparts.has(k)) continue;
+            const x = Math.floor(k / 50), y = k % 50;
+            if (strips.some(inStrip => inStrip(x, y))) continue;   // the way out over a border (hopEdges)
+            matrix.set(x, y, 0xff);
+        }
     }
     // Defenders on their posts are never walked through (see POST_STUCK).
     for (const other of runtimeCache.find(room, FIND_MY_CREEPS)) {
@@ -623,6 +747,11 @@ function exposeThreatZones(room, intel, matrix, creep) {
 function handleBoosting(creep, intel) {
     if (creep.room.controller.level < 6) return false;
     if (boostMove(creep)) return true;
+    // Against border hoppers with nothing to heal them across the border, unboosted does (defense.hopper).
+    if (require('defense.hopper').holdBoosts(creep.room)) {
+        creep.memory.needBoosts = false;
+        return false;
+    }
     const unboosted = creep.body.filter(part => part.type == RANGED_ATTACK && !part.boost).length;
     if (!unboosted) {
         delete creep.memory.boostParts;
@@ -708,6 +837,9 @@ function idle(creep) {
 // Shared with the power creep (taking cover on ramparts).
 creep_combat.rampartPosts = rampartPosts;
 creep_combat.exposeThreatZones = exposeThreatZones;
+creep_combat.hopEdges = hopEdges;
+creep_combat.hopOn = hopOn;
+creep_combat.travelToPost = travelToPost;
 creep_combat.choosePost = choosePost;
 creep_combat.planPosts = planPosts;
 creep_combat.sortieTarget = sortieTarget;
@@ -717,5 +849,6 @@ creep_combat.notePostProgress = notePostProgress;
 creep_combat.POST_STUCK = POST_STUCK;
 creep_combat.handleBoosting = handleBoosting;
 creep_combat.exposedTicks = exposedTicks;
+creep_combat.postRisk = postRisk;
 
 module.exports = creep_combat;

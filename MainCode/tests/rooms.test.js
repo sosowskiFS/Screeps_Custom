@@ -34,3 +34,33 @@ test('no containers removed before the room runs on link miners (its harvesters 
     const noStorage = setup({ storage: false });
     assert.equal(noStorage.rooms.clearSourceContainers(noStorage.room), 0);
 });
+
+test('walls held: pre-RCL8 with every rampart and wall at 10M, no repairs (unless attacked); it holds till under 9M', () => {
+    const s = setup({ level: 7 });
+    const g = s.g;
+    let hits = [10000000, 12000000];
+    s.room.find = type => (type === g.FIND_STRUCTURES ? [
+        { structureType: g.STRUCTURE_RAMPART, my: true, hits: hits[0], hitsMax: 100000000 },
+        { structureType: g.STRUCTURE_WALL, hits: hits[1], hitsMax: 300000000 }] : []);
+    g.Memory.repairTarget = { R: 'x' };
+    g.Game.time++;
+    s.rooms.updateWallHold(s.room);
+    assert.equal(s.rooms.wallsHeld(s.room), true);
+    assert.equal(g.Memory.repairTarget.R, undefined, 'repair target picked again, without the walls');
+    g.Memory.roomsUnderAttack = ['R'];
+    assert.equal(s.rooms.wallsHeld(s.room), false, 'under attack: walls repaired');
+    g.Memory.roomsUnderAttack = [];
+    hits = [9500000, 12000000];
+    g.Game.time++;
+    s.rooms.updateWallHold(s.room);
+    assert.equal(s.rooms.wallsHeld(s.room), true, 'a little decay: still held');
+    hits = [5000, 12000000];   // a new rampart
+    g.Game.time++;
+    s.rooms.updateWallHold(s.room);
+    assert.equal(s.rooms.wallsHeld(s.room), false);
+    hits = [20000000, 20000000];
+    s.room.controller.level = 8;
+    g.Game.time++;
+    s.rooms.updateWallHold(s.room);
+    assert.equal(s.rooms.wallsHeld(s.room), false, 'RCL8: not this rule');
+});

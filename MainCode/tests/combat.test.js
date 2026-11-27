@@ -141,19 +141,26 @@ test('kiters back away from melee in reach instead of trading blows', () => {
     assert.ok(me.intents.some(i => i[0] === 'rangedAttack' && i[1] === melee.id), 'still shooting while backing off');
 });
 
-test('civilians flee armed hostiles and wait outside rooms we are losing', () => {
+test('civilians flee armed hostiles in reach, and go on into rooms we are losing round their reach', () => {
     const { g, unit, pos, tactics, intel, parts: { A, W, M } } = battlefield();
     const miner = unit('me', [[W, 5], [M, 3]], 20, 20, { memory: { priority: 'farMiner', homeRoom: 'HOME' } });
     unit('foe', [[A, 5], [M, 5]], 21, 20);
     assert.equal(tactics.avoidDanger(miner, 'R'), true, 'steps out of reach');
 
-    // Elsewhere, heading for the dangerous room: hold at the border instead of entering.
+    // Elsewhere, heading for the dangerous room: it goes on in (it used to hold at the border), its
+    // travel kept out of their reach.
     const hauler = unit('me', [[M, 2]], 0, 25, { memory: { priority: 'farMule', homeRoom: 'HOME' } });
     hauler.room = g.Game.rooms.HOME;
     hauler.pos = pos(0, 25, 'HOME');
+    let options;
+    hauler.travelTo = (dest, opts) => { options = opts; };
     assert.ok(intel.isDangerous('R'));
-    assert.equal(tactics.avoidDanger(hauler, 'R'), true);
-    assert.deepEqual(plain(hauler.intents), [['move', g.RIGHT]]);
+    assert.equal(tactics.avoidDanger(hauler, 'R'), false);
+    assert.deepEqual(plain(hauler.intents), []);
+    hauler.travelTo(pos(25, 25), {});
+    const cells = {};
+    const m = options.roomCallback('R', { get: (x, y) => cells[x + ',' + y] || 0, set: (x, y, v) => { cells[x + ',' + y] = v; } });
+    assert.equal(m.get(21, 22), 255, 'their reach is a wall');
 });
 
 test('ranger no longer throws when the nearest enemy stands on a rampart', () => {

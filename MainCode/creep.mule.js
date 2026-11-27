@@ -180,7 +180,8 @@ module.exports = {
                                 if (Memory.factoryList[creep.room.name]) {
                                     factoryTarget = Game.getObjectById(Memory.factoryList[creep.room.name][0]);
                                 }
-                                if (factoryTarget && factoryTarget.store[RESOURCE_ENERGY] < 10000 && factoryTarget.store.getFreeCapacity() >= creep.store[RESOURCE_ENERGY] &&
+                                // Not while it cracks batteries (system.batteries: cap 0).
+                                if (factoryTarget && factoryTarget.store[RESOURCE_ENERGY] < require('system.batteries').factoryEnergyCap(creep.room) &&factoryTarget.store.getFreeCapacity() >= creep.store[RESOURCE_ENERGY] &&
                                     !require('base.migrate').evacuating(factoryTarget)) {
                                     creep.memory.structureTarget = Memory.factoryList[creep.room.name][0];
                                     if (creep.transfer(factoryTarget, RESOURCE_ENERGY) == ERR_NOT_IN_RANGE) {

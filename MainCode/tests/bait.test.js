@@ -140,6 +140,11 @@ test('the bait creep upgrades below RCL3; at RCL3 it places, builds and fills on
     const r3 = room(g, 3);
     g.Game.rooms.W2N22 = r3;
     const c3 = creep(g, r3, 100);
+    // Not planned yet: the tower waits for the plan's tile.
+    role.run(c3);
+    assert.equal(r3.sites.length, 0, 'no plan yet: no tower site');
+    // No base fits the room: the creep picks its own tile.
+    g.Memory.basePlan = { W2N22: { v: 1, fail: g.Game.time } };
     role.run(c3);
     assert.equal(r3.sites.length, 1, 'a tower site placed');
     assert.equal(r3.sites[0].structureType, g.STRUCTURE_TOWER);
@@ -317,6 +322,7 @@ test('a bait room gets a spawn site built to about 200 energy and no further; a 
     const { g, role, bait } = creepSetup();
     const r = room(g, 1);
     g.Game.rooms.W2N22 = r;
+    g.Memory.basePlan = { W2N22: { v: 1, fail: g.Game.time } };   // no base fits: the creep's own tile
     bait.claimed('W2N22', 'W1N22');
     const c = creep(g, r, 100);
     role.run(c);
@@ -407,6 +413,74 @@ test('a one-source decoy gets a normal base plan, and its creep builds it one si
     assert.equal(s.sites[0].structureType, s.g.STRUCTURE_SPAWN);
     assert.ok(plan.structures.spawn.some(t => X(t) === s.sites[0].pos.x && Y(t) === s.sites[0].pos.y), 'on its planned tile');
     assert.equal(s.calls[s.calls.length - 1], 'upgrade', 'placed this tick; building starts on the next');
+});
+
+// shardX E21N32: its tower stood on the planned first spawn tile and its spawn beside it, off the plan
+// (both placed 2-4 from the controller before the room had a plan).
+test('a decoy\'s spawn bait and first tower go on the plan\'s tiles', () => {
+    const X = t => (t / 50) | 0, Y = t => t % 50;
+    const s = decoyRoom(1);
+    s.g.Memory.bait.rooms.D.spawnAt = undefined;
+    s.role.run(s.creep);
+    assert.equal(s.sites.length, 0, 'not planned yet: the spawn bait waits for the plan');
+    s.builder.planRoom(s.room);
+    const plan = s.builder.planOf('D');
+    s.role.run(s.creep);
+    const spawnSite = s.sites.find(x => x.structureType === s.g.STRUCTURE_SPAWN);
+    assert.ok(spawnSite, 'spawn bait placed');
+    assert.deepEqual([spawnSite.pos.x, spawnSite.pos.y], [X(plan.structures.spawn[0]), Y(plan.structures.spawn[0])], 'on the first planned spawn tile');
+
+    const t = decoyRoom(3);
+    t.builder.planRoom(t.room);
+    const towers = t.builder.planOf('D').structures.tower;
+    t.role.run(t.creep);
+    const towerSite = t.sites.find(x => x.structureType === t.g.STRUCTURE_TOWER);
+    assert.ok(towerSite && towers.includes(towerSite.pos.x * 50 + towerSite.pos.y), 'the tower on a planned tower tile');
+});
+
+test('a decoy off its plan: its stray sites are placed again on the plan; what it built moves only once it is promoted', () => {
+    const s = decoyRoom(3);
+    // Exits (a gap in each edge), so the paths the sites are checked against lead somewhere.
+    s.g.Game.map.getRoomTerrain = () => ({ get: (x, y) => ((x === 0 || y === 0 || x === 49 || y === 49) && !(x > 20 && x < 26) && !(y > 20 && y < 26) ? 1 : 0) });
+    s.builder.planRoom(s.room);
+    const plan = s.builder.planOf('D');
+    const X = t => (t / 50) | 0, Y = t => t % 50;
+    const planned = new Set([].concat(...Object.values(plan.structures), plan.roads, plan.paths, Object.values(plan.flags)));
+    let off;
+    for (let x = 40; x < 47 && off === undefined; x++) for (let y = 40; y < 47; y++) if (!planned.has(x * 50 + y)) { off = x * 50 + y; break; }
+    const destroyed = [];
+    const mk = (type, tile) => {
+        const o = { structureType: type, my: true, pos: s.posAt(X(tile), Y(tile)), store: { energy: 1000, getCapacity: () => 1000 } };
+        o.destroy = () => { destroyed.push(type + '@' + X(tile) + ',' + Y(tile)); s.structures.splice(s.structures.indexOf(o), 1); return s.g.OK; };
+        s.structures.push(o);
+        return o;
+    };
+    // A spawn bait site off the plan: removed, and placed again at once.
+    s.sites.push({ pos: s.posAt(X(off), Y(off)), structureType: s.g.STRUCTURE_SPAWN, progress: 200, remove() { s.sites.splice(s.sites.indexOf(this), 1); } });
+    s.g.Memory.bait.rooms.D.spawnAt = s.g.Game.time;
+    assert.equal(s.builder.straightenDecoy(s.room), 'site');
+    assert.equal(s.sites.length, 0);
+    assert.equal(s.g.Memory.bait.rooms.D.spawnAt, undefined, 'the spawn bait goes down again without waiting');
+
+    // E21N32: a tower on the first planned spawn tile, the spawn off the plan.
+    const firstSpawn = plan.structures.spawn[0];
+    mk(s.g.STRUCTURE_TOWER, firstSpawn);
+    mk(s.g.STRUCTURE_SPAWN, off);
+    mk(s.g.STRUCTURE_TOWER, plan.structures.tower[0]);
+    assert.equal(s.builder.straightenDecoy(s.room), null, 'a decoy keeps what it built');
+    assert.deepEqual(destroyed, []);
+
+    // Promoted to a full room (system.shardX): they move, the room never without a tower or a spawn site.
+    s.builder.markPromoted('D');
+    assert.equal(s.g.Memory.basePlan.D.dx, 1);
+    const stray = s.structures.pop();      // the planned tower not built yet: the only tower stays
+    assert.equal(s.builder.straightenDecoy(s.room, true), null, 'its only tower stays; the spawn has no free first tile yet');
+    s.structures.push(stray);
+    assert.equal(s.builder.straightenDecoy(s.room, true), 'tower', 'another tower stands: the stray goes');
+    assert.equal(s.builder.straightenDecoy(s.room, true), 'spawn', 'its first spawn tile free now: the spawn goes');
+    assert.deepEqual(destroyed, [s.g.STRUCTURE_TOWER + '@' + X(firstSpawn) + ',' + Y(firstSpawn), s.g.STRUCTURE_SPAWN + '@' + X(off) + ',' + Y(off)]);
+    assert.equal(s.builder.straightenDecoy(s.room, true), 'done', 'nothing left off the plan');
+    assert.deepEqual(JSON.parse(JSON.stringify(s.builder.decoyNext(s.room))), { x: X(firstSpawn), y: Y(firstSpawn), type: s.g.STRUCTURE_SPAWN }, 'rebuilt on its tile');
 });
 
 test('a decoy leaves the construction sites to the main rooms: none placed from 50 on the shard', () => {
@@ -581,4 +655,192 @@ test('a low controller timer still comes first', () => {
     c.role.run(c.creep);
     assert.deepEqual(c.gave, []);
     assert.equal(c.calls[c.calls.length - 1], 'upgrade');
+});
+
+test('the decoy claimer signs the controller as it claims, when next to it', () => {
+    const { g, role, h } = creepSetup();
+    const free = room(g, 0);
+    g.Game.rooms.W2N22 = free;
+    const near = creep(g, free, 0, { claim: true });
+    near.pos.isNearTo = () => true;
+    near.signController = (c, text) => { near.calls.push('sign'); near.signText = text; return g.OK; };
+    role.run(near);
+    assert.deepEqual(near.calls.slice(), ['sign', 'claim']);
+    assert.match(near.signText, /^Automated to be as annoying as possible/);
+    h.load('creep.breach').breach = () => false;
+    const far = creep(g, room(g, 0), 0, { claim: true, claimResult: g.ERR_NOT_IN_RANGE });
+    far.pos.isNearTo = () => false;
+    far.signController = () => far.calls.push('sign');
+    role.run(far);
+    assert.ok(!far.calls.includes('sign'));
+});
+
+test('a decoy bound for a camped room goes on in round the enemy\'s reach instead of waiting outside', () => {
+    const { g, role, h } = creepSetup();
+    g.RoomPosition = function (x, y, roomName) { Object.assign(this, { x, y, roomName }); };
+    const tactics = h.load('combat.tactics');
+    tactics.unsafeToEnter = name => name === 'W2N22';   // held by armed players
+    tactics.armedThreats = () => [];                     // none where it is
+    const marked = [];
+    tactics.avoidReach = (name, m) => { marked.push(name); return m; };
+    const highway = { name: 'W0N22', find: () => [] };
+    const c = creep(g, highway, 0, { claim: true });
+    let to = null, opts = null;
+    c.pos = { x: 30, y: 25, roomName: 'W0N22' };
+    c.travelTo = (t, o) => { to = t; opts = o; c.calls.push('travel'); };
+    role.run(c);
+    assert.equal(to && to.roomName, 'W2N22', 'on its way in');
+    assert.ok(opts && typeof opts.roomCallback === 'function', 'its path kept out of their reach');
+    opts.roomCallback('W2N22', {});
+    assert.deepEqual(marked, ['W2N22'], 'their reach in the held room, from what we see of it');
+});
+
+test('an occupied decoy room: towers filled to the top, then the controller; no building', () => {
+    const { g, role, h } = creepSetup();
+    h.load('combat.tactics').armedThreats = () => [{}];
+    const tower = { structureType: g.STRUCTURE_TOWER, pos: pos(g, 23, 23),
+        store: { energy: 950, getCapacity: () => 1000, getFreeCapacity: () => 1000 - tower.store.energy } };
+    const r = room(g, 3, { structures: [tower] });
+    r.sites.push({ pos: pos(g, 27, 27), structureType: g.STRUCTURE_SPAWN, progress: 0 });
+    g.Game.rooms.W2N22 = r;
+    const c = creep(g, r, 100);
+    role.run(c);
+    assert.deepEqual(c.calls.slice(), ['transfer'], '950 of 1000: topped up (no TOWER_FILL threshold)');
+    tower.store.energy = 1000;
+    role.run(c);
+    assert.equal(c.calls[c.calls.length - 1], 'upgrade');
+    assert.ok(!c.calls.includes('build'), 'the spawn site left alone');
+    assert.equal(r.sites.length, 1, 'no new sites');
+});
+
+test('walled in past what a claimer breaks: the sponsor orders a deconstructor (no claim, no GCL slot, upgrade block or not)', () => {
+    const { bait } = setup();
+    const walled = [{ r: 'B', h: 'shard2:E1N16', e: 'W0N20', cl: 0, k: 350, wh: 79e6, ub: 800 }];
+    const out = bait.due(walled, 0, 'shard2', ['E1N16'], [], [], {});
+    assert.equal(out.length, 1);
+    assert.equal(out[0].memory.dig, 1);
+    assert.equal(out[0].memory.claim, 0);
+    assert.equal(out[0].memory.destination, 'B');
+    // A few thousand hits: a claimer breaks those itself, within the free slots.
+    const small = [{ r: 'B', h: 'shard2:E1N16', e: 'W0N20', cl: 0, k: 350, wh: 2000 }];
+    assert.equal(bait.due(small, 0, 'shard2', ['E1N16'], [], [], {}).length, 0, 'no free slot: no claimer');
+    const claimer = bait.due(small, 1, 'shard2', ['E1N16'], [], [], {})[0];
+    assert.equal(claimer.memory.claim, 1);
+    assert.equal(claimer.memory.dig, undefined);
+    // One on its way: nothing more.
+    assert.equal(bait.due(walled, 0, 'shard2', ['E1N16'], [{ memory: { destination: 'B', dig: 1 } }], [], {}).length, 0);
+});
+
+test('the deconstructor: WORK and MOVE one for one, as large as the home pays for, no CLAIM', () => {
+    const { g, bait } = setup();
+    const big = bait.digBody(12900);
+    assert.equal(big.length, 50);
+    assert.equal(big.filter(p => p === g.WORK).length, 25);
+    assert.equal(big.filter(p => p === g.MOVE).length, 25);
+    assert.ok(!big.includes(g.CLAIM), 'no CLAIM: it lives 1,500 ticks');
+    assert.equal(big[big.length - 1], g.MOVE, 'MOVE last: the last to go when shot');
+    assert.equal(bait.digBody(1000).length, 12, '6 pairs for 1,000');
+});
+
+test('the hits in a decoy room\'s way go to its sponsor; a deconstructor near its end is not counted, so its replacement comes in time', () => {
+    const { g, bait } = setup();
+    g.Memory.expandIntel.W2N22 = { n: 2, t: 1 };
+    const entry = () => bait.report([target]).find(b => b.r === 'W2N22');
+    bait.noteWalls('W2N22', 79e6);
+    assert.equal(entry().wh, 79e6);
+    assert.equal(entry().n, 0);
+    // k is 350 here: more than k + DIG_LEAD to live counts, less doesn't.
+    g.Game.creeps.d = { owner: { username: 'me' }, memory: { priority: 'xBait', destination: 'W2N22', dig: 1 }, ticksToLive: 900 };
+    assert.equal(entry().n, 1);
+    g.Game.creeps.d.ticksToLive = 350 + bait.DIG_LEAD;
+    assert.equal(entry().n, 0, 'replaced as it nears its end');
+    g.Game.creeps.d = { owner: { username: 'me' }, memory: { priority: 'xBait', destination: 'W2N22' }, ticksToLive: 10 };
+    assert.equal(entry().n, 1, 'a claimer counts to the end');
+    delete g.Game.creeps.d;
+    // The way open: the note goes, and claimers come back.
+    bait.noteWalls('W2N22', 0);
+    assert.equal(entry().wh, undefined);
+    // A note nobody refreshes is dropped in time.
+    bait.noteWalls('W2N22', 5e6);
+    g.Game.time += 20001;
+    assert.equal(entry().wh, undefined);
+});
+
+// E26N31 on shardX: the controller in a pocket of someone's old ramparts, the weakest way in through
+// 47,36 (63M) and 46,37 (16.4M).
+function walledRoom(g) {
+    const rampart = (id, x, y, hits) => ({ id, structureType: g.STRUCTURE_RAMPART, my: false, pos: pos(g, x, y), hits });
+    const r = room(g, 0);
+    r.walls = [rampart('r4736', 47, 36, 62976797), rampart('r4637', 46, 37, 16446039), rampart('r4735', 47, 35, 223452905)];
+    r.find = t => (t === g.FIND_STRUCTURES ? r.walls : t === g.FIND_SOURCES ? [{ pos: pos(g, 30, 25) }] : []);
+    g.Game.rooms.W2N22 = r;
+    g.Game.getObjectById = id => r.walls.find(w => w.id === id) || null;
+    // PathFinder (creep.breach): the weakest way, in from 48,36.
+    g.PathFinder = { CostMatrix: function () { const m = {}; this.get = (x, y) => m[x * 50 + y] || 0; this.set = (x, y, v) => { m[x * 50 + y] = v; }; },
+        search: (from, goal, opts) => {
+            opts.roomCallback('W2N22');
+            return { incomplete: false, path: [{ x: 48, y: 36 }, { x: 47, y: 36 }, { x: 46, y: 37 }, { x: 45, y: 38 }] };
+        } };
+    return r;
+}
+
+test('a decoy claimer walled in past what it breaks in its life notes the walls and goes: the next is a deconstructor', () => {
+    const { g, role } = creepSetup();
+    const r = walledRoom(g);
+    g.Game.time = 5000;
+    const c = creep(g, r, 0, { claim: true, claimResult: g.ERR_NOT_IN_RANGE, creep: { ticksToLive: 200 } });
+    c.getActiveBodyparts = t => (t === g.WORK || t === g.ATTACK || t === g.CLAIM ? 1 : 0);
+    c.pos.inRangeTo = () => false;
+    c.pos.isNearTo = () => false;
+    role.run(c);
+    assert.equal(c.memory.breachId, 'r4736', 'the same weakest way in');
+    assert.equal(g.Memory.bait.wall.W2N22.h, 62976797 + 16446039, 'every barrier on the way');
+    assert.equal(c.calls[c.calls.length - 1], 'suicide');
+});
+
+test('the deconstructor breaks the claimers\' way in, notes what is left, and goes once it is open', () => {
+    const { g, h, role } = creepSetup();
+    const r = walledRoom(g);
+    g.Game.time = 5000;
+    const d = creep(g, r, 0, { creep: { memory: { priority: 'xBait', destination: 'W2N22', baitFor: 'W1N22', claim: 0, dig: 1 }, ticksToLive: 1100 } });
+    d.getActiveBodyparts = t => (t === g.WORK || t === g.MOVE ? 25 : 0);
+    d.dismantle = w => { d.calls.push('dismantle:' + w.id); return g.OK; };
+    d.pos.inRangeTo = () => false;
+    d.pos.isNearTo = () => true;
+    role.run(d);
+    assert.deepEqual(d.calls.slice(), ['dismantle:r4736']);
+    assert.equal(g.Memory.bait.wall.W2N22.h, 62976797 + 16446039);
+    // Worn down: what is left goes to the sponsor as it goes.
+    r.walls[0].hits = 1000;
+    g.Game.time += 1;
+    role.run(d);
+    assert.equal(g.Memory.bait.wall.W2N22.h, 1000 + 16446039);
+    // Both gone: the next search finds the way open; the note goes and so does it (a claimer next).
+    r.walls = r.walls.slice(2);
+    g.Game.time += 10;
+    d.calls.length = 0;
+    role.run(d);
+    assert.equal(g.Memory.bait.wall.W2N22, undefined);
+    assert.deepEqual(d.calls.slice(), ['suicide']);
+    // Fled and kept out of reach as the decoys are: escape first, and its paths round their reach.
+    const tactics = h.load('combat.tactics');
+    g.Game.time += 1;                     // a fresh look at the room (runtime.cache is per tick)
+    const d2 = creep(g, walledRoom(g), 0, { creep: { memory: { priority: 'xBait', destination: 'W2N22', dig: 1 } } });
+    d2.getActiveBodyparts = t => (t === g.WORK ? 25 : 0);
+    d2.dismantle = () => d2.calls.push('dismantle');
+    tactics.escape = () => true;
+    role.run(d2);
+    assert.deepEqual(d2.calls.slice(), [], 'fled: nothing else this tick');
+    tactics.escape = () => false;
+    tactics.armedThreats = () => [{}];
+    const marked = [];
+    tactics.avoidReach = (name, m) => { marked.push(name); return m; };
+    let opts = null;
+    d2.travelTo = (t, o) => { opts = o; };
+    d2.pos.inRangeTo = () => false;
+    d2.pos.isNearTo = () => false;
+    role.run(d2);
+    assert.ok(opts && typeof opts.roomCallback === 'function', 'its way to the wall kept out of their reach');
+    opts.roomCallback('W2N22', {});
+    assert.deepEqual(marked, ['W2N22']);
 });

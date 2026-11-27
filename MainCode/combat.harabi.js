@@ -157,7 +157,7 @@ function damageOn(room, t, reach) {
     const staffing = require('defense.staffing');
     let hit = towersOf(room).reduce((n, tw) => n + staffing.towerDamage(cheb(tw.pos, t.pos)), 0);
     for (const d of defendersOf(room)) if (cheb(d.pos, t.pos) <= reach) hit += combatIntel.assess(d).ranged;
-    return hit * staffing.toughFactor(t);
+    return staffing.effectiveDamage(t, hit);
 }
 
 // His squads: each speaker and his creeps within SQUAD_RANGE of it; any left over join the nearest speaker.
@@ -205,6 +205,8 @@ function fullForce(room, t) {
 // it, every tower) or { target: null } (hold fire). His committed squad only, unless another creep of his
 // can be killed this tick.
 function towerOrder(room) {
+    // Safe mode: his creeps cannot heal or act, every hit sticks; normal targeting fires.
+    if (room.controller && room.controller.safeMode) return null;
     const o = observe(room);
     if (!o || !o.trusted) return null;
     const st = rooms[room.name];

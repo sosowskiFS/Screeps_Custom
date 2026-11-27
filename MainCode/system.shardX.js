@@ -43,9 +43,20 @@
 //
 // InterShardMemory key 'xs':
 //   home shards { t, travellers: {name: {m}}, rc: rooms owned } plus, on shard2, mode and targets [{r,h,e,t}]
-//   shardX      { t, cands: [{r,h,e,t,s}], progress: {room: {cl,tm,hp}}, seen, sc, bt: bait rooms, bf: free GCL slots }
+//   shardX      { t, cands: [{r,h,e,t,s}], progress: {room: {cl,tm,hp,cp}}, seen, sc, bt: bait rooms, bf: free GCL slots }
+// Camped targets (progress.cp, campCheck): armed players in the room through CAMP_TICKS (two reports
+// running), seen, or marked dangerous by combat.intel while unseen. The home shards then keep one
+// helper there at a time, counting every home and those still on their way (CAMP_HELPERS), instead of
+// the usual HELPERS: helpers wait outside an occupied room (creep.helper), so the rest only burned
+// energy idling in the highway (shardX E27N39). Claimers are one at a time anyway and wait outside
+// too. The flag goes with the next report after the room is clear, and the usual numbers come back.
+// That one helper is a camp helper (memory.camp): the decoy's cheap body (system.bait.body), and it
+// doesn't wait outside: it goes in round the enemy's reach and kites them as a decoy does
+// (creep.helper), wasting their time until it finds a way in.
 // Bait rooms (system.bait, creep.xBait): decoys claimed around the targets while claiming or done.
 // Pests (system.nuisance, creep.xNuisance): a CARRY+MOVE creep in each room Harabi reserves (nz).
+// Boosts (system.xBoost, creep.xBoostHauler): XGH2O below RCL8 and XKHO2, to GOAL each, carried from the
+// sponsor to each quiet target with a lab built, one hauler at a time (progress bn: short of, bh: haulers).
 const expansion = require('system.expansion');
 const badRooms = require('system.badRooms');
 const remoteMining = require('system.remoteMining');
@@ -74,6 +85,8 @@ const TICKS_PER_ROOM = 50;
 const SCOUT_LIFE = 1500;
 const RESEEN = 20000;
 const HELPERS = 4;
+const CAMP_HELPERS = 1;           // helpers to a camped target (progress.cp), all homes together
+const CAMP_TICKS = 100;            // armed players there this long: camped
 const FOCUS_HELPERS = 6;           // the sponsor's helpers while focused (shardX('focus'))
 const FOCUS_FORTIFY_HELPERS = 4;   // the second home's, while focused and fortified
 const CLAIMER_GAP = 300;          // at least this between claimer orders (more: the trip, see scheduleSupport)
@@ -207,17 +220,24 @@ function nearCorners(homeList = homes()) {
 function portalStep(creep) {
     const x = creep.memory.xShard;
     if (!x || Game.shard.name === X_SHARD) return false;
+    // A boost hauler (creep.xBoostHauler) recalled puts its cargo back home first.
+    const hauler = creep.memory.priority === 'xBoostHauler';
+    const recall = hauler ? require('creep.xBoostHauler').recall : require('creep.recall').recall;
     if (!enabled()) {
-        require('creep.recall').recall(creep);   // switched off: home, unboost, recycle
+        recall(creep);   // switched off: home, unboost, recycle
         return true;
     }
     // Bound for a room that is no longer a target (shardX('focus') made it a bait centre): home.
     const m = mode();
     if (creep.memory.xTarget && (m === 'claim' || m === 'done') && !targets().some(t => t.r === creep.memory.destination)) {
-        require('creep.recall').recall(creep);
+        recall(creep);
         return true;
     }
-    if (creep.memory.priority === 'helper' && require('creep.logistics').loadForTrip(creep)) return true;
+    // Helpers and decoys leave with a full load from home (storage, else terminal): a decoy reaching a
+    // room held by the enemy goes straight to the controller (or its towers) instead of harvesting there.
+    if ((creep.memory.priority === 'helper' || creep.memory.priority === 'xBait') && require('creep.logistics').loadForTrip(creep)) return true;
+    // A boost hauler loads its boosts at home, and kites anything armed on its way to the portal.
+    if (hauler && require('creep.xBoostHauler').homeStep(creep)) return true;
     if (creep.room.name !== x.c) {
         creep.travelTo(new RoomPosition(25, 25, x.c), { range: 20 });
         return true;
@@ -228,7 +248,8 @@ function portalStep(creep) {
     if (!portals.length) {
         (s.noPortal || (s.noPortal = {}))[x.c] = Game.time;
         console.log('[shardX] ' + x.c + ' has no portal to ' + X_SHARD);
-        creep.suicide();
+        if (hauler) recall(creep);   // its boosts go back home
+        else creep.suicide();
         return true;
     }
     (s.portals || (s.portals = {}))[x.c] = portals[0].destination.room;
@@ -238,6 +259,8 @@ function portalStep(creep) {
     delete mem._trav;
     mem.hs = Game.shard.name;
     (s.travellers || (s.travellers = {}))[creep.name] = { m: mem, t: Game.time };
+    // Not in shardX's report for a while yet: no second hauler meanwhile (scheduleBoostHaul).
+    if (hauler) (s.last || (s.last = {}))[creep.memory.destination + ':bx'] = Game.time;
     s.dirty = 1;
     const portal = creep.pos.findClosestByRange(portals);
     if (creep.pos.isNearTo(portal)) creep.move(creep.pos.getDirectionTo(portal));
@@ -277,6 +300,11 @@ function inferMemory(creep, remote) {
     const home = target ? target.h.split(':')[1] : undefined;
     if (creep.getActiveBodyparts(CLAIM) && target) return { priority: 'claimer', destination: target.r, homeRoom: home, xTarget: 1 };
     if (creep.getActiveBodyparts(WORK) && target) return { priority: 'helper', destination: target.r, homeRoom: home, xTarget: 1, previousPriority: 'helper' };
+    // Carrying boosts: a boost hauler (creep.xBoostHauler), not a scout to wander off with them.
+    const xBoost = require('system.xBoost');
+    if (target && creep.store && (creep.store[xBoost.UPGRADE()] > 0 || creep.store[xBoost.RANGED()] > 0)) {
+        return { priority: 'xBoostHauler', destination: target.r, homeRoom: home, xTarget: 1, loaded: 1 };
+    }
     return { priority: 'xScout' };
 }
 
@@ -434,6 +462,8 @@ function runX() {
         if (bait.isBait(t.r)) {
             delete bait.state().rooms[t.r];
             if (!t.up) (xState().fortify || (xState().fortify = {}))[t.r] = Game.time;
+            // What the decoy built off its plan (its first tower and spawn, before decoys followed the plan) moves now.
+            require('base.builder').markPromoted(t.r);
         }
         progress[t.r] = {
             cl: room && room.controller && room.controller.my ? 1 : 0,
@@ -487,7 +517,14 @@ function runX() {
                 !(Memory.whiteList || []).includes(h.owner.username) && h.body.some(p => p.type === ATTACK || p.type === RANGED_ATTACK)).length;
             if (c && c.upgradeBlocked > 0) progress[t.r].ub = c.upgradeBlocked;
         }
+        if (campCheck(t.r, room ? progress[t.r].hz > 0 : require('combat.intel').isDangerous(t.r))) progress[t.r].cp = 1;
+        // Boosts it is short of (system.xBoost: ours, a lab built, quiet), and boost haulers here now.
+        const bn = require('system.xBoost').needs(room, progress[t.r].hz > 0 || !!progress[t.r].cp);
+        if (bn) progress[t.r].bn = bn;
+        const bh = Object.values(Game.creeps).filter(c => c.memory.priority === 'xBoostHauler' && c.memory.destination === t.r).length;
+        if (bh) progress[t.r].bh = bh;
     }
+    require('system.xBoost').shareLeftover();   // RCL8 rooms' XGH2O to the rooms still climbing
     const scouts = Object.keys(Game.creeps).filter(n => Game.creeps[n].memory.priority === 'xScout').length;
     const coordEntry = readISM(COORD_SHARD) || {};
     const list = coordEntry.mode === 'claim' || coordEntry.mode === 'done' ? coordEntry.targets || [] : [];
@@ -500,6 +537,27 @@ function runX() {
     const bf = bait.freeSlots(HOME_SHARDS.map(sh => (readISM(sh) || {}).rc), list, progress);
     const nz = require('system.nuisance').report();
     writeISM({ t: Date.now(), cands: candidates(), progress, seen: Object.keys(xState().seen).length, sc: scouts, bt, bf, nz });
+}
+
+// A target with armed players in it now: camped once they have been there CAMP_TICKS (xState().camp:
+// room -> first tick seen so). Forgotten as soon as it is seen clear.
+function campCheck(roomName, armed) {
+    const camp = xState().camp || (xState().camp = {});
+    if (!armed) {
+        delete camp[roomName];
+        return false;
+    }
+    if (camp[roomName] === undefined) camp[roomName] = Game.time;
+    return Game.time - camp[roomName] >= CAMP_TICKS;
+}
+
+// Helpers bound for a target from this shard, on their way (not yet counted on shardX).
+function helpersInFlight(roomName) {
+    return Object.values(Game.creeps).filter(c => c.memory.priority === 'helper' && c.memory.destination === roomName && c.memory.xShard).length;
+}
+// A camped target (progress.cp) already has its one helper: on shardX or on its way, any home.
+function campFull(roomName, p) {
+    return !!p.cp && (p.hp || 0) + helpersInFlight(roomName) >= CAMP_HELPERS;
 }
 
 // ---------------------------------------------------------------- home shards: scouts, picks, support
@@ -571,10 +629,12 @@ function scheduleFortifyHelpers(list, progress) {
         const inFlight = Object.values(Game.creeps).filter(c => c.memory.priority === 'helper' && c.memory.destination === t.r &&
             c.memory.homeRoom === home && c.memory.xShard).length;
         if (((p.hh || {})[home] || 0) + inFlight >= (focused() ? FOCUS_FORTIFY_HELPERS : FORTIFY_HELPERS)) continue;
+        if (campFull(t.r, p)) continue;
         if (Game.time - (s.last[t.r + ':fh'] || 0) <= HELPER_GAP) continue;
         s.last[t.r + ':fh'] = Game.time;
-        queue(home, { kind: 'helper', memory: { priority: 'helper', previousPriority: 'helper', destination: t.r, homeRoom: home,
-            xTarget: 1, xShard: { c: t.e } } });
+        const memory = { priority: 'helper', previousPriority: 'helper', destination: t.r, homeRoom: home, xTarget: 1, xShard: { c: t.e } };
+        if (p.cp) memory.camp = 1;   // camped: the camp helper (see CAMP_HELPERS)
+        queue(home, { kind: 'helper', memory });
     }
 }
 
@@ -630,10 +690,46 @@ function scheduleSupport(list, progress) {
         const own = (p.hh ? (p.hh[home] || 0) : (p.hp || 0)) + Object.values(Game.creeps).filter(c => c.memory.priority === 'helper' &&
             c.memory.destination === t.r && c.memory.xShard && (!c.memory.homeRoom || c.memory.homeRoom === home)).length;
         // All RCL5 structures built: the room's own miners take full sources; no more helpers.
-        if (!reclaimWait && !p.r5 && own < (focused() ? FOCUS_HELPERS : HELPERS) && Game.time - (s.last[t.r + ':h'] || 0) > HELPER_GAP) {
+        // Camped: one helper there at a time, all homes together (campFull).
+        if (!reclaimWait && !p.r5 && own < (focused() ? FOCUS_HELPERS : HELPERS) && !campFull(t.r, p) && Game.time - (s.last[t.r + ':h'] || 0) > HELPER_GAP) {
             s.last[t.r + ':h'] = Game.time;
-            queue(home, { kind: 'helper', memory: Object.assign({ priority: 'helper', previousPriority: 'helper' }, base) });
+            const memory = Object.assign({ priority: 'helper', previousPriority: 'helper' }, base);
+            if (p.cp) memory.camp = 1;   // camped: the camp helper (see CAMP_HELPERS)
+            queue(home, { kind: 'helper', memory });
         }
+    }
+}
+
+// Boosts for the targets whose home is on this shard (system.xBoost), while shardX reports the room
+// short (bn: ours, a lab built, not camped or under attack). The home holds a full trip's load and
+// gathers what it lacks of it from the other rooms on this shard (xBoost.gather; never another sponsor,
+// and only the home sends the hauler). Then one hauler (creep.xBoostHauler) per target at a time: none
+// reported on shardX (bh), none here on its way or queued, none crossed the portal within REPORT_LAG
+// (not in shardX's report yet), nothing more on its way to the home, and MIN_HAUL on hand.
+function scheduleBoostHaul(list, progress) {
+    const s = state(), here = Game.shard.name;
+    if (!s.last) s.last = {};
+    const xBoost = require('system.xBoost');
+    const sponsors = new Set(list.map(t => t.h.split(':')).filter(([shard]) => shard === here).map(([, home]) => home));
+    for (const t of list) {
+        const [shard, home] = t.h.split(':');
+        const p = progress[t.r] || {};
+        if (shard !== here || !p.cl || !p.bn || p.cp || p.hz > 0) continue;
+        if (!homes().includes(home)) continue;
+        const room = Game.rooms[home];
+        const want = xBoost.tripLoad(p.bn, room.energyCapacityAvailable);
+        if (!want) continue;
+        xBoost.hold(home, want);
+        // Gathered meanwhile too, so the next trip's load is in when this one is back.
+        if (xBoost.gather(room, want, sponsors)) continue;
+        if (p.bh || (s.queue && s.queue[home])) continue;
+        if (Object.values(Game.creeps).some(c => c.memory.priority === 'xBoostHauler' && c.memory.destination === t.r)) continue;
+        if (Object.values(s.queue || {}).some(o => o.kind === 'xBoostHauler' && o.memory.destination === t.r)) continue;
+        if (s.last[t.r + ':bx'] !== undefined && Game.time - s.last[t.r + ':bx'] <= xBoost.REPORT_LAG) continue;
+        const load = xBoost.loadFor(room, p.bn, room.energyCapacityAvailable);
+        if (!load) continue;
+        s.last[t.r + ':b'] = Game.time;
+        queue(home, { kind: 'xBoostHauler', memory: { priority: 'xBoostHauler', destination: t.r, homeRoom: home, xTarget: 1, xShard: { c: t.e }, load } });
     }
 }
 
@@ -800,6 +896,7 @@ function runHome() {
         }
         scheduleSupport(list, x.progress || {});
         scheduleFortifyHelpers(list, x.progress || {});
+        scheduleBoostHaul(list, x.progress || {});
         scheduleBait(x);
         scheduleNuisance(x);
         if (here === COORD_SHARD && list.length && list.every(t => (x.progress || {})[t.r] && x.progress[t.r].tm)) {
@@ -809,6 +906,7 @@ function runHome() {
         }
     }
     if (m === 'done' && Game.time % 25 === 0) {
+        scheduleBoostHaul(targets(), (readISM(X_SHARD) || {}).progress || {});
         scheduleBait(readISM(X_SHARD) || {});
         scheduleNuisance(readISM(X_SHARD) || {});
     }
@@ -844,8 +942,11 @@ function spawnOrder(roomName) {
     const capacity = Game.rooms[roomName].energyCapacityAvailable;
     const body = order.kind === 'roomGuard' ? require('creep.roomGuard').body(capacity)
         : order.kind === 'claimer' && order.memory.breaker ? breakerBody(capacity)
+        : order.kind === 'xBait' && order.memory.dig ? require('system.bait').digBody(capacity)   // a walled-in decoy room's deconstructor
         : order.kind === 'xBait' ? require('system.bait').body(order.memory.claim)
-        : order.kind === 'xNuisance' ? require('system.nuisance').body() : BODIES[order.kind];
+        : order.kind === 'helper' && order.memory.camp ? require('system.bait').body(false)   // a camped room's one helper
+        : order.kind === 'xNuisance' ? require('system.nuisance').body()
+        : order.kind === 'xBoostHauler' ? require('system.xBoost').body(capacity, order.memory.load) : BODIES[order.kind];
     return { body, memory: order.memory };
 }
 
@@ -1035,6 +1136,6 @@ function command(cmd, picks) {
 
 module.exports = {
     enabled,
-    run, reset, fortified, hardened, refreshSeen, scheduleNuisance, shiftFocus, promoteBait, baitCenters, focused, FOCUS_HELPERS, scheduleBait, scheduleFortifyHelpers, FORTIFY_HELPERS, manualTargets, noteBlock,breakerBody, portalStep, runScout, adopt, inferMemory, recordRoom, nextRoom, candidates, pick, nearCorners, scheduleScout, spawnOrder,
+    run, reset, scheduleBoostHaul, campCheck, campFull, CAMP_HELPERS, CAMP_TICKS, fortified, hardened, refreshSeen, scheduleNuisance, shiftFocus, promoteBait, baitCenters, focused, FOCUS_HELPERS, scheduleBait, scheduleFortifyHelpers, FORTIFY_HELPERS, manualTargets, noteBlock,breakerBody, portalStep, runScout, adopt, inferMemory, recordRoom, nextRoom, candidates, pick, nearCorners, scheduleScout, spawnOrder,
     spawned, command, isCorner, isSourceKeeper, X_SHARD, COORD_SHARD, BODIES, CLAIM_TICKS,
 };

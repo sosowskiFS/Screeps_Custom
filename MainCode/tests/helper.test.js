@@ -323,3 +323,42 @@ test('a wall that cannot be repaired is passed over: the helper upgrades instead
     s.run();
     assert.ok(plain(s.calls).some(c => c[0] === 'repair'), 'a normal wall is still repaired');
 });
+
+test('an occupied room: a helper tops up the towers, then upgrades; nothing built', () => {
+    const tower = { id: 't', structureType: 'tower', pos: { x: 20, y: 20 }, store: storeOf({ energy: 900 }, 1000) };
+    const site = { id: 's', structureType: 'extension', pos: { x: 15, y: 16 }, progress: 0, progressTotal: 3000 };
+    const s = setup({ carry: { energy: 400 }, sites: [site], tower: false, structures: [tower] });
+    tower.structureType = s.g.STRUCTURE_TOWER;
+    s.creep.memory.currentState = 2;
+    s.h.load('combat.tactics').escape = () => false;
+    s.h.load('combat.tactics').armedThreats = () => [{}];
+    s.h.load('combat.tactics').avoidReach = (n, m) => m;
+    s.run();
+    assert.deepEqual(plain(s.calls.find(c => c[0] === 'travelTo')), ['travelTo', 't', 1], 'to the tower');
+    assert.ok(!s.calls.some(c => c[0] === 'build'));
+    tower.store.energy = 1000;
+    s.calls.length = 0;
+    s.run();
+    assert.ok(s.calls.some(c => c[0] === 'upgrade'), JSON.stringify(s.calls));
+    assert.ok(!s.calls.some(c => c[0] === 'build'));
+});
+
+test('a camp helper goes on into its held room; other helpers wait outside', () => {
+    for (const camp of [true, false]) {
+        const s = setup({ carry: { energy: 400 } });
+        s.g.RoomPosition = function (x, y, roomName) { Object.assign(this, { x, y, roomName }); };
+        const tactics = s.h.load('combat.tactics');
+        tactics.escape = () => false;
+        tactics.armedThreats = () => [];
+        tactics.unsafeToEnter = () => true;
+        tactics.avoidReach = (n, m) => m;
+        s.creep.room = { name: 'HWY', find: () => [] };
+        s.creep.pos.x = 30;   // off the border
+        if (camp) s.creep.memory.camp = 1;
+        const moves = [];
+        s.creep.travelTo = (t, o) => { moves.push([t.roomName, !!(o && o.roomCallback)]); return s.g.OK; };
+        s.run();
+        if (camp) assert.deepEqual(moves, [['NEW', true]], 'in, its path kept out of their reach');
+        else assert.deepEqual(moves, [], 'waits');
+    }
+});

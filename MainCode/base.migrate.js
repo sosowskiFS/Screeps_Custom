@@ -181,6 +181,15 @@ function outranked(step, state) {
 
 // ---------------------------------------------------------------- game side
 
+// Finished on this plan? planAt: the tick the room's plan last changed (Memory.basePlan[room].t). A room
+// marked done before that looks again: its new plan may want things elsewhere. shardX E23N31 was done at
+// 8,166,309 and given a new target at 8,280,438, and its migration never looked at it: 5 extensions stood
+// on the new plan's roads, the road at 15,21 walled in by 8 extensions, and its second tower out of the
+// supplier's reach.
+function finished(mem, planAt) {
+    return !!(mem && mem.done) && !(planAt > mem.done);
+}
+
 function memoryFor(roomName) {
     if (!Memory.baseMigrate) Memory.baseMigrate = {};
     return Memory.baseMigrate[roomName] || (Memory.baseMigrate[roomName] = {});
@@ -345,6 +354,7 @@ function progress(room, mem, kindOf, rebuildNow) {
 /**
  * One room's migration pass. plan: the room's (target) plan from base.builder; kindOf:
  * structureType -> kind; rebuildNow(roomName): asks base.builder for a build pass next tick.
+ * options.planAt: when the plan last changed (a room done before that looks again, finished).
  * Returns true when it started or advanced a step.
  */
 function runRoom(room, plan, kindOf, rebuildNow, canPlace, options = {}) {
@@ -361,6 +371,7 @@ function runRoom(room, plan, kindOf, rebuildNow, canPlace, options = {}) {
         progress(room, mem, kindOf, rebuildNow);
         return true;
     }
+    if (mem.done && !finished(mem, options.planAt)) delete mem.done;
     if (mem.done || Game.time < (mem.next || 0)) return false;
     mem.next = Game.time + PASS_INTERVAL;
     removeStraySites(room, plan, kindOf);
@@ -403,4 +414,4 @@ function evacuationEnergy(room) {
     return target && target.structureType !== STRUCTURE_LAB && (target.store[RESOURCE_ENERGY] || 0) > 0 ? target : null;
 }
 
-module.exports = { chooseStep, runRoom, evacuationTarget, evacuating, evacuationEnergy, evacuated, EVACUATED_ENERGY, ranker, outranked, progress, moveFlags, COST, MOVABLE };
+module.exports = { chooseStep, runRoom, finished, evacuationTarget, evacuating, evacuationEnergy, evacuated, EVACUATED_ENERGY, ranker, outranked, progress, moveFlags, COST, MOVABLE };

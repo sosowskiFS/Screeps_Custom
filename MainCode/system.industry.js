@@ -211,21 +211,12 @@ function managePowerSpawnOperations(thisRoom) {
     }
 }
 
+// Batteries (system.batteries): RCL8 rooms bank surplus energy as batteries, and crack them back into
+// energy when running low.
 function manageFactoryOperations(thisRoom) {
-    const roomName = thisRoom.name;
-    const factoryIds = Memory.factoryList[roomName];
-
+    const factoryIds = Memory.factoryList[thisRoom.name];
     if (!factoryIds || factoryIds.length == 0) return;
-
-    const factory = Game.getObjectById(factoryIds[0]);
-    if (!factory) return;
-
-    // Factory operations would be handled here
-    // This is a placeholder for now as factory logic can be quite complex
-    if (factory.cooldown == 0) {
-        // Determine what to produce based on available resources
-        // This would need more sophisticated logic based on your needs
-    }
+    return require('system.batteries').runFactory(thisRoom);
 }
 
 function manageNukerOperations(thisRoom) {

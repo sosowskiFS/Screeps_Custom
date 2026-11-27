@@ -207,6 +207,10 @@ function planMigration(room) {
     const nuker = runtimeCache.find(room, FIND_MY_STRUCTURES, { filter: { structureType: STRUCTURE_NUKER } })[0];
     if (nuker) result.structures.nuker = [tileOf(nuker.pos)];
     Memory.basePlan[room.name] = encode(result, true);
+    if (stored.dx) Memory.basePlan[room.name].dx = 1;   // a promoted decoy still straightening
+    // A new target, a new migration: a step or done mark left from an earlier target (the room re-planned
+    // since) would carry on toward that one, or never start.
+    if (Memory.baseMigrate) delete Memory.baseMigrate[room.name];
     if (!Memory.baseBuild) Memory.baseBuild = {};
     delete Memory.baseBuild[room.name];
     console.log('[base] ' + room.name + ': migration target planned');
@@ -974,7 +978,18 @@ function buildRoom(room, plan) {
     const shellRamparts = new Set();
     // The outer rampart ring (RING_RCL), once a tower stands to fight from behind it. In a young room
     // its ramparts are kept at the shell's cap (system.guardSquads.protectedRampart).
-    const ringRoom = rcl >= RING_RCL && runtimeCache.find(room, FIND_MY_STRUCTURES, { filter: { structureType: STRUCTURE_TOWER } }).length > 0;
+    // A room wiped out (still at its level) puts its core back first (coreStands).
+    const coreUp = coreStands(room, plan);
+    const ringRoom = rcl >= RING_RCL && coreUp && runtimeCache.find(room, FIND_MY_STRUCTURES, { filter: { structureType: STRUCTURE_TOWER } }).length > 0;
+    if (rcl >= RING_RCL && !coreUp) {
+        // Ring sites not yet started go meanwhile: builders go to the nearest site, wherever it is.
+        const held = ringTiles(room, plan);
+        const ringAll = new Set(held.r.concat(held.d || []));
+        for (const s of runtimeCache.find(room, FIND_MY_CONSTRUCTION_SITES)) {
+            if (s.progress === 0 && (s.structureType === STRUCTURE_RAMPART || s.structureType === STRUCTURE_ROAD) &&
+                ringAll.has(tileOf(s.pos)) && typeof s.remove === 'function') s.remove();
+        }
+    }
     // No new ring sites while the room cannot afford them (system.energyFlow.ringAffordable): they
     // and their repairs are what emptied W1N9. A ring mostly standing is finished regardless (ringNearlyDone):
     // its holes are the way in, and a rampart costs next to nothing to place; the depth still waits.
@@ -1201,8 +1216,14 @@ function buildRoom(room, plan) {
         if (here.includes(STRUCTURE_RAMPART)) continue;
         site(tile, STRUCTURE_RAMPART);
     }
-    // Roads on the ring's swamp tiles (ringSwampRoads): defenders move along it at full speed.
-    for (const tile of ringSwampRoads(room, plan, ringPlan)) {
+    // Roads under the ring (ringRoads): its swamp tiles first, always; the plain ones (300 energy each)
+    // once the ring itself holds, the room can afford it and is not under attack.
+    const roadTerrain = Game.map.getRoomTerrain(room.name);
+    const isSwamp = t => roadTerrain.get((t / 50) | 0, t % 50) === TERRAIN_MASK_SWAMP;
+    const plainRoadsDue = affordable && !underAttack && ringHolds(room, plan);
+    const ringRoadTiles = (coreUp ? ringRoads(room, plan, ringPlan) : []).filter(t => isSwamp(t) || plainRoadsDue);
+    ringRoadTiles.sort((a, b) => isSwamp(b) - isSwamp(a));
+    for (const tile of ringRoadTiles) {
         if (budget <= 0) break;
         const here = occupied.get(tile) || [];
         if (here.includes(STRUCTURE_ROAD) || here.some(t => !PASSABLE.has(t))) continue;
@@ -1344,8 +1365,13 @@ function ringTiles(room, plan) {
     for (let i = outer.length - 1; i >= 0; i--) if (!exposed(outer[i])) outer.splice(i, 1);
     for (const t of [...inner]) if (!exposed(t)) inner.delete(t);
     const r = [...inner].concat(outer);
-    // Depth: tiles inside the ring (not reachable from the exits) within RING_DEPTH of it (Chebyshev):
-    // planned structures and roads, and open ground between them where defenders stand.
+    // Depth: tiles inside the ring within RING_DEPTH of it (Chebyshev): planned structures and roads, and
+    // open ground between them where defenders stand. Inside means the exits cannot reach it without
+    // crossing a ring tile (reach). Using the first flood (seen, before the ring existed) left out open
+    // ground just behind the ring: reached by that flood, pruned from the ring as already behind it, and
+    // so in neither. Shard2 E39N34's 13,11, a step behind its y 10 ring row, and the tiles beside it
+    // stayed open where defenders were meant to move under cover.
+    const outside = q2.length ? reach : seen;
     const ringSet = new Set(r);
     const d = new Set();
     for (const t of ringSet) {
@@ -1353,7 +1379,7 @@ function ringTiles(room, plan) {
         for (let dx = -RING_DEPTH; dx <= RING_DEPTH; dx++) for (let dy = -RING_DEPTH; dy <= RING_DEPTH; dy++) {
             const n = (x + dx) * 50 + y + dy;
             if (x + dx < 1 || x + dx > 48 || y + dy < 1 || y + dy > 48) continue;
-            if (ringSet.has(n) || seen.has(n) || wall(n) || blocked.has(n) || exitNear(n)) continue;
+            if (ringSet.has(n) || outside.has(n) || wall(n) || blocked.has(n) || exitNear(n)) continue;
             d.add(n);
         }
     }
@@ -1366,12 +1392,19 @@ function ringTiles(room, plan) {
 // DECOY_SITE_LIMIT sites (the cap is 100): the main rooms need them. No ramparts or roads: those
 // need upkeep for ever. Cheapest kinds first; every kind the controller level allows, labs and all
 // (the normal builder holds those back for the controller, which a decoy does not hurry).
-const DECOY_RCL = 3;              // below it the creep upgrades toward its first tower: no plan yet
+//
+// The plan comes with the claim (DECOY_PLAN_RCL), so the spawn bait and the first tower go on the plan's
+// tiles too (decoySpot). They used to go wherever the creep liked, 2-4 tiles from the controller, before
+// any plan existed: shardX E21N32's tower stood on its planned first spawn tile and its spawn beside it,
+// off the plan, and a decoy promoted to a full room kept them there (the last spawn is never moved).
+// Decoys already built that way keep what stands until they are promoted (straightenDecoy).
+const DECOY_PLAN_RCL = 1;
 const DECOY_PLAN_EVERY = 20;      // ticks between decoy plans on the shard
 const DECOY_SITE_LIMIT = 50;
+const DECOY_FIX_EVERY = 100;      // ticks between looks for a decoy's (or promoted decoy's) tower or spawn off its plan
 const DECOY_ORDER = ['tower', 'spawn', 'extension', 'link', 'observer', 'storage', 'lab', 'powerSpawn', 'terminal', 'factory', 'nuker'];
 function decoyPlanDue(room) {
-    if (room.controller.level < DECOY_RCL || Game.time % DECOY_PLAN_EVERY !== 0) return false;
+    if (room.controller.level < DECOY_PLAN_RCL || Game.time % DECOY_PLAN_EVERY !== 0) return false;
     const stored = Memory.basePlan && Memory.basePlan[room.name];
     if (stored && stored.v === VERSION && !(stored.fail && Game.time - stored.fail >= RETRY_FAILED)) return false;
     return governor.allows('planning') && (!Game.cpu || Game.cpu.bucket >= require('system.bait').BUCKET_MIN);
@@ -1380,12 +1413,8 @@ function decoyPlanDue(room) {
 function decoySiteRoom() {
     return Object.keys(Game.constructionSites || {}).length < DECOY_SITE_LIMIT;
 }
-// The next planned structure for this decoy's site: { x, y, type }, or null (no plan, or nothing more
-// its controller level allows).
-function decoyNext(room) {
-    const plan = planOf(room.name);
-    if (!plan) return null;
-    const rcl = room.controller.level;
+// What a decoy's sites go by: counts of ours (built and sites) by type, and the tiles taken.
+function decoyState(room) {
     const counts = {};
     const occupied = new Set();
     for (const s of runtimeCache.find(room, FIND_STRUCTURES)) {
@@ -1396,30 +1425,128 @@ function decoyNext(room) {
         counts[s.structureType] = (counts[s.structureType] || 0) + 1;
         occupied.add(tileOf(s.pos));
     }
-    let live, before;
-    for (const kind of DECOY_ORDER) {
-        const type = TYPES[kind];
-        const allowed = (CONTROLLER_STRUCTURES[type] && CONTROLLER_STRUCTURES[type][rcl]) || 0;
-        if ((counts[type] || 0) >= allowed) continue;
-        for (const tile of plan.structures[kind] || []) {
-            if (occupied.has(tile) || behindWall(room, plan, tile, type)) continue;
-            if (!live) {
-                live = liveState(room);
-                before = live.spawns.length ? connectivity.status(live.walkable, live.req) : null;
-            }
-            if (before && connectivity.blocks(live.walkable, live.req, before, tile, SERVICED.has(type) && type)) continue;
-            return { x: (tile / 50) | 0, y: tile % 50, type };
+    return { counts, occupied };
+}
+// The first planned tile of this kind a site can go on now (free, not behind terrain, cutting no path), or null.
+function decoyTile(room, plan, kind, state) {
+    const type = TYPES[kind];
+    for (const tile of plan.structures[kind] || []) {
+        if (state.occupied.has(tile) || behindWall(room, plan, tile, type)) continue;
+        if (!state.live) {
+            state.live = liveState(room);
+            state.before = state.live.spawns.length ? connectivity.status(state.live.walkable, state.live.req) : null;
         }
+        if (state.before && connectivity.blocks(state.live.walkable, state.live.req, state.before, tile, SERVICED.has(type) && type)) continue;
+        return tile;
     }
     return null;
 }
+// The next planned structure for this decoy's site: { x, y, type }, or null (no plan, or nothing more
+// its controller level allows).
+function decoyNext(room) {
+    const plan = planOf(room.name);
+    if (!plan) return null;
+    const rcl = room.controller.level;
+    const state = decoyState(room);
+    for (const kind of DECOY_ORDER) {
+        const type = TYPES[kind];
+        const allowed = (CONTROLLER_STRUCTURES[type] && CONTROLLER_STRUCTURES[type][rcl]) || 0;
+        if ((state.counts[type] || 0) >= allowed) continue;
+        const tile = decoyTile(room, plan, kind, state);
+        if (tile !== null) return { x: (tile / 50) | 0, y: tile % 50, type };
+    }
+    return null;
+}
+// Where a decoy's spawn bait or tower goes (kind 'spawn' or 'tower'): { x, y } on the plan, null to wait
+// (not planned yet, or no planned tile free now), undefined when no base fits the room (the creep picks
+// its own tile then).
+function decoySpot(room, kind) {
+    const plan = planOf(room.name);
+    if (!plan) {
+        const stored = Memory.basePlan && Memory.basePlan[room.name];
+        return stored && stored.fail ? undefined : null;
+    }
+    const tile = decoyTile(room, plan, kind, decoyState(room));
+    return tile === null ? null : { x: (tile / 50) | 0, y: tile % 50 };
+}
+// A decoy's tower or spawn off its plan, one change per call, none while hostiles are in the room.
+//   - In a decoy: only sites. A tower or spawn site off the plan is removed, and the creep places it again
+//     on the plan (the spawn bait at once). What a decoy has built stays: an attack takes it down anyway.
+//   - In a decoy promoted to a full room (promoted: markPromoted, from system.shardX), built ones move too,
+//     so its core is laid out as the plan has it (the last spawn is never moved otherwise):
+//       - a tower off the plan goes once another tower stands, so the room always keeps one; the builder
+//         puts up the planned one
+//       - the only spawn, off the plan's first spawn tile (beside the Supply tile), goes once that tile is
+//         free for it and it isn't spawning; the builder places it there first.
+// Returns what it did ('site', 'tower', 'spawn'), null with nothing to do now, or 'done' when nothing is off
+// the plan any more.
+function straightenDecoy(room, promoted = false) {
+    const plan = planOf(room.name);
+    if (!plan || runtimeCache.find(room, FIND_HOSTILE_CREEPS).length) return null;
+    const onPlan = (s, kind) => (plan.structures[kind] || []).includes(tileOf(s.pos));
+    const where = s => s.pos.x + ',' + s.pos.y;
+    const label = promoted ? 'promoted decoy' : 'decoy';
+    for (const site of runtimeCache.find(room, FIND_MY_CONSTRUCTION_SITES)) {
+        const kind = KIND_OF[site.structureType];
+        if ((kind !== 'tower' && kind !== 'spawn') || onPlan(site, kind) || typeof site.remove !== 'function') continue;
+        site.remove();
+        const mark = kind === 'spawn' && Memory.bait && Memory.bait.rooms && Memory.bait.rooms[room.name];
+        if (mark) delete mark.spawnAt;
+        console.log('[base] ' + room.name + ': ' + label + ' ' + kind + ' site at ' + where(site) + ' removed (off the plan)');
+        return 'site';
+    }
+    if (!promoted) return null;
+    const mine = runtimeCache.find(room, FIND_MY_STRUCTURES);
+    const towers = mine.filter(s => s.structureType === STRUCTURE_TOWER);
+    const stray = towers.find(t => !onPlan(t, 'tower'));
+    if (stray && towers.length >= 2 && stray.destroy() === OK) {
+        console.log('[base] ' + room.name + ': ' + label + ' tower at ' + where(stray) + ' removed (off the plan); rebuilt on it');
+        return 'tower';
+    }
+    const spawns = mine.filter(s => s.structureType === STRUCTURE_SPAWN);
+    const first = (plan.structures.spawn || [])[0];
+    const spawnOff = first !== undefined && spawns.length === 1 && tileOf(spawns[0].pos) !== first;
+    if (!stray && !spawnOff) return 'done';
+    if (!spawnOff || spawns[0].spawning) return null;
+    const spot = decoySpot(room, 'spawn');
+    if (!spot || spot.x * 50 + spot.y !== first || spawns[0].destroy() !== OK) return null;
+    console.log('[base] ' + room.name + ': ' + label + ' spawn at ' + where(spawns[0]) + ' removed (off the plan); rebuilt on it');
+    return 'spawn';
+}
+// A decoy made a full room (system.shardX): what it built off its plan moves (straightenDecoy), until none is left.
+function markPromoted(roomName) {
+    const stored = Memory.basePlan && Memory.basePlan[roomName];
+    if (stored && !stored.fail) stored.dx = 1;
+}
 
-// Is this tile on the room's outer rampart ring? Per room per tick.
+// A wiped room's core, put back before its ring (new ring sites and repairs to the ring's cap): what it
+// had at the level below. A spawn, and the towers, storage and extensions the previous level allows (as
+// far as the plan has them). A room growing a level already has all that, so only a wiped one waits.
+// shardX E27N39, wiped at RCL7, rebuilt its outer ramparts alongside its spawn, towers and extensions:
+// the ring went up as soon as one tower stood, its storage gone (ringAffordable checks the reserve only
+// in a storage), and the builders split between the two.
+const CORE_KINDS = ['tower', 'storage', 'extension'];
+function coreStands(room, plan) {
+    const rcl = room.controller ? room.controller.level : 0;
+    const planned = kind => ((plan && plan.structures && plan.structures[kind]) || []).length;
+    const have = type => runtimeCache.find(room, FIND_MY_STRUCTURES, { filter: { structureType: type } }).length;
+    if (planned('spawn') && have(STRUCTURE_SPAWN) < 1) return false;
+    for (const kind of CORE_KINDS) {
+        const type = TYPES[kind];
+        const before = Math.min((CONTROLLER_STRUCTURES[type] && CONTROLLER_STRUCTURES[type][rcl - 1]) || 0, planned(kind));
+        if (have(type) < before) return false;
+    }
+    return true;
+}
+
+// Is this tile on the room's outer rampart ring? Per room per tick. Not while a wiped room puts its
+// core back (coreStands): its ring ramparts aren't repaired to the ring's cap meanwhile.
 const ringSets = Object.create(null);
 function onRing(room, tile) {
     let c = ringSets[room.name];
     if (!c || c.t !== Game.time) {
-        const plan = room.controller && room.controller.level >= RING_RCL ? planOf(room.name) : null;
+        const ready = room.controller && room.controller.level >= RING_RCL ? planOf(room.name) : null;
+        const plan = ready && coreStands(room, ready) ? ready : null;
         const ring = plan ? ringTiles(room, plan) : null;
         // The covered structures below RCL8 (ringCover) are kept at the ring's cap too.
         const cover = ring && room.controller.level < RING_DEPTH_RCL ? ringCover(room, plan, ring) : [];
@@ -1499,6 +1626,10 @@ function run() {
                 const cpu = roomCpu.timer();
                 planRoom(room);
                 cpu.lap(name);
+            } else if ((Game.time + index++ * 7) % DECOY_FIX_EVERY === 0) {
+                const cpu = roomCpu.timer();
+                straightenDecoy(room);
+                cpu.lap(name);
             }
             continue;
         }
@@ -1531,6 +1662,11 @@ function run() {
             continue;
         }
         if (stored.fail) continue;
+        if (stored.dx && (Game.time + index * 7) % DECOY_FIX_EVERY === 0) {
+            const cpu = roomCpu.timer();
+            if (straightenDecoy(room, true) === 'done') delete stored.dx;
+            cpu.lap(name);
+        }
         if (stored.mg && Game.time % FLAG_CHECK_EVERY === 0) syncFlags(room, planOf(name));
         if (!planned && migrationWanted(room, stored) && governor.allows('planning')) {
             planned = true;
@@ -1572,14 +1708,14 @@ function run() {
         if (stored.mg && migrationOn()) {
             const mem = Memory.baseMigrate && Memory.baseMigrate[name];
             const active = !!(mem && mem.step);
-            const due = !(mem && mem.done) && Game.time >= ((mem && mem.next) || 0);
+            const due = !migrate.finished(mem, stored.t) && Game.time >= ((mem && mem.next) || 0);
             const turn = migrationTurn(active, due, migrating);
             if (turn) {
                 const cpu = roomCpu.timer();
                 if (turn === 'look') migrating = true;
                 const roomPlan = planOf(name);
                 migrate.runRoom(room, roomPlan, KIND_OF, rebuildNow, kind => replacementTile(room, roomPlan, kind) !== undefined,
-                    { labsFirst: labsUrgent(room), holdLabs: room.controller.level < LATE_RCL, behind: tile => behindWall(room, roomPlan, tile) });
+                    { labsFirst: labsUrgent(room), holdLabs: room.controller.level < LATE_RCL, behind: tile => behindWall(room, roomPlan, tile), planAt: stored.t });
                 cpu.lap(name);
             }
         }
@@ -1620,18 +1756,32 @@ function roadTiles(roomName) {
     const plan = planOf(roomName);
     if (!plan) return [];
     const room = Game.rooms[roomName];
-    const extra = room && room.controller && room.controller.my ? ringSwampRoads(room, plan) : [];
+    const extra = room && room.controller && room.controller.my && coreStands(room, plan) ? ringRoads(room, plan) : [];
     return extra.length ? plan.roads.concat(extra) : plan.roads;
 }
 
-// The ring's swamp tiles (outer ring and its depth): roads there, so defenders running along the ramparts
-// after an enemy are not slowed to a crawl (a swamp step costs 5x the fatigue). They count as the base's
-// own roads, so system.roads keeps them and the towers repair them. From the ring's level (RING_RCL).
-function ringSwampRoads(room, plan, ringPlan) {
+// The ring's tiles that can hold a road (outer ring and its depth; not terrain walls, not planned for a
+// building): roads under their ramparts, so defenders running along the ring after an enemy keep up. The
+// defenders built for roads (2 ranged a MOVE, spawn.BuildCreeps5) go full speed on a road, half on plain
+// and a fifth on swamp. Only the swamp tiles had roads: shardX E23N31's had 47 of its 58 posts on bare
+// plain, E19N44 15 of 18. They count as the base's own roads, so system.roads keeps them and the towers
+// repair them. From the ring's level (RING_RCL).
+function ringRoads(room, plan, ringPlan) {
     if (!room.controller || room.controller.level < RING_RCL) return [];
     const ring = ringPlan || ringTiles(room, plan);
     const terrain = Game.map.getRoomTerrain(room.name);
-    return ring.r.concat(ring.d || []).filter(t => terrain.get((t / 50) | 0, t % 50) === TERRAIN_MASK_SWAMP);
+    const planned = new Set();
+    for (const kind in plan.structures || {}) {
+        if (PASSABLE.has(kind)) continue;
+        for (const t of plan.structures[kind]) planned.add(t);
+    }
+    return ring.r.concat(ring.d || []).filter(t => !(terrain.get((t / 50) | 0, t % 50) & TERRAIN_MASK_WALL) && !planned.has(t));
+}
+// Its swamp tiles (a swamp step costs 5x the fatigue): those get roads first, whatever the room can afford.
+function ringSwampRoads(room, plan, ringPlan) {
+    if (!room.controller || room.controller.level < RING_RCL) return [];
+    const terrain = Game.map.getRoomTerrain(room.name);
+    return ringRoads(room, plan, ringPlan).filter(t => terrain.get((t / 50) | 0, t % 50) === TERRAIN_MASK_SWAMP);
 }
 
 // ---------------------------------------------------------------- visualization
@@ -1679,4 +1829,4 @@ function visualizeFlagged() {
     vis.text(`base plan (${plan.mode}${labs.length ? '' : ', no lab stamp fits'})`, 25, 1, { color: '#ffffff', font: 0.7 });
 }
 
-module.exports = { sealedWorkTiles, openWorkTiles, clearContainer, ringCover, ringSwampRoads, ringNearlyDone, passDue, layLane, coreRepair, coreDue, repairCore, syncFlags, unstickSpawns, refitDue, refitLabs, behindDue, fixBehind, clearStrays, ringHolds, labsUrgent, migrationTurn, decoyNext, decoySiteRoom, decoyPlanDue, DECOY_SITE_LIMIT, RING_RCL, onRing, behindWall, ringTiles, rampartTiles, clearStrays, misplacedStructure, STRAY_KEEP_HITS, run, planRoom, planMigration, buildRoom, liveState, removeBlockingSites, releaseSealed, clearLeftovers, replacementTile, planOf, replan, optOut, labOrder, roadTiles, contextFor, pack, unpack, VERSION, KIND_OF };
+module.exports = { coreStands, sealedWorkTiles, openWorkTiles, clearContainer, ringCover, ringRoads, ringSwampRoads, ringNearlyDone, passDue, layLane, coreRepair, coreDue, repairCore, syncFlags, unstickSpawns, refitDue, refitLabs, behindDue, fixBehind, clearStrays, ringHolds, labsUrgent, migrationTurn, decoyNext, decoySpot, straightenDecoy, markPromoted, decoySiteRoom, decoyPlanDue, DECOY_SITE_LIMIT, RING_RCL, onRing, behindWall, ringTiles, rampartTiles, clearStrays, misplacedStructure, STRAY_KEEP_HITS, run, planRoom, planMigration, buildRoom, liveState, removeBlockingSites, releaseSealed, clearLeftovers, replacementTile, planOf, replan, optOut, labOrder, roadTiles, contextFor, pack, unpack, VERSION, KIND_OF };

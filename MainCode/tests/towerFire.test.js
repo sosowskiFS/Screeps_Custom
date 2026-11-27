@@ -134,3 +134,86 @@ test('tower repairs: as often as the budget pays for, scaled by how well the tow
     s.g.Game.getObjectById = id => (id === 'nearR' ? Object.assign({}, far, { hits: 50000 }) : null);
     assert.equal(towerOp.budgetRepairDelay(s.g.Game.rooms.W1N9, null), 250, 'no tower near enough: the slow pace');
 });
+
+test('a defender in range with damage parts shot off is healed back before the towers fire short of a kill', () => {
+    const s = setup({ defenderAt: [22, 12], defenderHits: 3500 });
+    Object.assign(s.g, { TOWER_POWER_HEAL: 400, RANGED_ATTACK: 'ranged_attack', ATTACK: 'attack' });
+    for (let i = 0; i < 5; i++) s.mine[0].body[i] = { type: 'ranged_attack', hits: 0 };   // 500 hits: 5 parts down
+    s.g.Game.time = 100;
+    s.run();
+    // ~385 a heal from range 6: two towers cover the 500 missing; the third, nothing left to mend, fires.
+    assert.deepEqual(s.heals.map(x => x[1]), ['d', 'd']);
+    assert.equal(s.attacks.length, 1);
+});
+
+test('a kill this volley still comes before mending', () => {
+    const s = setup({ defenderAt: [22, 12], defenderHits: 3500, heal: 0 });
+    Object.assign(s.g, { TOWER_POWER_HEAL: 400, RANGED_ATTACK: 'ranged_attack', ATTACK: 'attack' });
+    for (let i = 0; i < 5; i++) s.mine[0].body[i] = { type: 'ranged_attack', hits: 0 };
+    for (const h of s.hostiles) h.hits = 300;
+    s.g.Game.time = 100;
+    s.run();
+    assert.equal(s.attacks.length, 3);
+    assert.deepEqual(s.heals, []);
+});
+
+test('an intact defender is not mended: the towers fire with it as before', () => {
+    const s = setup({ defenderAt: [22, 12], defenderHits: 3900 });
+    Object.assign(s.g, { TOWER_POWER_HEAL: 400, RANGED_ATTACK: 'ranged_attack', ATTACK: 'attack' });
+    s.g.Game.time = 100;
+    s.run();
+    assert.deepEqual(s.heals, []);
+    assert.equal(s.attacks.length, 3);
+});
+
+test('killNow counts boosted TOUGH as a layer: a member down to its last TOUGH part is a kill the flat 0.3 missed', () => {
+    const h = require('./harness').harness(), g = h.context;
+    h.load('runtime.memory').ensureInitialized();
+    g.RESOURCE_ENERGY = 'energy';
+    g.BOOSTS = { heal: {}, tough: { XGHO2: { damage: 0.3 } } };
+    const pos = (x, y) => ({ x, y, roomName: 'R', getRangeTo: o => Math.max(Math.abs((o.pos || o).x - x), Math.abs((o.pos || o).y - y)) });
+    const towers = [0, 1, 2].map(n => ({ id: 't' + n, structureType: g.STRUCTURE_TOWER, pos: pos(20 + n, 20), store: { energy: 1000 } }));
+    // 1,800 from three towers at range 5; 1,200 hits left, one TOUGH part (100) in front of it.
+    const target = { id: 'x', hits: 1200, pos: pos(25, 20), owner: { username: 'Harabi' },
+        body: [].concat(Array(37).fill({ type: g.TOUGH, hits: 0, boost: 'XGHO2' }), [{ type: g.TOUGH, hits: 100, boost: 'XGHO2' }],
+            Array(11).fill({ type: g.MOVE, hits: 100 }), [{ type: g.MOVE, hits: 0 }]) };
+    const room = { name: 'R', find: (type, opts) => {
+        let list = type === g.FIND_MY_STRUCTURES ? towers : type === g.FIND_HOSTILE_CREEPS ? [target] : [];
+        const f = opts && opts.filter;
+        if (f && typeof f !== 'function') list = list.filter(o => Object.entries(f).every(([k, v]) => o[k] === v));
+        return list;
+    } };
+    const tower = h.load('tower.Operate');
+    // Layer: 100 + (1,800 - 333) = 1,567 >= 1,200. The flat 0.3 made it 540.
+    assert.equal(tower.killNow(target, room), true);
+});
+
+test('in safe mode the attackers cannot heal: towers fire on them (every hit sticks)', () => {
+    const s = setup();
+    s.g.Game.rooms.W1N9.controller.safeMode = 5000;
+    s.g.Game.time = 100;
+    s.run();
+    assert.equal(s.attacks.length, 3, JSON.stringify(s.attacks));
+});
+
+test('in safe mode a quad by the exit is no drain bait, and a border creep counts no healing for the volley', () => {
+    const s = setup();
+    for (const c of s.hostiles) { c.pos.y -= 12; c.getActiveBodyparts = t => c.body.filter(p => p.type === t && p.hits > 0).length; }   // rows 1-2: within 2 of the north exit
+    s.g.Game.time = 100;
+    s.run();
+    assert.equal(s.attacks.length, 0, 'not in safe mode: drain bait, energy kept');
+    s.g.Game.rooms.W1N9.controller.safeMode = 5000;
+    s.g.Game.time = 101;
+    s.attacks.length = 0;
+    s.run();
+    assert.equal(s.attacks.length, 3, 'safe mode: they cannot heal, every hit sticks');
+    const weak = s.hostiles[2];
+    weak.hits = 1000;
+    assert.equal(s.towerModule.killNow(weak, s.g.Game.rooms.W1N9), true, 'no healing in safe mode: ~1,500 kills 1,000');
+});
+
+test('in safe mode the Harabi burst-or-hold order stands aside', () => {
+    const h = require('./harness').harness();
+    const harabi = h.load('combat.harabi');
+    assert.equal(harabi.towerOrder({ name: 'R', controller: { my: true, safeMode: 100 } }), null);
+});

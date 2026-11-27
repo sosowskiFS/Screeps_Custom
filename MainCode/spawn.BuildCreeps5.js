@@ -10,6 +10,7 @@ const ATTACK_REPAIRERS = 3;            // repairers at least, under attack by a 
 const ATTACK_REPAIR_ENERGY = 20000;     // ...with this much in storage: below it the towers get the energy
 const UP_SUPPLIER_WORK_MAX = 10;
 const UP_SUPPLIER_WORK_DEFAULT = 2;     // until the room's energy budget is trusted
+const RING_ROADS_SHARE = 0.9;        // of the ring's plain tiles with a road before defenders are built for roads
 var spawn_BuildCreeps5 = {
     run: function (spawn, thisRoom, RoomCreeps, energyIndex) {
         // Cache frequently used values
@@ -122,7 +123,10 @@ var spawn_BuildCreeps5 = {
         // the storage breakpoints above until then.
         // Hard rampart caps (25M/50M flags, the 290M check above) stay; storage breakpoints don't.
         const repairTargetObj = Memory.repairTarget[thisRoom.name] && Game.getObjectById(Memory.repairTarget[thisRoom.name]);
-        const repairCapped = !!(Game.flags[thisRoom.name + "25mCap"] || Game.flags[thisRoom.name + "50mCap"] ||
+        // Walls held (system.rooms.wallsHeld: pre-RCL8, weakest at 10M, not under attack): no repairers.
+        const wallsHeld = require('system.rooms').wallsHeld(thisRoom);
+        if (wallsHeld) repairMax = 0;
+        const repairCapped = wallsHeld || !!(Game.flags[thisRoom.name + "25mCap"] || Game.flags[thisRoom.name + "50mCap"] ||
             (repairTargetObj && repairTargetObj.structureType === STRUCTURE_RAMPART && repairTargetObj.hits > 290000000));
         // Stores falling under the reserve: spenders spawn small (system.energyFlow.lean).
         const lean = require('system.energyFlow').lean(thisRoom);
@@ -144,6 +148,8 @@ var spawn_BuildCreeps5 = {
         ({ upgraderMax, upgraderConfig, upSupplierMax, minerMax, repairMax, salvagerMax, muleMax, distributorMax } = lowCpu);
         // Under attack: no upgrader (upkeep included) unless the controller's timer is critical.
         if (maintenance.attackHold(thisRoom)) upgraderMax = 0;
+        // No more upgrader WORK than the links can keep fed (capUpgraders).
+        ({ upgraderMax, upgraderConfig } = this.capUpgraders(thisRoom, upgraderMax, upgraderConfig));
         // Under attack by a player, the walls are what the fight is about: at least ATTACK_REPAIRERS
         // repairers whatever the energy flow says (it cut them to fit the economy), and they spawn right
         // after the defenders and the room's essentials (the order below).
@@ -199,9 +205,14 @@ var spawn_BuildCreeps5 = {
                     global.setSpawnBusy(spawn);
                 }
             }
-        } else if (Memory.roomsUnderAttack.indexOf(thisRoom.name) != -1 && !thisRoom.controller.safeMode && Memory.roomsPrepSalvager.indexOf(thisRoom.name) == -1 &&
-            defenders.length < this.defendersWanted(thisRoom) && !defenseWatch.isDraining(thisRoom.name)) {
+        } else if (Memory.roomsUnderAttack.indexOf(thisRoom.name) != -1 && !thisRoom.controller.safeMode &&
+            ((Memory.roomsPrepSalvager.indexOf(thisRoom.name) == -1 && defenders.length < this.defendersWanted(thisRoom) && !defenseWatch.isDraining(thisRoom.name)) ||
+                defenders.length < this.hopDefendersWanted(thisRoom))) {
             // Skipped while a border drainer is bouncing: no defenders for it and no economy lockout.
+            // Except a hopper by our ramparts with nothing to heal it across the border (defense.hopper):
+            // unboosted defenders for the ramparts in range of it, even when the towers alone could
+            // take it (an unboosted attacker puts the room in roomsPrepSalvager).
+            const hopGuard = defenders.length < this.hopDefendersWanted(thisRoom);
             let Foe = runtimeCache.find(thisRoom, FIND_HOSTILE_CREEPS, {
                 filter: (eCreep) => ((eCreep.getActiveBodyparts(ATTACK) > 0 || eCreep.getActiveBodyparts(RANGED_ATTACK) > 0 || eCreep.getActiveBodyparts(WORK) > 0) && !Memory.whiteList.includes(eCreep.owner.username))
             });
@@ -232,12 +243,13 @@ var spawn_BuildCreeps5 = {
                     });
                     Memory.creepInQue.push(thisRoom.name, 'supplier', '', spawn.name);
                 }
-            } else if (Memory.CurrentRoomEnergy[energyIndex] >= 650 && (Foe.length || defenders.length < 1)) {
+            } else if (Memory.CurrentRoomEnergy[energyIndex] >= 650 && (Foe.length || defenders.length < 1 || hopGuard)) {
                 // Optimized defender creation
-                const defenderConfig = this.buildOptimalDefender(thisRoom.energyCapacityAvailable, thisRoom);
+                const defenderConfig = this.buildOptimalDefender(thisRoom.energyCapacityAvailable, thisRoom, { unboosted: hopGuard });
                 const configCost = calculateConfigCost(defenderConfig);
-                // The MOVE-light body (XZHO2 ready in a lab): it boosts its MOVE first (creep.combat).
-                const moveBoost = defenderConfig.filter(p => p === MOVE).length * 2 < defenderConfig.length;
+                // The MOVE-light body (XZHO2 ready in a lab, 1 MOVE per 4): it boosts its MOVE first (creep.combat).
+                // Under 1 MOVE per 3 other parts: the road-built body (1 per 2) was flagged too and boosted its MOVE.
+                const moveBoost = !hopGuard && defenderConfig.filter(p => p === MOVE).length * 4 < defenderConfig.length;
                 
                 if (configCost <= Memory.CurrentRoomEnergy[energyIndex]) {
                     Memory.CurrentRoomEnergy[energyIndex] -= configCost;
@@ -1371,6 +1383,26 @@ Object.assign(spawn_BuildCreeps5, {
         return body;
     },
 
+    // Upgraders sized to what can reach them (system.links.upgradeThroughput: the storage link's feed and
+    // the upgrade miner's output). Each WORK burns an energy a tick: more WORK than arrives stands idle
+    // half the time, energy the budget could spend elsewhere (shardX E27N39: 72 WORK fed some 48 a tick).
+    // Fewer upgraders first; the WORK left shared evenly between those kept (a MOVE per 4 WORK and a
+    // CARRY each). Not at RCL8 (the game caps upgrading at 15 a tick) nor without the two links.
+    capUpgraders: function(room, count, config) {
+        if (!count || !config || !room.controller || room.controller.level >= 8) return { upgraderMax: count, upgraderConfig: config };
+        const max = Math.floor(require('system.links').upgradeThroughput(room));
+        const work = config.filter(p => p === WORK).length;
+        if (!isFinite(max) || !work || count * work <= max) return { upgraderMax: count, upgraderConfig: config };
+        const n = Math.max(1, Math.min(count, Math.ceil(max / work)));
+        const per = Math.max(1, Math.floor(max / n));
+        if (per >= work) return { upgraderMax: n, upgraderConfig: config };
+        const body = [];
+        for (let i = 0; i < per; i++) body.push(WORK);
+        for (let i = 0; i < Math.ceil(per / 4); i++) body.push(MOVE);
+        body.push(CARRY);
+        return { upgraderMax: n, upgraderConfig: body.sort() };
+    },
+
     // Repairers first after the defenders: a player attacking (not in safe mode), walls not at their
     // hard cap, and the storage able to pay for them without starving the towers.
     wallRepairDue: function(room, repairCapped) {
@@ -1386,18 +1418,32 @@ Object.assign(spawn_BuildCreeps5, {
         return staffing.needed(room, staffing.rangedDamage(this.buildOptimalDefender(room.energyCapacityAvailable, room)));
     },
 
+    // Unboosted defenders for a border hopper by our ramparts that nothing heals across the border
+    // (defense.hopper.defendersWanted), sized from the unboosted body. 0 otherwise.
+    hopDefendersWanted: function(room) {
+        const hopper = require('defense.hopper');
+        if (!hopper.hops(room.name).length) return 0;
+        const tick = runtimeCache.current();
+        const cache = tick.hopDefenders || (tick.hopDefenders = Object.create(null));
+        if (cache[room.name] !== undefined) return cache[room.name];
+        const body = this.buildOptimalDefender(room.energyCapacityAvailable, room, { unboosted: true });
+        return (cache[room.name] = hopper.defendersWanted(room, require('defense.staffing').rangedDamage(body)));
+    },
+
     // Build optimal defender configuration
     // 1 MOVE per 4 RANGED_ATTACK (650 energy a block) only when a lab holds the XZHO2 to boost every
     // MOVE part (moveBoostReady): boosted, one MOVE carries four parts at full speed. Otherwise
     // RANGED_ATTACK/MOVE pairs (200 each, up to 25), full speed on any ground unboosted. The MOVE-light
     // body used to be built whatever the labs held: shardX W1N9's 20-ranged, 5-move defenders had
     // only ranged boosts, crawled at a quarter speed off-road and never reached their ramparts.
-    buildOptimalDefender: function(energyCapacity, room) {
+    // opts.unboosted: never the MOVE-light body (a border hopper's guards fight unboosted). Nor before the
+    // attack proves serious (defense.boostGate): it crawls without its MOVE boost.
+    buildOptimalDefender: function(energyCapacity, room, opts = {}) {
         const heavy = [];
         for (let n = 0; n < Math.min(10, Math.floor(energyCapacity / 650)); n++) {
             heavy.push(MOVE, RANGED_ATTACK, RANGED_ATTACK, RANGED_ATTACK, RANGED_ATTACK);
         }
-        if (room && heavy.length && this.moveBoostReady(room, heavy.filter(p => p === MOVE).length)) {
+        if (room && heavy.length && !opts.unboosted && require('defense.boostGate').open(room) && this.moveBoostReady(room, heavy.filter(p => p === MOVE).length)) {
             return require('combat.bodies').order(heavy);
         }
         // The ring standing with roads under its swamp tiles: defenders move along it on roads, where one
@@ -1419,13 +1465,29 @@ Object.assign(spawn_BuildCreeps5, {
         return require('combat.bodies').order(config);
     },
 
-    // The rampart ring holds (base.builder.ringHolds) and every swamp tile on it has its road.
+    // The rampart ring holds (base.builder.ringHolds), every swamp tile on it has its road, and
+    // RING_ROADS_SHARE of its plain ones (base.builder.ringRoads): the road-built defender is at half
+    // speed on bare plain, and most posts were bare plain (only the swamp tiles got roads). Tiles a
+    // building stands on (no road can go there) are left out.
     ringRoadsReady: function(room) {
         const builder = require('base.builder');
         const plan = builder.planOf(room.name);
         if (!plan || !room.controller || !builder.ringHolds(room, plan)) return false;
-        const roads = new Set(runtimeCache.find(room, FIND_STRUCTURES, { filter: { structureType: STRUCTURE_ROAD } }).map(s => s.pos.x * 50 + s.pos.y));
-        return builder.ringSwampRoads(room, plan).every(t => roads.has(t));
+        const roads = new Set(), solid = new Set();
+        for (const s of runtimeCache.find(room, FIND_STRUCTURES)) {
+            const k = s.pos.x * 50 + s.pos.y;
+            if (s.structureType === STRUCTURE_ROAD) roads.add(k);
+            else if (s.structureType !== STRUCTURE_RAMPART && s.structureType !== STRUCTURE_CONTAINER) solid.add(k);
+        }
+        const swamp = new Set(builder.ringSwampRoads(room, plan));
+        let plain = 0, paved = 0;
+        for (const t of builder.ringRoads(room, plan)) {
+            if (solid.has(t)) continue;
+            if (swamp.has(t)) { if (!roads.has(t)) return false; continue; }
+            plain++;
+            if (roads.has(t)) paved++;
+        }
+        return paved >= plain * RING_ROADS_SHARE;
     },
 
     // A lab with the XZHO2 and energy to boost this many MOVE parts, not leased for guard squads; or null.

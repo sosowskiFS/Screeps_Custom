@@ -9,22 +9,15 @@
 //     reach (ranged 3, melee 1) of where it stands. Attacks land where creeps stood at the start of a tick.
 //   - the creep's own arrival tick on each tile (its fatigue: a step onto swamp keeps it there until
 //     the fatigue is gone), expanding only tiles it is never hittable on for as long as it is there.
-//   - for each first step, the region beyond it: the most time it could stand on one of its tiles before
-//     being hittable (capped), plus a little for each tile in it it reaches safely (open ground over pockets), plus
-//     havens (towers, guards) and safe exits. The best first step is taken; the next tick it looks again,
-//     so it slides away just ahead of its chaser instead of bolting into a swamp or a corner.
+//   - for each step it can take, on its own, the territory it keeps: every tile it could reach from there
+//     before any hostile could hit it (plan, territory), safe exits and havens counted extra. The step
+//     keeping the most is taken, and the next tick it looks again, so it runs for open ground instead of
+//     into a swamp, a corner or a dead end.
 // With nowhere safe at all, the step that is hittable latest. null: no step (it cannot move).
 
 const TERRAIN = { road: 1, plain: 2, swamp: 10 };
 const HORIZON = 30;          // ticks of its own travel looked ahead
-const CAP = 25;              // time in hand counted at most, per tile
-const GOOD = 1;              // every tile it reaches safely is room to run
-const OPEN_WEIGHT = 0.1;     // per such tile beyond a step...
-const OPEN_MAX = 200;        // ...up to this many. A chaser as fast as the creep keeps its time in hand the
-                             // same across open ground (about 3 ticks), while a pocket the chaser must walk
-                             // round to shows more for a while and then traps it: room to run decides.
 const HAVEN_BONUS = 30;
-const EXIT_BONUS = 10;
 const NEVER = 0x7fff;
 
 const NEIGHBOURS = [[-1, -1], [0, -1], [1, -1], [-1, 0], [1, 0], [-1, 1], [0, 1], [1, 1]];
@@ -103,83 +96,156 @@ function threatField(room, threats) {
 }
 
 /**
- * The step to take: { dx, dy, hitIn } or null.
+ * The step to take: { dx, dy, hitIn, score, safe } or null (safe: a step it can leave before it is
+ * hittable there; score: the territory it keeps, 0 when not safe).
  * room = { cost, walk: Uint8Array (1 = the creep can stand there), firstBlocked: Set of tiles taken by
  *          creeps now, havens: Set of tiles, exits: Set of edge tiles it may leave by }
  * creep = { x, y, weight, power, fatigue }
  * hitAt = threatField(...)
+ *
+ * Each step it can take is scored on its own by the territory it keeps (territory): every tile the creep
+ * could reach from that step, and leave, before any hostile could hit it there. That is what not being
+ * trapped means: a step into a pocket keeps only the pocket, a step toward open ground keeps the open
+ * ground and the pocket both. The tiles reached used to be shared out between the first steps in one
+ * search, whichever got there first, and a pocket the chasers had not reached yet looked as good as
+ * open ground: shard2 E39N36's harasser ran from the controller up into the dead end at 5,5 and was
+ * surrounded there. Ties go to the step with the most time in hand. A safe exit into a room that is not
+ * dangerous is worth EXIT_TERRITORY tiles (a border hop loses most chasers), a haven HAVEN_BONUS.
  */
+const EXIT_TERRITORY = 150;
 function plan(room, creep, hitAt) {
-    const start = creep.x * 50 + creep.y;
     if (creep.power <= 0) return null;
+    const start = creep.x * 50 + creep.y;
     const startWait = 1 + Math.ceil((creep.fatigue || 0) / creep.power);
-    const at = new Int16Array(2500).fill(NEVER);
-    const first = new Int8Array(2500).fill(-1);
-    const buckets = [];
-    const push = (k, t, f) => {
-        if (t >= at[k]) return;
-        at[k] = t; first[k] = f;
-        (buckets[t] || (buckets[t] = [])).push(k);
-    };
-    const neighbours = k => {
-        const x = (k / 50) | 0, y = k % 50, out = [];
-        NEIGHBOURS.forEach(([dx, dy], i) => {
-            const nx = x + dx, ny = y + dy;
-            if (nx >= 0 && ny >= 0 && nx <= 49 && ny <= 49) out.push([nx * 50 + ny, i]);
-        });
-        return out;
-    };
-    // Safe on a tile: off it before a hostile can hit it there.
-    const safe = (k, arrive) => arrive + waitOn(room.cost[k], creep.weight, creep.power) - 1 < hitAt[k] ||
-        (room.exits && room.exits.has(k) && arrive < hitAt[k]);   // an exit: gone the tick after
-    let fallback = null;
-    for (const [n, i] of neighbours(start)) {
+    let pick = null, fallback = null;
+    const unsafe = [];
+    for (let i = 0; i < NEIGHBOURS.length; i++) {
+        const [dx, dy] = NEIGHBOURS[i];
+        const nx = creep.x + dx, ny = creep.y + dy;
+        if (nx < 0 || ny < 0 || nx > 49 || ny > 49) continue;
+        const n = nx * 50 + ny;
         if (!room.walk[n] || (room.firstBlocked && room.firstBlocked.has(n))) continue;
-        if (safe(n, startWait)) push(n, startWait, i);
-        else {
-            const slack = hitAt[n] - startWait;
-            if (!fallback || slack > fallback.slack) fallback = { i, slack };
+        if (!safeOn(room, creep, hitAt, n, startWait)) {
+            unsafe.push({ dx, dy, n });
+            continue;
+        }
+        const t = territory(room, creep, hitAt, start, n, startWait);
+        const score = t.count + (t.exit ? EXIT_TERRITORY : 0) + (t.haven ? HAVEN_BONUS : 0);
+        const inHand = hitAt[n] - startWait;
+        if (!pick || score > pick.score || (score === pick.score && inHand > pick.hitIn)) pick = { dx, dy, hitIn: inHand, score };
+    }
+    if (pick) return { dx: pick.dx, dy: pick.dy, hitIn: pick.hitIn, score: pick.score, safe: true };
+    // Nowhere safe this tick: the step on the quickest way to firm ground (escapeCost: off swamp, or to a
+    // tile it can stand on safely), a tick in reach on the way counting double. Chased by something as
+    // fast as it, it cannot get clear, but on firm ground it keeps moving every tick, and every step it
+    // takes into a swamp holds it there for its chaser. It used to take the step hittable latest, whatever
+    // the ground: shard2 E38N35's harasser waded north-west through the swamp at 33,43, five ticks a step,
+    // and was shot down by a ranger keeping pace with it.
+    for (const u of unsafe) {
+        const e = escapeCost(room, creep, hitAt, start, u.n, startWait);
+        if (!fallback || e.cost < fallback.cost || (e.cost === fallback.cost && hitAt[u.n] - startWait > fallback.slack)) {
+            fallback = { dx: u.dx, dy: u.dy, cost: e.cost, slack: hitAt[u.n] - startWait };
         }
     }
+    return fallback ? { dx: fallback.dx, dy: fallback.dy, hitIn: fallback.slack, score: 0, safe: false } : null;
+}
+
+// Ticks in reach on a tile: from arriving there (arrive) until it can step off (wait), those at or
+// after the first tick a hostile can hit it there.
+function hitTicks(room, creep, hitAt, k, arrive) {
+    const leave = arrive + waitOn(room.cost[k], creep.weight, creep.power);
+    return Math.max(0, leave - Math.max(arrive, hitAt[k]));
+}
+// From tile 'from' (arriving at 'arrive'): the cheapest way to firm ground (a tile off swamp, past 'from'),
+// a tile it can stand on safely, or a safe exit: { cost, hits, time }, cost = time + ESCAPE_HIT a tick
+// in reach. The hits count the hostiles where they are; they follow, so time matters as much.
+const ESCAPE_HIT = 1;            // a tick in reach costs this on top of the tick itself
+function escapeCost(room, creep, hitAt, start, from, arrive) {
+    const best = new Int32Array(2500).fill(0x7fffffff);
+    const heap = [];
+    const push = (cost, k, t, hits) => {
+        if (cost >= best[k]) return;
+        best[k] = cost;
+        heap.push([cost, k, t, hits]);
+        let i = heap.length - 1;
+        while (i > 0) { const p = (i - 1) >> 1; if (heap[p][0] <= heap[i][0]) break; [heap[p], heap[i]] = [heap[i], heap[p]]; i = p; }
+    };
+    const pop = () => {
+        const top = heap[0], last = heap.pop();
+        if (heap.length) {
+            heap[0] = last;
+            let i = 0;
+            for (;;) {
+                const l = 2 * i + 1, r = l + 1;
+                let m = i;
+                if (l < heap.length && heap[l][0] < heap[m][0]) m = l;
+                if (r < heap.length && heap[r][0] < heap[m][0]) m = r;
+                if (m === i) break;
+                [heap[m], heap[i]] = [heap[i], heap[m]];
+                i = m;
+            }
+        }
+        return top;
+    };
+    const h0 = hitTicks(room, creep, hitAt, from, arrive);
+    push(h0 * ESCAPE_HIT + arrive, from, arrive, h0);
+    let frontier = { cost: Infinity, hits: Infinity, time: Infinity };
+    while (heap.length) {
+        const [cost, k, t, hits] = pop();
+        if (cost > best[k]) continue;
+        if (safeOn(room, creep, hitAt, k, t) || (k !== from && room.cost[k] < TERRAIN.swamp) ||
+            (room.exits && room.exits.has(k) && t < hitAt[k])) return { cost, hits, time: t };
+        if (cost < frontier.cost) frontier = { cost, hits, time: t };
+        const next = t + waitOn(room.cost[k], creep.weight, creep.power);
+        if (next > HORIZON) continue;
+        const x = (k / 50) | 0, y = k % 50;
+        for (const [dx, dy] of NEIGHBOURS) {
+            const nx = x + dx, ny = y + dy;
+            if (nx < 0 || ny < 0 || nx > 49 || ny > 49) continue;
+            const n = nx * 50 + ny;
+            if (n === start || !room.walk[n]) continue;
+            const nh = hits + hitTicks(room, creep, hitAt, n, next);
+            push(nh * ESCAPE_HIT + next, n, next, nh);
+        }
+    }
+    return frontier;
+}
+
+// On this tile from arrive: off it before a hostile can hit it there (an exit: gone the tick after).
+function safeOn(room, creep, hitAt, k, arrive) {
+    if (room.exits && room.exits.has(k)) return arrive < hitAt[k];
+    return arrive + waitOn(room.cost[k], creep.weight, creep.power) - 1 < hitAt[k];
+}
+
+// The tiles the creep could reach from tile 'from' (arriving there at 'arrive') within HORIZON, each
+// safely (safeOn): { count, exit, haven }. Its own tile now is not counted (it is leaving it).
+function territory(room, creep, hitAt, start, from, arrive) {
+    const at = new Int16Array(2500).fill(NEVER);
+    const buckets = [];
+    const push = (k, t) => { if (t < at[k]) { at[k] = t; (buckets[t] || (buckets[t] = [])).push(k); } };
+    push(from, arrive);
+    let count = 0, exit = false, haven = false;
     for (let t = 0; t < buckets.length && t <= HORIZON; t++) {
         const list = buckets[t];
         if (!list) continue;
         for (const k of list) {
-            if (at[k] !== t || (room.exits && room.exits.has(k))) continue;
+            if (at[k] !== t) continue;
+            count++;
+            if (room.havens && room.havens.has(k)) haven = true;
+            if (room.exits && room.exits.has(k)) { exit = true; continue; }   // gone over the border from here
             const next = t + waitOn(room.cost[k], creep.weight, creep.power);
             if (next > HORIZON) continue;
-            for (const [n] of neighbours(k)) {
-                if (n === start || !room.walk[n]) continue;
-                if (safe(n, next)) push(n, next, first[k]);
+            const x = (k / 50) | 0, y = k % 50;
+            for (const [dx, dy] of NEIGHBOURS) {
+                const nx = x + dx, ny = y + dy;
+                if (nx < 0 || ny < 0 || nx > 49 || ny > 49) continue;
+                const n = nx * 50 + ny;
+                if (n === start || !room.walk[n] || at[n] <= next) continue;
+                if (safeOn(room, creep, hitAt, n, next)) push(n, next);
             }
         }
     }
-    const score = new Float64Array(8), best = new Float64Array(8).fill(-1), good = new Int16Array(8);
-    let any = false;
-    for (let k = 0; k < 2500; k++) {
-        if (at[k] === NEVER || first[k] < 0) continue;
-        any = true;
-        let value = Math.min(CAP, hitAt[k] - at[k]);
-        if (room.havens && room.havens.has(k)) value += HAVEN_BONUS;
-        if (room.exits && room.exits.has(k)) value += EXIT_BONUS;
-        const f = first[k];
-        if (value > best[f]) best[f] = value;
-        if (value >= GOOD) good[f]++;
-    }
-    if (any) {
-        let pick = -1, top = -Infinity;
-        for (let f = 0; f < 8; f++) {
-            if (best[f] < 0) continue;
-            score[f] = best[f] + OPEN_WEIGHT * Math.min(OPEN_MAX, good[f]);
-            if (score[f] > top) { top = score[f]; pick = f; }
-        }
-        const [dx, dy] = NEIGHBOURS[pick];
-        const n = (creep.x + dx) * 50 + creep.y + dy;
-        return { dx, dy, hitIn: hitAt[n] - at[n] };
-    }
-    if (!fallback) return null;
-    const [dx, dy] = NEIGHBOURS[fallback.i];
-    return { dx, dy, hitIn: fallback.slack };
+    return { count, exit, haven };
 }
 
-module.exports = { threatField, plan, waitOn, arrival, within, TERRAIN, HORIZON, NEVER };
+module.exports = { escapeCost, territory, threatField, plan, waitOn, arrival, within, TERRAIN, HORIZON, NEVER };

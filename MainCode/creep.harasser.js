@@ -32,27 +32,17 @@ var creep_harasser = {
             return;
         }
 
-        // Where it stood last tick (a border hop shows as a room change right after fleeing).
-        const prev = creep.memory.lp;
-        creep.memory.lp = [creep.pos.x, creep.pos.y, creep.room.name];
-
         // Fire (and heal) at whatever is in reach this tick, wherever it is.
         const intel = combatIntel.roomIntel(creep.room);
         const inReach = intel.hostiles.filter(h => creep.pos.inRangeTo(h, 3));
         combat.act(creep, creep.room, pickPrey(creep, inReach));
 
-        // Then move: kite first.
-        if (combat.escape(creep)) {
-            creep.memory.fled = Game.time;
-            return;
-        }
-
-        // Fled over a border out of its target room: wait there before going back (hopWait).
-        if (prev && prev[2] === creep.memory.destination && creep.room.name !== creep.memory.destination &&
-            Game.time - (creep.memory.fled || -Infinity) <= HOP_FLED) {
-            creep.memory.hop = { t: Game.time, x: prev[0], y: prev[1] };
-        }
-        if (hopWait(creep)) return;
+        // Then move: kite first. Fled over a border: wait in the room it hopped to before going back
+        // (combat.tactics.hopWait, the multi-room flee civilians use too).
+        const fled = combat.escape(creep);
+        combat.noteHop(creep, fled);
+        if (fled) return;
+        if (combat.hopWait(creep, creep.memory.destination)) return;
 
         if (creep.room.name !== creep.memory.destination) {
             combat.routeAround(creep);
@@ -116,53 +106,6 @@ function pickPrey(creep, hostiles) {
     return best;
 }
 
-// Border hop: fleeing over a room's edge loses its chasers, whose logic often stalls on a target that
-// left their sight, and a short wait can see them give up and leave. It used to walk straight back in
-// (and a creep left on the exit tile is put back over the border by the game itself), so they had it
-// in reach again at once. Now, in the room it hopped to: off the edge on the first tick, then it waits
-// HOP_WAIT ticks; with sight of the room it left (our other creeps, an observer), until no armed creep
-// stands within REENTRY_SAFE of where it crossed, HOP_MAX at most. Kiting still comes first meanwhile
-// (combat.tactics.escape counts hostiles in sight across the border). True while it is waiting.
-const HOP_FLED = 3;          // ticks between fleeing and the room change for it to count as a hop
-const HOP_WAIT = 4;
-const HOP_MAX = 60;
-const REENTRY_SAFE = 6;
-function hopWait(creep) {
-    const m = creep.memory;
-    if (!m.hop) return false;
-    if (creep.room.name === m.destination || Game.time - m.hop.t > HOP_MAX) {
-        delete m.hop;
-        return false;
-    }
-    const { x, y } = creep.pos;
-    if (x === 0 || y === 0 || x === 49 || y === 49) {
-        stepInward(creep);
-        return true;
-    }
-    if (Game.time - m.hop.t < HOP_WAIT) return true;
-    const left = Game.rooms[m.destination];
-    if (left) {
-        const near = combatIntel.roomIntel(left).threats.some(t => combatIntel.assess(t).dps > 0 &&
-            Math.max(Math.abs(t.pos.x - m.hop.x), Math.abs(t.pos.y - m.hop.y)) <= REENTRY_SAFE);
-        if (near) return true;
-    }
-    delete m.hop;
-    return false;
-}
-// Off the exit tile, into the room: straight in, else a diagonal in.
-function stepInward(creep) {
-    const { x, y } = creep.pos;
-    const dx = x === 0 ? 1 : x === 49 ? -1 : 0, dy = y === 0 ? 1 : y === 49 ? -1 : 0;
-    const terrain = Game.map.getRoomTerrain(creep.room.name);
-    const tries = dx && dy ? [[dx, dy], [dx, 0], [0, dy]] : dx ? [[dx, 0], [dx, -1], [dx, 1]] : [[0, dy], [-1, dy], [1, dy]];
-    for (const [ox, oy] of tries) {
-        const nx = x + ox, ny = y + oy;
-        if (nx < 0 || ny < 0 || nx > 49 || ny > 49 || terrain.get(nx, ny) & TERRAIN_MASK_WALL) continue;
-        creep.move(creep.pos.getDirectionTo(nx, ny));
-        return;
-    }
-}
-
 function returnAndRecycle(creep) {
     const home = Game.rooms[creep.memory.homeRoom];
     if (!home || creep.room.name !== home.name) {
@@ -187,6 +130,5 @@ function selfHeal(creep) {
 }
 
 creep_harasser.pickPrey = pickPrey; // exposed for tests
-creep_harasser.hopWait = hopWait;
-creep_harasser.HOP_WAIT = HOP_WAIT;
+creep_harasser.HOP_WAIT = combat.HOP_WAIT;
 module.exports = creep_harasser;

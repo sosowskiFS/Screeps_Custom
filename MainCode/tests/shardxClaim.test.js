@@ -253,3 +253,107 @@ test('a shardX claimer carries an ATTACK part at full speed, and breaks the 1-hi
     s.h.load('creep.claimer').claimX(creep);
     assert.deepEqual(calls, [['attack', 'w']], 'beside the wall: it attacks it');
 });
+
+test('shardX claimers sign the controller as they claim, once, and only when next to it', () => {
+    const h = harness(), g = h.context;
+    h.load('runtime.memory').ensureInitialized();
+    const claimer = h.load('creep.claimer');
+    const signs = [];
+    const mk = (near, sign) => ({ owner: { username: 'Montblanc' }, pos: { isNearTo: () => near },
+        signController: (c, text) => signs.push(text) });
+    claimer.signClaim(mk(true), {});
+    assert.deepEqual(signs, ['Automated to be as annoying as possible. Will return in 500 ticks or less!']);
+    claimer.signClaim(mk(false), {});
+    claimer.signClaim(mk(true), { sign: { text: claimer.CLAIM_SIGN, username: 'Montblanc' } });
+    assert.equal(signs.length, 1, 'not from afar, not twice');
+    claimer.signClaim(mk(true), { sign: { text: 'mine now', username: 'Harabi' } });
+    assert.equal(signs.length, 2, 'over someone else\'s sign');
+});
+
+test('the shardX claim-target claimer signs before it claims or wears down a reservation', () => {
+    for (const controller of [{}, { reservation: { username: 'Mufuni', ticksToEnd: 900 } }]) {
+        const h = harness(), g = h.context;
+        h.load('runtime.memory').ensureInitialized();
+        g.Game.shard = { name: 'shardX' }; g.COLOR_GREEN = 5; g.COLOR_WHITE = 10;
+        const calls = [];
+        controller.pos = { createFlag: () => calls.push('flag') };
+        const creep = { name: 'c', owner: { username: 'Montblanc' }, room: { name: 'E36N36', controller }, memory: { priority: 'claimer', destination: 'E36N36', xTarget: 1 },
+            pos: { isNearTo: () => true }, travelTo: () => calls.push('travel'), suicide: () => calls.push('suicide'),
+            signController: () => calls.push('sign'),
+            attackController: () => { calls.push('attack'); return g.OK; },
+            claimController: () => { calls.push('claim'); return g.OK; } };
+        h.load('creep.claimer').run(creep);
+        assert.equal(calls[0], 'sign');
+        assert.ok(calls.includes(controller.reservation ? 'attack' : 'claim'));
+    }
+});
+
+test('a camped target (cp) gets one helper at a time, all homes together; cleared, the usual four again', () => {
+    // Claimed, camped, one helper already there: nothing more.
+    let s = setup({ E36N36: { cl: 1, hp: 1, hh: { E28N48: 1 }, cp: 1, gd: 1400 } });
+    const kinds = [];
+    for (let i = 0; i < 12; i++) { const o = s.cycle(); if (o) kinds.push(o.kind); }
+    assert.ok(!kinds.includes('helper'), JSON.stringify(kinds));
+    // None there: one goes; once it is on its way, no second.
+    s = setup({ E36N36: { cl: 1, hp: 0, hh: {}, cp: 1, gd: 1400 } });
+    let first = null;
+    for (let i = 0; i < 12 && !first; i++) { const o = s.cycle(); if (o && o.kind === 'helper') first = o; }
+    assert.ok(first, 'one helper ordered');
+    s.g.Game.creeps.h1 = { name: 'h1', memory: first.memory };
+    const after = [];
+    for (let i = 0; i < 12; i++) { const o = s.cycle(); if (o) after.push(o.kind); }
+    assert.ok(!after.includes('helper'), 'no second while camped: ' + JSON.stringify(after));
+    // Cleared: back to the usual numbers.
+    s.remote.shardX.progress = { E36N36: { cl: 1, hp: 0, hh: {}, gd: 1400 } };
+    const cleared = [];
+    for (let i = 0; i < 12; i++) { const o = s.cycle(); if (o) cleared.push(o.kind); }
+    assert.ok(cleared.includes('helper'), JSON.stringify(cleared));
+});
+
+test('shardX marks a target camped only once armed players have held it through CAMP_TICKS; clear, at once unmarked', () => {
+    const s = setup();
+    s.g.Game.shard = { name: 'shardX' };
+    s.g.Memory.xs = {};
+    const x = s.x;
+    s.g.Game.time = 1000;
+    assert.equal(x.campCheck('E27N39', true), false, 'just arrived');
+    s.g.Game.time = 1000 + x.CAMP_TICKS;
+    assert.equal(x.campCheck('E27N39', true), true, 'still there a report later');
+    assert.equal(x.campCheck('E27N39', false), false);
+    s.g.Game.time += 10;
+    assert.equal(x.campCheck('E27N39', true), false, 'a new visit starts over');
+});
+
+test('a shardX claimer waits outside a target held by armed players, off the border; clear, it goes in', () => {
+    const h = harness(), g = h.context;
+    h.load('runtime.memory').ensureInitialized();
+    g.Game.shard = { name: 'shardX' };
+    g.RoomPosition = function (x, y, roomName) { Object.assign(this, { x, y, roomName }); };
+    let unsafe = true;
+    h.load('combat.tactics').unsafeToEnter = () => unsafe;
+    const moves = [];
+    const creep = { name: 'c', owner: { username: 'Montblanc' }, room: { name: 'E26N40' }, pos: { x: 49, y: 20 },
+        memory: { priority: 'claimer', destination: 'E27N39', xTarget: 1 }, travelTo: t => moves.push(t) };
+    h.load('creep.claimer').run(creep);
+    assert.deepEqual([moves[0].x, moves[0].y, moves[0].roomName], [25, 25, 'E26N40'], 'off the border, in the room it is in');
+    creep.pos = { x: 30, y: 20 };
+    h.load('creep.claimer').run(creep);
+    assert.equal(moves.length, 1, 'off the border: it just waits');
+    unsafe = false;
+    h.load('creep.claimer').run(creep);
+    assert.equal(moves[1].roomName, 'E27N39', 'clear: on its way in');
+});
+
+test('a camped target\'s one helper is a camp helper on the decoy\'s body', () => {
+    const s = setup({ E36N36: { cl: 1, hp: 0, hh: {}, cp: 1, gd: 1400 } });
+    let order = null;
+    for (let i = 0; i < 12 && !order; i++) {
+        s.x.run();
+        const o = s.g.Memory.xs.queue.E28N48;
+        if (o && o.kind === 'helper') order = o;
+        else { s.g.Memory.xs.queue = {}; s.g.Game.time += 25; }
+    }
+    assert.ok(order && order.memory.camp === 1, JSON.stringify(order));
+    const made = s.x.spawnOrder('E28N48');
+    assert.deepEqual(plain(made.body), plain(s.h.load('system.bait').body(false)));
+});

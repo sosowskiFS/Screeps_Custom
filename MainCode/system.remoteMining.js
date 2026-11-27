@@ -179,6 +179,22 @@ function needsProbe(roomName) {
     return !!st && Game.time >= st.until && !(st.clear >= st.until);
 }
 
+// Can our creeps work this room at all? Not while another player owns or reserves its controller:
+// harvest and reserveController fail there. Seen now, else the last intel (Memory.remoteIntel). An
+// Invader reservation counts as workable (our reservers attack it off), as does a room with no
+// controller. A struck room that is still workable is worked by the creeps already out
+// (combat.tactics.avoidDanger); only spawning waits for its back-off (isDisabled).
+function workable(roomName) {
+    const room = Game.rooms[roomName];
+    const theirs = name => !!name && name !== ME && name !== 'Invader';
+    if (room) {
+        const c = room.controller;
+        return !c || !(theirs(c.owner && c.owner.username) || theirs(c.reservation && c.reservation.username));
+    }
+    const intel = Memory.remoteIntel && Memory.remoteIntel[roomName];
+    return !(intel && (theirs(intel.o) || theirs(intel.r)));
+}
+
 // Hostile signals in a visible room we mine (or plan to).
 function inspectRoom(room) {
     const controller = room.controller;
@@ -574,7 +590,7 @@ function run() {
 }
 
 module.exports = { routeLength, SCOUT_ROUTE_MAX, expireStrikes, clearQuietAttacks,
-    run, recordIntel, noteIncident, isDisabled, reachable, cutOff, needsProbe, needsScout, scoutTargets, observeRequest,
+    run, recordIntel, noteIncident, isDisabled, workable, reachable, cutOff, needsProbe, needsScout, scoutTargets, observeRequest,
     planHome, applyPlan, roundTrip, muleCapacity, inspectRoom, tripFor, SOURCE_RATE, nodes, target, nodeRef, guardRef, rescoutAge,
     haul, haulFor, netGain, worthMining,
 };

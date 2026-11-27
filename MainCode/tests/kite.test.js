@@ -78,3 +78,67 @@ test('nowhere safe: the step hit latest; cannot move: none', () => {
     assert.ok(kite.plan(r, hauler(25, 25), at), 'still a step');
     assert.equal(kite.plan(r, { x: 25, y: 25, weight: 2, power: 0 }, at), null);
 });
+
+
+// shard2 E39N36, its north-west corner as it is (x 0-24, y 0-20; # wall, ~ swamp): the dead end round 5,5.
+const E39N36 = [
+    '###############..........',
+    '###############..........',
+    '###############....###...',
+    '###############~~~######.',
+    '##############...~#######',
+    '#####...#####..~~~#######',
+    '#####....###......#######',
+    '####...........~..#######',
+    '####...........~..#######',
+    '###.......~....~..#######',
+    '###.....~~~.....~.#######',
+    '###.............~~#######',
+    '####...........##~.######',
+    '####...........##...####.',
+    '######...................',
+    '#######..................',
+    '#######................##',
+    '#######.......#####....##',
+    '######...~~..######....##',
+    '######.......######......',
+    '######...................',
+];
+test('chased up from the controller, it does not run into the dead end at 5,5 (E39N36)', () => {
+    const cell = (x, y) => (x <= 24 && y <= 20 ? E39N36[y][x] : (x === 0 || x === 49 || y === 49 ? '#' : '.'));
+    const r = room({ wall: (x, y) => cell(x, y) === '#', swamp: (x, y) => cell(x, y) === '~' });
+    // The open north edge (x 15-24) leads into a room that is not dangerous.
+    for (let x = 15; x <= 24; x++) { r.walk[I(x, 0)] = 1; r.cost[I(x, 0)] = 2; r.exits.add(I(x, 0)); }
+    // Two melee chasers coming up from the controller (5,21) side.
+    const melee = (x, y) => ({ x, y, reach: 1, weight: 1, power: 2 });
+    const at = kite.threatField(r, [melee(7, 14), melee(10, 14)]);
+    // The harasser just north of them, by the pocket's mouth.
+    const step = kite.plan(r, { x: 7, y: 9, weight: 4, power: 8, fatigue: 0 }, at);
+    assert.ok(step);
+    const nx = 7 + step.dx, ny = 9 + step.dy;
+    assert.ok(!(nx <= 7 && ny <= 8 && step.dx <= 0 && step.dy < 0), 'not up into the pocket: ' + nx + ',' + ny);
+    // Its territory one step into the pocket against one step into the open: the pocket keeps far less.
+    const pocket = kite.territory(r, { weight: 4, power: 8 }, at, I(7, 9), I(6, 8), 1);
+    const open = kite.territory(r, { weight: 4, power: 8 }, at, I(7, 9), I(8, 8), 1);
+    assert.ok(open.count > pocket.count, 'open ' + open.count + ' vs pocket ' + pocket.count);
+});
+
+
+// shard2 E38N35 (x 22-45, y 34-49), the swamp the harasser died in at 33,43.
+const E38N35 = ['..#####...~~~~..####....', '...#####..~~~~...###....', '....#####...~.....###...', '....#####...~~.....###..',
+    '.....###.....~......####', '.....~~~~~~~~~~......###', '....~~~~~~~~~~~.......##', '....~~~~~~~~~~~.......~#',
+    '....~~~.~~~~~~~........~', '.........~~~~~~.........', '..........~~~~~.........', '...........~~~~.........',
+    '...........~~~~.........', '............~~..###.....', '...............#####....', '#########.....#######...'];
+test('nowhere safe in a swamp: it makes for the nearest firm ground, not deeper in (E38N35)', () => {
+    const cell = (x, y) => (x >= 22 && x <= 45 && y >= 34 && y <= 49 ? E38N35[y - 34][x - 22] : (x === 0 || y === 0 || x === 49 || y === 49 ? '#' : '.'));
+    const r = room({ wall: (x, y) => cell(x, y) === '#', swamp: (x, y) => cell(x, y) === '~' });
+    // A ranger with MOVE enough to cross swamp at full speed; the harasser (3 RA, a HEAL, 4 MOVE) 5 ticks a swamp step.
+    for (const [hx, hy] of [[29, 43], [30, 46], [33, 47], [36, 46]]) {
+        const at = kite.threatField(r, [{ x: hx, y: hy, reach: 3, weight: 1, power: 10 }]);
+        const step = kite.plan(r, { x: 33, y: 43, weight: 4, power: 8, fatigue: 0 }, at);
+        const nx = 33 + step.dx, ny = 43 + step.dy;
+        // Firm ground within one more step from where it goes (31,44 / 32,45 / 30,43 side), never up into rows 39-42.
+        const firmNear = [[-1, -1], [0, -1], [1, -1], [-1, 0], [1, 0], [-1, 1], [0, 1], [1, 1]].some(([a, b]) => cell(nx + a, ny + b) === '.');
+        assert.ok(firmNear && step.dy >= 0, 'ranger at ' + hx + ',' + hy + ': stepped to ' + nx + ',' + ny);
+    }
+});

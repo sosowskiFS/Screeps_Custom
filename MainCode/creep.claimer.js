@@ -1,5 +1,16 @@
 const expansion = require('system.expansion');
 
+// shardX claimers (claim targets, expansion or flag claims there) and the shardX decoy claimers
+// (creep.xBait) sign the controller as they claim it. Once per controller: skipped when it already
+// bears this sign from us. Signing is its own intent, so it goes in the same tick as the claim.
+const CLAIM_SIGN = 'Automated to be as annoying as possible. Will return in 500 ticks or less!';
+function signClaim(creep, c) {
+    if (!c || typeof creep.signController !== 'function') return;
+    if (c.sign && c.sign.text === CLAIM_SIGN && c.sign.username === creep.owner.username) return;
+    if (!creep.pos.isNearTo || !creep.pos.isNearTo(c)) return;
+    creep.signController(c, CLAIM_SIGN);
+}
+
 // A shardX claim target (system.shardX). Never attacks a room someone else owns: that is reported
 // and shard2 picks another room. Another player's reservation is worn down first
 // (attackController takes a tick per CLAIM part), then the room is claimed. Anything else that
@@ -20,6 +31,7 @@ function claimX(creep) {
         if (!require('creep.breach').breach(creep, c, 1)) creep.travelTo(c, { range: 1, ignoreRoads: true, offRoad: true });
         return;
     }
+    signClaim(creep, c);
     if (reserved) {
         creep.attackController(c);
         return;
@@ -47,6 +59,13 @@ var creep_claimer = {
         }*/
 
         if (creep.room.name != creep.memory.destination) {
+            // A shardX target held by armed players (seen, or recently marked): wait outside, off the
+            // border, as the helpers do, and go in once it clears (system.shardX: one at a time there).
+            if (creep.memory.xTarget && Game.shard && Game.shard.name === 'shardX' && require('combat.tactics').unsafeToEnter(creep.memory.destination)) {
+                const { x, y } = creep.pos;
+                if (x <= 1 || y <= 1 || x >= 48 || y >= 48) creep.travelTo(new RoomPosition(25, 25, creep.room.name), { range: 20, maxRooms: 1 });
+                return;
+            }
             var thisPortal = undefined;
             if (Game.flags["TakePortal"] && Game.flags["TakePortal"].pos.roomName == creep.pos.roomName) {
                 var thisPortal = Game.flags["TakePortal"].pos.look(LOOK_STRUCTURES);
@@ -105,6 +124,7 @@ var creep_claimer = {
                     creep.suicide();
                 }
             } else {
+                if (Game.shard && Game.shard.name === 'shardX') signClaim(creep, creep.room.controller);
                 const claimResult = creep.claimController(creep.room.controller);
                 if (claimResult == ERR_NOT_IN_RANGE) {
                     creep.travelTo(creep.room.controller, {
@@ -143,4 +163,6 @@ var creep_claimer = {
 };
 
 creep_claimer.claimX = claimX;
+creep_claimer.signClaim = signClaim;
+creep_claimer.CLAIM_SIGN = CLAIM_SIGN;
 module.exports = creep_claimer;

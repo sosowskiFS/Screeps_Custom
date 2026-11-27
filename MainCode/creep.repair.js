@@ -52,7 +52,27 @@ var creep_repair = {
     }
 };
 
+// Under attack: the barrier under fire that falls soonest (combat.intel.barriersUnderFire), once it is
+// within FIRE_HORIZON ticks of breaking. The room's repair target is its least-hit structure, re-picked
+// every 50 ticks: the rampart a quad was wearing down at 2,800 a tick became it only once it was the
+// weakest, and up to 50 ticks late. A repairer already on a barrier under fire keeps it while that falls
+// within FIRE_KEEP of the soonest, so they don't swing between two alike. Returns an id to switch to, or null.
+const FIRE_HORIZON = 3000;
+const FIRE_KEEP = 1.5;
+function fireTarget(creep) {
+    if (!creep.room || (Memory.roomsUnderAttack || []).indexOf(creep.room.name) === -1) return null;
+    const list = require('combat.intel').barriersUnderFire(creep.room);
+    if (!list.length || list[0].ttb > FIRE_HORIZON || list[0].id === creep.memory.structureTarget) return null;
+    const mine = list.find(b => b.id === creep.memory.structureTarget);
+    if (mine && mine.ttb <= list[0].ttb * FIRE_KEEP) return null;
+    return list[0].id;
+}
+
 function findNewTarget(creep, creepEnergy, repairRange) {
+    if (creepEnergy > 0) {
+        const fire = fireTarget(creep);
+        if (fire) creep.memory.structureTarget = fire;
+    }
     if (creepEnergy <= 0) {
         creep.memory.structureTarget = undefined;
         if (creep.memory.previousPriority && creep.memory.previousPriority == 'mule') {
@@ -145,6 +165,13 @@ function findNewTarget(creep, creepEnergy, repairRange) {
 }
 
 function assignRepairTargetAndAct(creep, repairRange) {
+    const fire = fireTarget(creep);
+    const fireStructure = fire && Game.getObjectById(fire);
+    if (fireStructure && getEnergyCarry(creep) > 0) {
+        creep.memory.structureTarget = fire;
+        if (creep.repair(fireStructure) == ERR_NOT_IN_RANGE) creep.travelTo(fireStructure, { maxRooms: 1, range: repairRange || 1 });
+        return;
+    }
     if (Memory.repairTarget[creep.room.name]) {
         let closestDamagedStructure = Game.getObjectById(Memory.repairTarget[creep.room.name]);
         if (closestDamagedStructure && closestDamagedStructure.hits < closestDamagedStructure.hitsMax && getEnergyCarry(creep) > 0) {
@@ -214,4 +241,5 @@ function getEnergyCarry(creep) {
 
 creep_repair.playerAttack = playerAttack;
 creep_repair.BOOST_MIN_LIFE = BOOST_MIN_LIFE;
+creep_repair.fireTarget = fireTarget;
 module.exports = creep_repair;

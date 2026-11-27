@@ -25,8 +25,14 @@ var creep_upgrader = {
             return;
         }
 
+        // Any lab: a room below RCL8 has its one boost lab, holding XGH2O while quiet (system.xBoost.labMineral).
+        // Not a shardX room at RCL8 (system.xBoost.upgradeBoostUsed): its XGH2O goes to rooms still climbing.
+        // Only a new upgrader boosts (in its first BOOST_WAIT ticks): XGH2O is scarce, and a full life
+        // gets the most upgrading out of each unit. One that gave up doesn't come back for it later.
+        const xBoost = require('system.xBoost');
         let boostPending = false;
-        if (!creep.memory.hasBoosted && creep.room.controller.level >= 6 && Memory.labList[creep.room.name].length >= 3 && !creep.memory.previousPriority) {
+        if (!creep.memory.hasBoosted && creep.room.controller.level >= 6 && ((Memory.labList && Memory.labList[creep.room.name]) || []).length >= 1 &&
+            !creep.memory.previousPriority && xBoost.upgradeBoostUsed(creep.room)) {
             var mineralCost = creep.getActiveBodyparts(WORK) * LAB_BOOST_MINERAL;
             var energyCost = creep.getActiveBodyparts(WORK) * LAB_BOOST_ENERGY;
             var upgradeLab = runtimeCache.find(creep.room, FIND_MY_STRUCTURES, {
@@ -46,7 +52,10 @@ var creep_upgrader = {
             // BOOST_WAIT ticks at most.
             const layout = require('system.labLayout');
             const young = (creep.ticksToLive || 0) > CREEP_LIFE_TIME - layout.BOOST_WAIT;
-            if (!(young && layout.boostPending(creep.room, RESOURCE_CATALYZED_GHODIUM_ACID, mineralCost))) {
+            // The one boost lab of a room below a full lab set being loaded with it (system.defenseBoost) too.
+            const pending = layout.boostPending(creep.room, RESOURCE_CATALYZED_GHODIUM_ACID, mineralCost) ||
+                require('system.defenseBoost').upgradePending(creep.room, mineralCost, energyCost);
+            if (!(young && pending)) {
                 creep.memory.hasBoosted = true;
                 return;
             }

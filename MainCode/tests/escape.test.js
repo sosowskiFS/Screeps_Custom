@@ -157,7 +157,8 @@ test('a repair target no safe tile reaches is swapped for the weakest barrier th
     s.room.find(s.g.FIND_HOSTILE_CREEPS)[1].id = 'e20b';
     s.room.getTerrain = () => ({ get: () => 0 });
     s.g.RoomPosition = function (x, y, roomName) { return { x, y, roomName }; };
-    const inReach = { id: 'A', structureType: s.g.STRUCTURE_RAMPART, my: true, pos: at(20, 23), hits: 1000, hitsMax: 300000000 };
+    // 500 hits: under 50 ticks of their 20 a tick, so no shelter to stand on either.
+    const inReach = { id: 'A', structureType: s.g.STRUCTURE_RAMPART, my: true, pos: at(20, 23), hits: 500, hitsMax: 300000000 };
     const elsewhere = { id: 'B', structureType: s.g.STRUCTURE_RAMPART, my: true, pos: at(30, 20), hits: 5000, hitsMax: 300000000 };
     const find = s.room.find;
     s.room.find = type => (type === s.g.FIND_STRUCTURES ? [inReach, elsewhere] : find(type));
@@ -247,4 +248,167 @@ test('closing in never steps back into danger: it stops short of their reach, an
     assert.ok(step[0] === 2 || step[0] === 4, 'round the swamp, not onto it: ' + step);
     // 24,20: every step closer is in their reach next tick: it holds.
     assert.deepEqual(run(24, 20), [], 'holds short of their reach');
+});
+
+// ---------------------------------------------------------------- remote haulers: the multi-room flee
+// A loaded far mule (storing: going home) from setup's room R; a neighbouring room N with a ranger in it.
+function mule(s, extra = {}) {
+    Object.assign(s.creep, { name: 'mule', memory: Object.assign({ priority: 'farMule', homeRoom: 'HOME', storing: true }, extra),
+        travelTo: () => s.moves.push('travel') });
+    return s.creep;
+}
+const ranger = (s, x, y, roomName) => ({ id: 'n' + x + y, owner: { username: 'Harabi' }, pos: at(x, y, roomName), hits: 1000, hitsMax: 1000,
+    body: [{ type: s.g.RANGED_ATTACK, hits: 100 }], getActiveBodyparts: t => (t === s.g.RANGED_ATTACK ? 1 : 0) });
+// Traveler's room route, as the mule's travel would take it.
+function route(s, table) {
+    s.g.Game.map.findRoute = () => [];
+    s.h.load('traveler').Traveler.findRoute = (from, to) => table[from + '>' + to];
+}
+
+test('a hauler kites a hostile seen just across the border, with none in its own room (it used to wait for them to come in)', () => {
+    const s = setup({ hostiles: [] });
+    const enemy = ranger(s, 20, 47, 'N');
+    s.g.Game.rooms.N = { name: 'N', find: type => (type === s.g.FIND_HOSTILE_CREEPS ? [enemy] : []) };
+    s.g.Game.map.describeExits = r => (r === 'R' ? { 1: 'N' } : { 5: 'R' });
+    const creep = mule(s);
+    creep.pos = at(20, 2);
+    assert.equal(s.tactics.avoidDanger(creep, null), true);
+    assert.equal(s.moves.length, 1, 'stepped away from the border');
+    assert.notEqual(s.moves[0], 'travel');
+});
+
+test('after kiting over a border a hauler waits while its chaser is at the crossing, then goes back through the room round their reach', () => {
+    const s = setup();                              // a ranger at 20,20 in R
+    s.g.Game.map.getRoomTerrain = () => ({ get: () => 0 });
+    route(s, { 'S>HOME': { S: true, R: true, HOME: true } });
+    const creep = mule(s);
+    s.g.Game.time = 100;
+    assert.equal(s.tactics.avoidDanger(creep, null), true, 'kites in R');
+    // Next tick: over the border, on S's east edge. Its way home is back through R.
+    const tick = pos => { s.g.Game.time++; s.moves.length = 0; creep.pos = pos; return s.tactics.avoidDanger(creep, null); };
+    creep.room = { name: 'S', find: () => [] };
+    assert.equal(tick(at(49, 20, 'S')), true);
+    assert.deepEqual(s.moves, [3], 'off the edge at once (the game would put it back)');
+    assert.equal(creep.memory.hop.r, 'R');
+    for (let i = 1; i < s.tactics.HOP_WAIT; i++) assert.equal(tick(at(48, 20, 'S')), true, 'waiting');
+    assert.equal(tick(at(48, 20, 'S')), true, 'its chaser is still at the crossing');
+    assert.deepEqual(s.moves, []);
+    // The ranger walks off from the crossing but stays in R: back through R, its travel round their reach.
+    const hostile = s.room.find(s.g.FIND_HOSTILE_CREEPS)[0];
+    hostile.pos = at(40, 40);
+    let options;
+    creep.travelTo = (dest, opts) => { options = opts; };
+    assert.equal(tick(at(48, 20, 'S')), false, 'R still held: it goes on all the same');
+    assert.equal(creep.memory.hop, undefined, 'the hop is over');
+    assert.equal(creep.memory.ahead, 'R');
+    creep.travelTo({ x: 25, y: 25, roomName: 'HOME' }, { range: 1 });
+    assert.equal(options.roomCallback('R', new Matrix()).get(40, 40), 255, 'never into their reach');
+    assert.equal(options.range, 1, 'its own options kept');
+    // R clear: the note goes.
+    s.room.find = () => [];
+    assert.equal(tick(at(48, 20, 'S')), false);
+    assert.equal(creep.memory.ahead, undefined);
+});
+
+test('a hauler that kited out toward home carries on: only a way back into the room it fled is held up', () => {
+    const s = setup();
+    s.g.Game.map.getRoomTerrain = () => ({ get: () => 0 });
+    route(s, { 'S>HOME': { S: true, HOME: true } });
+    const creep = mule(s);
+    s.g.Game.time = 100;
+    assert.equal(s.tactics.avoidDanger(creep, null), true);
+    s.g.Game.time++; s.moves.length = 0;
+    creep.room = { name: 'S', find: () => [] };
+    creep.pos = at(49, 20, 'S');
+    assert.equal(s.tactics.avoidDanger(creep, null), false, 'its own travel takes it on home');
+    assert.deepEqual(s.moves, []);
+});
+
+test('a room on its way that campers hold is passed through round their reach, planned afresh once when they show; no waiting (shardX E22N31)', () => {
+    const s = setup({ hostiles: [] });
+    route(s, { 'R>HOME': { R: true, T: true, HOME: true }, 'R>W': { R: true, T: true, W: true } });
+    const camper = ranger(s, 20, 20, 'T');
+    let inT = [camper];
+    s.g.Game.rooms.T = { name: 'T', find: type => (type === s.g.FIND_HOSTILE_CREEPS ? inT : []) };
+    const creep = mule(s);
+    creep.pos = at(25, 25);
+    creep.memory._trav = { path: '3333' };
+    let options;
+    creep.travelTo = (dest, opts) => { options = opts; };
+    assert.equal(s.tactics.avoidDanger(creep, null), false, 'loaded, it goes on home through T');
+    assert.deepEqual(s.moves, []);
+    assert.equal(creep.memory._trav.path, undefined, 'its old path (through them) dropped');
+    creep.travelTo({ x: 25, y: 25, roomName: 'HOME' }, {});
+    const m = options.roomCallback('T', new Matrix());
+    assert.equal(m.get(23, 20), 255, 'their reach is a wall');
+    assert.equal(m.get(30, 20), 0, 'the rest of T is open');
+    assert.equal(options.repath, undefined, 'not replanned every tick from outside');
+    // Next tick, same campers: the path planned round them is kept.
+    s.g.Game.time++;
+    creep.memory._trav.path = '4444';
+    assert.equal(s.tactics.avoidDanger(creep, null), false);
+    assert.equal(creep.memory._trav.path, '4444');
+    // Empty, bound for W past T: on its way too.
+    creep.memory.storing = false;
+    s.g.Game.time++;
+    assert.equal(s.tactics.avoidDanger(creep, 'W'), false);
+    // T clear.
+    inT = [];
+    s.g.Game.time++;
+    assert.equal(s.tactics.avoidDanger(creep, 'W'), false);
+    assert.equal(creep.memory.ahead, undefined);
+});
+
+test('a camper in its own work room: it works on round their reach (it used to go home), and the kite planner takes over when they close', () => {
+    const s = setup();                              // a ranger at 20,20 in R, its work room
+    const creep = mule(s, { storing: false });
+    creep.pos = at(35, 20);
+    const calls = [];
+    creep.travelTo = (dest, opts) => calls.push(opts);
+    assert.equal(s.tactics.avoidDanger(creep, 'R'), false, 'works on');
+    assert.deepEqual(s.moves, []);
+    creep.travelTo({ x: 30, y: 30, roomName: 'R' }, {});
+    assert.equal(calls[0].repath, 1, 'planned afresh as they move');
+    assert.equal(calls[0].roomCallback('R', new Matrix()).get(24, 20), 255);
+    // Heading in from the next room: no waiting outside either.
+    const t = setup();
+    const outside = mule(t, { storing: false });
+    outside.room = { name: 'S', find: () => [] };
+    outside.pos = at(48, 20, 'S');
+    assert.equal(t.tactics.avoidDanger(outside, 'R'), false, 'goes on in');
+    assert.deepEqual(t.moves, []);
+    // Closing in: kited off.
+    s.g.Game.time++;
+    creep.pos = at(23, 20);
+    assert.equal(s.tactics.avoidDanger(creep, 'R'), true);
+    assert.equal(s.moves.length, 1);
+});
+
+test('a loaded hauler cornered by swamp drops just enough energy to cross swamp without fatigue, and runs into it (shardX E22N31)', () => {
+    // A plain corridor (x 11-15), swamp east of it; a ranger in the corridor 4 tiles west of the hauler.
+    const run = ({ energy, ranger }) => {
+        const s = setup({ hostiles: [ranger] });
+        s.g.TERRAIN_MASK_WALL = 1; s.g.TERRAIN_MASK_SWAMP = 2; s.g.CARRY_CAPACITY = 50; s.g.RESOURCE_ENERGY = 'energy';
+        s.room.getTerrain = () => ({ get: x => (x >= 11 && x <= 15 ? 0 : 2) });
+        const body = [];
+        for (let i = 0; i < 25; i++) body.push({ type: s.g.CARRY, hits: 100 });
+        for (let i = 0; i < 25; i++) body.push({ type: s.g.MOVE, hits: 100 });
+        const dropped = [];
+        const dirs = { '1,0': 3, '1,-1': 2, '1,1': 4, '0,-1': 1, '0,1': 5, '-1,0': 7, '-1,-1': 8, '-1,1': 6 };
+        Object.assign(s.creep, { body, fatigue: 0, pos: Object.assign(at(15, 25), { getDirectionTo: () => 3 }),
+            store: { energy, getUsedCapacity: () => energy }, drop: (type, amount) => dropped.push([type, amount]) });
+        s.tactics.escape(s.creep);
+        return { dropped, moves: s.moves, dirs };
+    };
+    const cornered = run({ energy: 1250, ranger: { x: 11, y: 25 } });
+    assert.deepEqual(cornered.dropped, [['energy', 1000]], 'keeps 250: 5 full CARRY, 50 fatigue a swamp step, 50 shed a tick');
+    assert.equal(cornered.moves.length, 1);
+    assert.ok([2, 3, 4].includes(cornered.moves[0]), 'east, into the swamp: ' + cornered.moves[0]);
+    // Light already (250 carried): nothing to drop, and it still runs into the swamp.
+    const light = run({ energy: 250, ranger: { x: 11, y: 25 } });
+    assert.deepEqual(light.dropped, []);
+    assert.ok([2, 3, 4].includes(light.moves[0]));
+    // Open ground to run on (the ranger is still far): it keeps its load.
+    const clear = run({ energy: 1250, ranger: { x: 11, y: 5 } });
+    assert.deepEqual(clear.dropped, []);
 });

@@ -224,7 +224,8 @@ function staffing(room, units, current = {}) {
     // Below RCL8 the room's one upgrader comes first, whatever the budget (reaching RCL8 matters
     // most): its upgrade module is taken off before anything else is paid for.
     if (level < 8 && units.upgrade) left = Math.max(0, left - cost(units.upgrade));
-    if (require('system.shardX').hardened(room) && units.repair) {
+    // Capped (walls held, 25M/50M flags): no repairers here either; it all goes to upgrading.
+    if (require('system.shardX').hardened(room) && units.repair && !units.repairCapped) {
         repair = Math.min(3, Math.floor(left * 0.5 / cost(units.repair)));
         left -= repair * cost(units.repair);
     }

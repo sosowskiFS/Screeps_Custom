@@ -147,6 +147,38 @@ test('a step starts right after another room\'s; a finished room is marked done'
     assert.ok(done.g.Memory.baseMigrate.R.done);
 });
 
+// shardX E23N31: done at 8,166,309 on its old target, re-planned at 8,280,438; the migration never looked
+// at the new plan, and 5 extensions stood on its roads (one road walled in by 8 extensions).
+test('a room done on an older plan looks again; done on this plan stays done', () => {
+    assert.equal(M.finished(undefined, 5), false);
+    assert.equal(M.finished({ next: 3 }, 5), false);
+    assert.equal(M.finished({ done: 10 }, undefined), true, 'no plan tick given: done is done');
+    assert.equal(M.finished({ done: 10 }, 10), true, 'changed on the tick it was done: done');
+    assert.equal(M.finished({ done: 10 }, 11), false, 'changed since');
+
+    const plan = { structures: { extension: [I(20, 20)] }, paths: [], flags: {} };
+    const stale = room();
+    stale.mk('e1', stale.g.STRUCTURE_EXTENSION, 30, 30);
+    stale.g.Memory.baseMigrate = { R: { done: 500, next: 550 } };
+    assert.equal(stale.migrate.runRoom(stale.r, plan, stale.kindOf, () => {}, undefined, { planAt: 800 }), true);
+    assert.equal(stale.g.Memory.baseMigrate.R.step.id, 'e1', 'the misplaced extension moves');
+    assert.equal(stale.g.Memory.baseMigrate.R.done, undefined);
+
+    const current = room();
+    current.mk('e1', current.g.STRUCTURE_EXTENSION, 30, 30);
+    current.g.Memory.baseMigrate = { R: { done: 900, next: 950 } };
+    assert.equal(current.migrate.runRoom(current.r, plan, current.kindOf, () => {}, undefined, { planAt: 800 }), false);
+    assert.equal(current.g.Memory.baseMigrate.R.step, undefined, 'done after the last plan change: nothing to look at');
+
+    // Looked again and nothing out of place: done again, on this plan.
+    const settled = room();
+    settled.mk('e1', settled.g.STRUCTURE_EXTENSION, 20, 20);
+    settled.g.Memory.baseMigrate = { R: { done: 500 } };
+    assert.equal(settled.migrate.runRoom(settled.r, plan, settled.kindOf, () => {}, undefined, { planAt: 800 }), false);
+    assert.equal(settled.g.Memory.baseMigrate.R.done, settled.g.Game.time);
+    assert.equal(M.finished(settled.g.Memory.baseMigrate.R, 800), true);
+});
+
 test('migration target: the core forms around the existing storage', () => {
     const walls = new Uint8Array(2500);
     for (let x = 0; x < 50; x++) for (let y = 0; y < 50; y++) if (x === 0 || y === 0 || x === 49 || y === 49) walls[I(x, y)] = 1;

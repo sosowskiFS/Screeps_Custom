@@ -492,7 +492,9 @@ function performMaintenanceTasks(creep) {
     // Priority order: Terminal -> Labs -> Factory -> Storage -> PowerSpawn/Nuker
     return fillTerminal(creep) ||
         fillStructureType(creep, STRUCTURE_LAB) ||
-        fillStructureType(creep, STRUCTURE_FACTORY, 10000) ||
+        // Not while it cracks batteries (system.batteries: cap 0; a 0 limit would mean "fill it full").
+        (require('system.batteries').factoryEnergyCap(creep.room) > 0 &&
+            fillStructureType(creep, STRUCTURE_FACTORY, require('system.batteries').factoryEnergyCap(creep.room))) ||
         fillStorage(creep) ||
         (creep.room.controller.level == 8 && fillHighLevelStructures(creep));
 }

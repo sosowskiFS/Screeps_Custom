@@ -25,10 +25,18 @@
 //     first, so those keep first call on the free room slots.
 //   - CPU: shardX has little of it. No new bait claims while its CPU governor sheds anything or its
 //     bucket is under BUCKET_MIN; rooms already held keep their creep.
-// shardX reports the rooms (bt: [{ r, t, h, e, cl, ub, n, k }]) every 100 ticks; each room's sponsor
+//   - Walled-in controllers: every bait creep breaking a way to the controller (creep.breach) notes
+//     the hits still in the way (noteWalls). From DIG_HITS on (more than a claimer's one WORK part
+//     breaks before it dies) the sponsor sends a deconstructor instead of a claimer (memory.dig,
+//     digBody: WORK and MOVE only, no CLAIM, so it lives 1,500 ticks and not 600), the claimer there
+//     stops (creep.xBait), and its replacement is ordered as it nears the end of its life (DIG_LEAD),
+//     so one is always at the walls. Once the way is open the deconstructor goes and claimers come
+//     back. shardX E26N31: ~80M hits of someone's old ramparts round the controller.
+// shardX reports the rooms (bt: [{ r, t, h, e, cl, ub, n, k, wh }]) every 100 ticks; each room's sponsor
 // (its home shard) orders the creeps (system.shardX scheduleBait).
 //
-// Memory.bait (shardX) = { rooms: { room: { t: target, since } }, block: { room: until }, gcl: until }
+// Memory.bait (shardX) = { rooms: { room: { t: target, since } }, block: { room: until }, gcl: until,
+//                          wall: { room: { h: hits in the way, t: when noted } } }
 const expansion = require('system.expansion');
 
 const RADIUS = 3;
@@ -53,11 +61,18 @@ const LOCAL_FULL = LOCAL_UNIT_COST * LOCAL_MAX_UNITS;
 const LOCAL_MIN = 300;           // what the room always gets back to
 const LOCAL_CHECK = 10;          // ticks between looks at a decoy's spawns
 const LOCAL_BUCKET = 1000;
+// Deconstructors for walled-in controllers (see the header).
+const DIG_HITS = 10000;          // in the way: more than a claimer breaks (50 a tick, ~200 ticks there)
+const DIG_UNITS = 25;            // WORK+MOVE pairs at most: 1,250 hits a tick, full speed on plains
+const DIG_UNIT_COST = 150;
+const DIG_LEAD = 250;            // a deconstructor this close to its end (plus the trip) is replaced
+const WALL_TTL = 20000;          // a note nobody has refreshed for this long is dropped
 
 function state() {
     const s = Memory.bait || (Memory.bait = {});
     if (!s.rooms) s.rooms = {};
     if (!s.block) s.block = {};
+    if (!s.wall) s.wall = {};
     return s;
 }
 
@@ -76,6 +91,13 @@ function controllerRoom(name) {
 
 function body(claim) {
     return (claim ? CLAIM_BODY : KEEP_BODY).slice();
+}
+
+// A deconstructor as large as the home's capacity pays for: WORK and MOVE one for one (full speed
+// on plains, as the claimer; it kites as the decoys do), WORK first so MOVE goes last when shot.
+function digBody(capacity) {
+    const n = Math.max(1, Math.min(DIG_UNITS, Math.floor((capacity || 0) / DIG_UNIT_COST)));
+    return Array(n).fill(WORK).concat(Array(n).fill(MOVE));
 }
 
 function me() {
@@ -115,8 +137,12 @@ function entryFor(name, t, k, ctx) {
         if (!intel || !intel.n || intel.k || intel.o || (intel.r && intel.r !== ctx.user)) return null;
     }
     if (!cl && k + CLAIM_MARGIN > CREEP_CLAIM_LIFE_TIME) return null;
-    const entry = { r: name, t: t.r, h: t.h, e: t.e, cl, k, n: ctx.creeps.filter(cr => cr.memory.destination === name).length };
+    // A deconstructor near its end doesn't count: its replacement is on the way by the time it dies.
+    const n = ctx.creeps.filter(cr => cr.memory.destination === name &&
+        !(cr.memory.dig && cr.ticksToLive !== undefined && cr.ticksToLive <= k + DIG_LEAD)).length;
+    const entry = { r: name, t: t.r, h: t.h, e: t.e, cl, k, n };
     if (c && c.upgradeBlocked > 0) entry.ub = c.upgradeBlocked;
+    if (!cl && s.wall[name]) entry.wh = s.wall[name].h;
     // How far along a held one is (a focus shift picks the furthest, system.shardX shiftFocus).
     // and its sources: only a 2-source room can become the focus.
     if (cl) { entry.lv = c.level; entry.pg = c.progress || 0; entry.ns = room.find(FIND_SOURCES).length; }
@@ -144,6 +170,7 @@ function report(targets, centers = []) {
     const ctx = { taken, user, creeps };
     const out = [];
     for (const name of Object.keys(s.block)) if (Game.time >= s.block[name]) delete s.block[name];
+    for (const name of Object.keys(s.wall)) if (Game.time - s.wall[name].t > WALL_TTL) delete s.wall[name];
     for (const name of Object.keys(s.rooms)) {
         const room = Game.rooms[name];
         // Owned rooms are always visible: gone from sight means lost.
@@ -211,15 +238,20 @@ function due(bt, free, here, homes, inFlight, queued, last, busy = []) {
         const [shard, home] = String(b.h).split(':');
         if (shard !== here || !homes.includes(home) || used.has(home)) continue;
         if (b.n || inFlight.some(c => c.memory.destination === b.r) || queued.some(q => q.r === b.r)) continue;
-        if ((b.ub || 0) > b.k) continue;                  // blocked past its arrival
+        // Walled in past what a claimer breaks: a deconstructor (no claim, no GCL slot, and the
+        // controller's upgrade block doesn't stop it).
+        const dig = !b.cl && (b.wh || 0) >= DIG_HITS;
+        if (!dig && (b.ub || 0) > b.k) continue;          // blocked past its arrival
         if (Game.time - (last['b:' + b.r] || 0) < GAP) continue;
-        if (!b.cl) {
+        if (!b.cl && !dig) {
             if (claims >= (free || 0)) continue;
             claims++;
         }
         last['b:' + b.r] = Game.time;
         used.add(home);
-        out.push({ home, memory: { priority: 'xBait', destination: b.r, baitFor: b.t, homeRoom: home, claim: b.cl ? 0 : 1, xShard: { c: b.e } } });
+        const memory = { priority: 'xBait', destination: b.r, baitFor: b.t, homeRoom: home, claim: b.cl || dig ? 0 : 1, xShard: { c: b.e } };
+        if (dig) memory.dig = 1;
+        out.push({ home, memory });
     }
     return out;
 }
@@ -260,8 +292,18 @@ function noteGcl() {
 }
 
 function claimed(roomName, target) {
-    state().rooms[roomName] = { t: target, since: Game.time };
+    const s = state();
+    s.rooms[roomName] = { t: target, since: Game.time };
+    delete s.wall[roomName];
 }
 
-module.exports = { isBait, keepLocal, localBody, LOCAL_FULL, LOCAL_MIN, LOCAL_CHECK, report, freeSlots, due, body, noteBlock, noteGcl, claimed, controllerRoom, state,
-    CLAIM_BODY, KEEP_BODY, RADIUS, GAP, WIDE_MAX, BUCKET_MIN };
+// shardX: the hits still between a bait creep and its room's controller (creep.breach left), 0 once
+// the way is open.
+function noteWalls(roomName, hits) {
+    const s = state();
+    if (hits > 0) s.wall[roomName] = { h: hits, t: Game.time };
+    else delete s.wall[roomName];
+}
+
+module.exports = { isBait, keepLocal, localBody, LOCAL_FULL, LOCAL_MIN, LOCAL_CHECK, report, freeSlots, due, body, digBody, noteBlock, noteGcl, claimed, noteWalls, controllerRoom, state,
+    CLAIM_BODY, KEEP_BODY, RADIUS, GAP, WIDE_MAX, BUCKET_MIN, DIG_HITS, DIG_LEAD };

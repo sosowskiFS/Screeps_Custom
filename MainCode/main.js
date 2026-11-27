@@ -25,6 +25,7 @@ const heapMemory = require('runtime.heapMemory');
 require('runtime.console');   // console commands: mem(), roomReport()
 
 const phases = [
+    ['alliesRead', () => require('system.simpleAllies').read()],   // an ally's segment 90 in, our requests cleared
     ['flags', flags.handleGameFlags],
     ['state', state.initializeGameState],
     ['safeMode', safeMode.run],   // rooms under construction (no terminal yet)
@@ -48,6 +49,7 @@ const phases = [
     ['retire', retire.run],
     ['powerCreeps', powerCreeps.run],
     ['memoryCleanup', memoryCleanup.run],
+    ['alliesWrite', () => require('system.simpleAllies').write()],   // our requests out to segment 90 (public)
 ];
 module.exports.loop = function () {
     memory.ensureInitialized();

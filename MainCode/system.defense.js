@@ -75,6 +75,8 @@ function processTowerRoom(tower) {
     // closes the ramparts and is a tower target.
     const armed = hostiles.filter(armedHostile);
     defenseWatch.update(tower.room, armed.concat(pHostiles));
+    // Border hoppers by our ramparts, and what waits to heal them across the border.
+    require('defense.hopper').update(tower.room, armed);
     RampartDirection = handleHostileDetection(tower.room, armed, pHostiles);
     handleRampartControl(tower.room, hostiles, pHostiles);
     controlRamparts(RampartDirection, tower);
