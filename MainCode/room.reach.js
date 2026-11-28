@@ -11,9 +11,10 @@ const runtimeCache = require('runtime.cache');
 
 const PASSABLE = () => new Set([STRUCTURE_ROAD, STRUCTURE_CONTAINER, STRUCTURE_RAMPART]);
 
+// Parked for good: a worker that chose its own tile gives way on a choke (Traveler.holdsTile).
 function parked(creep) {
     const m = creep.my && creep.memory;
-    return !!(m && (m.atSpot || m.onPoint));
+    return !!(m && (m.atSpot || m.onPoint) && require('traveler').Traveler.holdsTile(creep));
 }
 
 function standable(room, x, y, terrain, self) {

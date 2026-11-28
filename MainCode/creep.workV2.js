@@ -12,10 +12,15 @@ var creep_workV2 = {
         // and parked (onPoint) on a tick they worked there, so others path round them and can't
         // swap them aside. Two workers in a line to the controller used to swap places every few
         // ticks, the one behind always out of range.
+        // Never parked on a choke (room.chokepoints): it steps to a tile still in range instead, so it
+        // does not stand in the only way through (shardX E19N44's builder in the way to the south).
         if (WORKING_ROLES.has(creep.memory.priority)) {
             const worked = workTracking(creep);
             this.runRole(creep, moveRecalc);
-            if (worked.done) creep.memory.onPoint = true; else delete creep.memory.onPoint;
+            const chokes = require('room.chokepoints');
+            if (worked.done && worked.target && chokes.stepOff(creep, chokes.inRangeOf(worked.target, 3))) delete creep.memory.onPoint;
+            else if (worked.done) creep.memory.onPoint = true;
+            else delete creep.memory.onPoint;
             return;
         }
         this.runRole(creep, moveRecalc);
@@ -726,7 +731,7 @@ function workTracking(creep) {
         const t = target && (target.structureType !== undefined || target.progressTotal !== undefined || target === creep.room.controller);
         return travelTo.call(creep, target, t && options.range === undefined ? Object.assign({}, options, { range: 3 }) : options);
     };
-    const note = fn => (...args) => { const r = fn.apply(creep, args); if (r === OK) state.done = true; return r; };
+    const note = fn => (...args) => { const r = fn.apply(creep, args); if (r === OK) { state.done = true; state.target = args[0]; } return r; };
     if (upgrade) creep.upgradeController = note(upgrade);
     if (build) creep.build = note(build);
     // Not the roads it patches in passing: that is on the move.

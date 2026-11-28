@@ -4,7 +4,7 @@
 // such tile taken it waits, even when the creeps standing there are idle (an idle lab worker
 // beside its spawn, haulers queued for the storage). In the tick before the creep is done, if
 // every exit is taken, one of our creeps standing on an exit is moved one step outward.
-// Parked workers (atSpot/onPoint: miners, the tower supplier) are never moved.
+// Parked workers on their planned tiles (miners, the tower supplier) are never moved.
 const { Traveler } = require('traveler');
 
 const OFFSETS = { 1: [0, -1], 2: [1, -1], 3: [1, 0], 4: [1, 1], 5: [0, 1], 6: [-1, 1], 7: [-1, 0], 8: [-1, -1] };
@@ -27,8 +27,11 @@ function open(room, terrain, x, y) {
     return true;
 }
 
+// Parked workers on their planned tile (Traveler.fixedTile) stay; one that chose its own tile (a
+// builder, an upgrader) steps aside: with every exit taken, the spawn's way out is the critical path.
 function movable(creep) {
-    return creep && creep.my && !creep.spawning && creep.fatigue === 0 && !(creep.memory && (creep.memory.atSpot || creep.memory.onPoint));
+    return creep && creep.my && !creep.spawning && creep.fatigue === 0 &&
+        !(creep.memory && (creep.memory.atSpot || creep.memory.onPoint) && Traveler.fixedTile(creep));
 }
 
 // A tower supplier finishing at the spawn beside the Supply tile goes only onto that tile

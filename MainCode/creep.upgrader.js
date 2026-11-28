@@ -108,7 +108,12 @@ var creep_upgrader = {
         const link = creep.memory.linkSource && Game.getObjectById(creep.memory.linkSource);
         const inRange = creep.pos.inRangeTo(creep.room.controller, 3);
         const placed = link ? creep.pos.isNearTo(link) && inRange : upgrading;   // by the link: also while it refills
-        if (placed && !attemptedTravel) creep.memory.onPoint = true;
+        // Not parked on a choke (room.chokepoints): a tile beside the link (or in range) that is not one.
+        const chokes = require('room.chokepoints');
+        const fits = (x, y) => Math.max(Math.abs(x - creep.room.controller.pos.x), Math.abs(y - creep.room.controller.pos.y)) <= 3 &&
+            (!link || Math.max(Math.abs(x - link.pos.x), Math.abs(y - link.pos.y)) <= 1);
+        if (placed && !attemptedTravel && chokes.stepOff(creep, fits)) delete creep.memory.onPoint;
+        else if (placed && !attemptedTravel) creep.memory.onPoint = true;
         else delete creep.memory.onPoint;
 
         // Only creeps standing still next to others can be in someone's way.

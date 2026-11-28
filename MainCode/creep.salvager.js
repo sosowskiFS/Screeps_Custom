@@ -1,5 +1,19 @@
 const mineralBudget = require('system.mineralBudget');
 
+// Cosmetic: idle beside the controller, it signs it once a life when the sign is not ours, or at RCL8
+// when ours says something else. Looked at once per creep (memory.signChecked), not every idle tick.
+const SIGN = '素早いウサギ 🐇';
+function signController(creep) {
+    if (creep.memory.signChecked) return false;
+    creep.memory.signChecked = 1;
+    const controller = creep.room.controller;
+    if (!controller || !controller.my || typeof creep.signController !== 'function') return false;
+    const sign = controller.sign;
+    const mine = sign && creep.owner && sign.username === creep.owner.username;
+    if (mine && !(controller.level === 8 && sign.text !== SIGN)) return false;
+    return creep.signController(controller, SIGN) === OK;
+}
+
 var creep_salvager = {
 
     /** @param {Creep} creep **/
@@ -33,6 +47,7 @@ var creep_salvager = {
                     ignoreRoads: true
                 });
             } else {
+                signController(creep);
                 let talkingCreeps = creep.pos.findInRange(FIND_MY_CREEPS, 1, {
                     filter: (thisCreep) => (creep.id != thisCreep.id && thisCreep.saying)
                 })
@@ -226,3 +241,4 @@ function findTarget(creep, amountWithdrawn) {
 }
 
 module.exports = creep_salvager;
+module.exports.signController = signController;

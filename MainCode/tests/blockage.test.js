@@ -36,7 +36,7 @@ test('a spawn finishing a creep with every exit taken moves an idle creep one st
     assert.deepEqual(moves, [['labWorker', 2]], 'to 30,10: away from the spawn');
 });
 
-test('nothing moves while an exit is free, before the last tick, or when only parked workers block', () => {
+test('nothing moves while an exit is free, before the last tick, or when only workers on their planned tiles block', () => {
     let s = spawnSetup();
     delete s.creeps['29,11'];
     assert.equal(s.exit.clearExit(s.spawn), null);
@@ -44,10 +44,18 @@ test('nothing moves while an exit is free, before the last tick, or when only pa
     s.spawn.spawning.remainingTime = 5;
     assert.equal(s.exit.clearExit(s.spawn), null);
     s = spawnSetup();
-    s.creeps['29,11'].memory.atSpot = true;
-    s.creeps['27,12'].memory.onPoint = true;
+    Object.assign(s.creeps['29,11'].memory, { priority: 'miner', atSpot: true });
+    Object.assign(s.creeps['27,12'].memory, { priority: 'mineralMiner', onPoint: true });
     assert.equal(s.exit.clearExit(s.spawn), null);
     assert.deepEqual(s.moves, []);
+});
+
+test('every exit taken: a worker parked on a tile it chose itself (a builder) steps aside', () => {
+    const s = spawnSetup();
+    Object.assign(s.creeps['29,11'].memory, { priority: 'builder', onPoint: true });
+    Object.assign(s.creeps['27,12'].memory, { priority: 'miner', atSpot: true });
+    const moved = s.exit.clearExit(s.spawn);
+    assert.equal(moved && moved.name, 'labWorker');
 });
 
 test('paths never plan through a parked worker (the storage miner on its tile)', () => {

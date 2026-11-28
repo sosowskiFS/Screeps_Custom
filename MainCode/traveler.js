@@ -246,7 +246,11 @@ class Traveler {
             // A far miner is parked at its remote source, not in its home room (waiting there for the
             // remote to reopen, it held E32N39's Supply tile and the supplier could not push it off).
             const awayFromWork = !!memory.destination && /^farMiner/.test(memory.priority || '') && blocker.room && blocker.room.name !== memory.destination;
-            if (memory.atSpot || memory.onPoint || (PARKED_ROLES.has(memory.priority) && memory.atSpot !== false && !onTheWay && !awayFromWork)) return false;
+            const parked = memory.atSpot || memory.onPoint || (PARKED_ROLES.has(memory.priority) && memory.atSpot !== false && !onTheWay && !awayFromWork);
+            // A worker that chose its own tile (builder, upgrader, helper...) holds it only off the room's
+            // chokes (room.chokepoints): on one it is swapped aside like anyone. shardX E19N44's builder
+            // parked in the single-file way to the south extensions and nothing got past it.
+            if (parked && Traveler.holdsTile(blocker)) return false;
             // Never swapped onto a tile in an armed hostile's reach (with the ticks it would be stuck there:
             // combat.tactics.workerDanger): repairers were pushed out of safe work tiles into a quad's
             // range by creeps coming the other way. Fighters see to themselves.
@@ -691,7 +695,25 @@ class Traveler {
             return Traveler.portalTiles(next.roomName).has(next.x * 50 + next.y);
         }
     static parkedCreeps(room) {
-            return runtimeCache.find(room, FIND_MY_CREEPS).filter(creep => creep.memory && (creep.memory.atSpot || creep.memory.onPoint));
+            return runtimeCache.find(room, FIND_MY_CREEPS).filter(creep => creep.memory && (creep.memory.atSpot || creep.memory.onPoint) && Traveler.holdsTile(creep));
+        }
+    /**
+         * a creep that works from a fixed, planned tile (miners, the tower supplier, mineral miners,
+         * fighters on their posts): its tile is its own wherever it is
+         */
+    static fixedTile(creep) {
+            const priority = (creep.memory && creep.memory.priority) || '';
+            return PARKED_ROLES.has(priority) || FIGHTERS.has(priority) || priority === 'reactorClaimer';
+        }
+    /**
+         * a parked creep (atSpot/onPoint) keeps its tile: always on a fixed tile; a worker that chose its
+         * own tile only off the room's chokes (room.chokepoints), so it never walls a way through
+         */
+    static holdsTile(creep) {
+            if (Traveler.fixedTile(creep)) return true;
+            const room = creep.room;
+            if (!room || !creep.pos) return true;
+            return !require('room.chokepoints').isChoke(room, creep.pos.x, creep.pos.y);
         }
         /**
          * build a cost matrix based on creeps and structures in the room. Will be cached for one tick. Requires vision.
