@@ -13,7 +13,7 @@ function room({ openTile, onTile = 'supplier' } = {}) {
     for (let dx = -1; dx <= 1; dx++) for (let dy = -1; dy <= 1; dy++) {
         if (dx || dy) put(38 + dx, 43 + dy, { s: [{ structureType: g.STRUCTURE_TOWER }], c: [] });
     }
-    put(38, 43, { s: [{ structureType: g.STRUCTURE_RAMPART, my: true }], c: [{ my: true, memory: { priority: onTile, atSpot: true } }] });
+    put(38, 43, { s: [{ structureType: g.STRUCTURE_RAMPART, my: true }], c: onTile ? [{ my: true, memory: { priority: onTile, atSpot: true } }] : [] });
     if (openTile) put(openTile[0], openTile[1], { s: [{ structureType: g.STRUCTURE_ROAD }], c: [] });
     g.RoomPosition = function (x, y, roomName) {
         Object.assign(this, { x, y, roomName });
@@ -34,4 +34,10 @@ test('a pile nobody can stand next to is unreachable; one free tile beside it ma
     r = room();
     r.creep.pos.inRangeTo = () => true;
     assert.equal(r.reach.reachable(r.pile, r.creep), true, 'already beside it');
+});
+
+// shardX E19N44: energy on the empty Supply tile, walled in all round; its distributor walked at it for good.
+test('a pile on an empty tile walled in all round is unreachable: nobody can get onto it', () => {
+    const r = room({ onTile: null });
+    assert.equal(r.reach.reachable(r.pile, r.creep), false);
 });

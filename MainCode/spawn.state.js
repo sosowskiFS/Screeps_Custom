@@ -18,16 +18,37 @@ function opaqueName() {
     }
 }
 
+// The way from a spawn onto the room's Supply tile is the tower supplier's alone
+// (spawn.BuildCreeps5.supplierDirections). Every spawn order and every later change of a spawning
+// creep's directions goes through here, whichever module issued it, so nothing else is ever let out
+// onto that tile: once the core is closed a creep there can never leave (shard2 E32N39's far miners,
+// shardX E19N44's whole economy at RCL8). The supplier itself, at the spawn beside the tile, goes
+// straight onto it while the tile is usable. requested: the directions asked for (undefined = the
+// game's choice of all 8). Returns the directions to use (undefined = leave it to the game).
+const SUPPLIER_ROLE = /^supplier/;
+function directionsFor(spawn, memory, requested) {
+    if (!spawn || !spawn.room || !spawn.pos || typeof spawn.pos.isNearTo !== 'function') return requested;
+    const flag = Game.flags && Game.flags[spawn.room.name + 'Supply'];
+    if (!flag || !flag.pos.isNearTo(spawn)) return requested;   // nothing of the core to keep clear here
+    const { buildDirections, supplierDirection } = require('spawn.BuildCreeps5').supplierDirections(spawn.room, spawn);
+    const onto = spawn.pos.getDirectionTo(flag);
+    if (SUPPLIER_ROLE.test((memory && memory.priority) || '')) {
+        if (supplierDirection.length === 1 && supplierDirection[0] === onto) return [onto];
+        return requested;
+    }
+    const kept = (requested && requested.length ? requested : buildDirections).filter(d => d !== onto);
+    return kept.length ? kept : buildDirections;
+}
+
+// A spawn's own default (no creep memory): every way but onto the Supply tile, or undefined.
+function defaultDirections(spawn) {
+    return directionsFor(spawn, undefined, undefined);
+}
+
 // Record every successful spawn order in this tick's census (runtime.cache notePending), whichever
 // module issued it, so a second spawn in the same room cannot order a duplicate, and give the
 // creep an opaque name (opaqueName). Installed once per global. Dry runs keep the given name.
-function defaultDirections(spawn) {
-    if (!spawn || !spawn.room || !spawn.pos || typeof spawn.pos.isNearTo !== 'function') return undefined;
-    const flag = Game.flags && Game.flags[spawn.room.name + 'Supply'];
-    if (!flag || !flag.pos.isNearTo(spawn)) return undefined;   // nothing of the core to keep clear here
-    return require('spawn.BuildCreeps5').supplierDirections(spawn.room, spawn).buildDirections;
-}
-
+// Directions: directionsFor, for spawnCreep and for Spawning.setDirections.
 function trackSpawnOrders() {
     if (typeof StructureSpawn === 'undefined' || !StructureSpawn.prototype.spawnCreep) return;
     const proto = StructureSpawn.prototype;
@@ -35,13 +56,10 @@ function trackSpawnOrders() {
     const original = proto.spawnCreep;
     const tracked = function (body, name, opts) {
         if (!(opts && opts.dryRun)) {
-            // No directions given (far miners, guards, helpers, quads...): the normal spawner's, which
-            // keep the Supply tile for the supplier (spawn.BuildCreeps5.supplierDirections). shard2
-            // E32N39's far miners came out onto it.
-            if (!(opts && opts.directions)) {
-                const dirs = defaultDirections(this);
-                if (dirs) opts = Object.assign({}, opts, { directions: dirs });
-            }
+            // Only the tower supplier onto the Supply tile (directionsFor), with directions given or not.
+            const asked = opts && opts.directions;
+            const dirs = directionsFor(this, opts && opts.memory, asked);
+            if (dirs !== asked) opts = Object.assign({}, opts, { directions: dirs });
             name = opaqueName();
             // Only what the role reads goes into memory (runtime.memoryCleanup.slimCreep).
             if (opts && opts.memory) {
@@ -57,6 +75,19 @@ function trackSpawnOrders() {
     };
     tracked.tracksPending = true;
     proto.spawnCreep = tracked;
+
+    // A spawning creep's directions changed later (base.builder.unstickSpawns frees one it cannot let out).
+    const Spawning = StructureSpawn.Spawning || (typeof global !== 'undefined' && global.Spawning);
+    if (Spawning && Spawning.prototype && typeof Spawning.prototype.setDirections === 'function' && !Spawning.prototype.setDirections.keepsSupply) {
+        const setDirections = Spawning.prototype.setDirections;
+        const keeping = function (directions) {
+            const creep = Game.creeps && Game.creeps[this.name];
+            const dirs = directionsFor(this.spawn, creep && creep.memory, directions);
+            return setDirections.call(this, dirs || directions);
+        };
+        keeping.keepsSupply = true;
+        Spawning.prototype.setDirections = keeping;
+    }
 }
 trackSpawnOrders();
 
@@ -155,4 +186,4 @@ function getEnergyIndex(thisRoom) {
 global.setSpawnBusy = spawn => setSpawnStatus(spawn, true);
 global.isSpawnBusy = isSpawnBusy;
 
-module.exports = { defaultDirections, opaqueName, initializeSpawnTracking, setSpawnStatus, isSpawnBusy, isAnySpawnBusyInRoom, getAvailableSpawnsInRoom, cleanupSpawnTracking, handleSpawnEnergyTracking, getEnergyIndex };
+module.exports = { directionsFor, defaultDirections, opaqueName, initializeSpawnTracking, setSpawnStatus, isSpawnBusy, isAnySpawnBusyInRoom, getAvailableSpawnsInRoom, cleanupSpawnTracking, handleSpawnEnergyTracking, getEnergyIndex };

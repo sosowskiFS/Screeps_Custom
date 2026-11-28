@@ -1336,36 +1336,42 @@ Object.assign(spawn_BuildCreeps5, {
         return dropped >= 1000;
     },
 
-    // Supplier: 2 CARRY per MOVE (full speed on roads), up to 400 capacity. The old fixed
-    // 150-capacity body needed ~7 withdraw/transfer round trips per tower refill.
     // Which directions this spawn may use for the tower supplier and for everything else.
-    // Auto-build rooms with 3+ spawns make the supplier in the spawn beside the Supply flag,
-    // straight onto the flag, and keep that direction free of other creeps. Only while such a spawn
-    // actually exists: during base migration the old one may be gone and the new one not built
-    // yet, and the room must still get its tower supplier from any spawn. No Supply flag, or a structure
-    // on its tile (the supplier could not be let out): any spawn, any direction. Returns
-    // { buildDirections, supplierDirection } (empty = not here).
+    // The way from a spawn onto the room's Supply tile is the tower supplier's alone, in every room and
+    // at every spawn count: buildDirections never holds it. Once the core is closed (RCL8: 6 towers,
+    // storage and spawn round the tile) a creep spawned there can never leave. shardX E19N44 reached
+    // RCL8 with 2 spawns; the old rule kept the tile clear only in auto-build rooms with 3+ spawns,
+    // so its spawn put any creep on the tile, each was recycled there, its energy left on a tile nobody
+    // could reach, and the room starved.
+    // The supplier: from the spawn beside the tile, straight onto it, while such a spawn is active
+    // and the tile is clear of structures; other spawns then make none ([]). Otherwise (no flag, base
+    // migration has the spawn gone or not built, a structure on the tile) any spawn, any direction:
+    // the room must still get its tower supplier. Enforced for every spawn order (spawn.state).
+    // Returns { buildDirections, supplierDirection } (empty = not here).
     supplierDirections: function(thisRoom, spawn) {
-        const buildDirections = [TOP, TOP_RIGHT, RIGHT, BOTTOM_RIGHT, BOTTOM, BOTTOM_LEFT, LEFT, TOP_LEFT];
+        const all = () => [TOP, TOP_RIGHT, RIGHT, BOTTOM_RIGHT, BOTTOM, BOTTOM_LEFT, LEFT, TOP_LEFT];
         const supplyFlag = Game.flags[thisRoom.name + "Supply"];
-        if (!supplyFlag) {
-            return { buildDirections, supplierDirection: buildDirections };
+        if (!supplyFlag || (supplyFlag.pos.roomName && supplyFlag.pos.roomName !== thisRoom.name)) {
+            return { buildDirections: all(), supplierDirection: all() };
         }
-        const isAutoBuild = Memory.autoBuildRooms.indexOf(thisRoom.name) > -1;
+        const beside = !!(spawn && spawn.pos && supplyFlag.pos.isNearTo(spawn));
+        const onto = beside ? spawn.pos.getDirectionTo(supplyFlag) : 0;
+        const buildDirections = all().filter(d => d !== onto);
         const roomSpawns = runtimeCache.find(thisRoom, FIND_MY_STRUCTURES, { filter: { structureType: STRUCTURE_SPAWN } });
         const supplySpawnExists = roomSpawns.some(s => s.pos.isNearTo(supplyFlag) && s.isActive());
-        const tileBlocked = supplyFlag.pos.lookFor(LOOK_STRUCTURES).some(s => s.structureType !== STRUCTURE_ROAD &&
+        const tileBlocked = () => supplyFlag.pos.lookFor(LOOK_STRUCTURES).some(s => s.structureType !== STRUCTURE_ROAD &&
             s.structureType !== STRUCTURE_CONTAINER && !(s.structureType === STRUCTURE_RAMPART && s.my));
-        if (!(isAutoBuild && roomSpawns.length >= 3 && supplySpawnExists) || tileBlocked) {
-            return { buildDirections, supplierDirection: buildDirections };
+        if (!supplySpawnExists || tileBlocked()) {
+            return { buildDirections, supplierDirection: all() };
         }
-        if (!supplyFlag.pos.isNearTo(spawn)) {
+        if (!beside) {
             return { buildDirections, supplierDirection: [] };   // the Supply spawn makes it
         }
-        const targetDir = spawn.pos.getDirectionTo(supplyFlag);
-        return { buildDirections: buildDirections.filter(d => d !== targetDir), supplierDirection: [targetDir] };
+        return { buildDirections, supplierDirection: [onto] };
     },
 
+    // Supplier: 2 CARRY per MOVE (full speed on roads), up to 400 capacity. The old fixed
+    // 150-capacity body needed ~7 withdraw/transfer round trips per tower refill.
     supplierBody: function(energyCapacity) {
         const units = Math.max(1, Math.min(4, Math.floor(energyCapacity / 150)));
         const body = [];

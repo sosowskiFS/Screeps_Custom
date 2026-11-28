@@ -38,10 +38,13 @@ function reachable(target, creep) {
     if (creep && creep.pos.roomName === pos.roomName && creep.pos.inRangeTo(pos, 1)) return true;
     const under = new RoomPosition(pos.x, pos.y, pos.roomName).lookFor(LOOK_CREEPS);
     if (under.some(c => c !== creep && parked(c) && /^supplier/.test(c.memory.priority || ''))) return (memo[key] = false);
+    // A tile next to it: the tile itself only counts by way of one (a creep gets onto it from a neighbour).
+    // shardX E19N44: energy on its Supply tile, walled in by the spawn, storage and 6 towers, held the
+    // room's only distributor walking at it for good, the extensions empty.
     const terrain = room.getTerrain();
     let ok = false;
     for (let dx = -1; dx <= 1 && !ok; dx++) {
-        for (let dy = -1; dy <= 1 && !ok; dy++) ok = standable(room, pos.x + dx, pos.y + dy, terrain, creep);
+        for (let dy = -1; dy <= 1 && !ok; dy++) ok = (dx || dy) && standable(room, pos.x + dx, pos.y + dy, terrain, creep);
     }
     memo[key] = ok;
     return ok;

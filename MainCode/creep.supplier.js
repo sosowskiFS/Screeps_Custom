@@ -173,3 +173,4 @@ var creep_supplier = {
 module.exports = creep_supplier;
 module.exports.freeSpot = freeSpot;
 module.exports.lockedOut = lockedOut;
+module.exports.enclosure = enclosure;

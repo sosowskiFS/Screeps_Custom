@@ -31,12 +31,34 @@ function movable(creep) {
     return creep && creep.my && !creep.spawning && creep.fatigue === 0 && !(creep.memory && (creep.memory.atSpot || creep.memory.onPoint));
 }
 
+// A tower supplier finishing at the spawn beside the Supply tile goes only onto that tile
+// (spawn.state.directionsFor). The one it replaces (supplierNearDeath, its last few ticks) would hold
+// the spawn until it dies, and so would any other of our creeps walled in there (the closed core:
+// creep.supplier.enclosure): it is recycled (its energy drops on the tile, which the new supplier picks
+// up). One that can walk off is left to clearExit's step. Returns the creep recycled, or null.
+function replaceOnSupply(spawn, directions) {
+    const job = spawn.spawning;
+    const creep = Game.creeps && Game.creeps[job.name];
+    if (!creep || !/^supplier/.test((creep.memory && creep.memory.priority) || '') || directions.length !== 1) return null;
+    const flag = Game.flags && Game.flags[spawn.room.name + 'Supply'];
+    if (!flag || !flag.pos.isNearTo(spawn) || spawn.pos.getDirectionTo(flag) !== directions[0]) return null;
+    const occupant = spawn.room.lookForAt(LOOK_CREEPS, flag.pos.x, flag.pos.y)[0];
+    if (!occupant || !occupant.my || occupant.spawning) return null;
+    const role = (occupant.memory && occupant.memory.priority) || '';
+    if (role === 'supplier') return null;   // a working supplier: two were ordered; this one waits
+    if (role !== 'supplierNearDeath' && !require('creep.supplier').enclosure(spawn.room, flag.pos)) return null;
+    if (spawn.recycleCreep(occupant) !== OK) return null;
+    console.log('[spawn] ' + spawn.room.name + ': recycled ' + occupant.name + ' (' + (role || '?') + ') off the Supply tile for the new supplier');
+    return occupant;
+}
+
 // Returns the creep moved, or null.
 function clearExit(spawn) {
     if (!spawn.spawning || spawn.spawning.remainingTime > 1) return null;
     const room = spawn.room;
     const terrain = room.getTerrain();
     const directions = spawn.spawning.directions && spawn.spawning.directions.length ? spawn.spawning.directions : ALL;
+    if (replaceOnSupply(spawn, directions)) return null;
     const blockers = [];
     for (const dir of directions) {
         const x = spawn.pos.x + OFFSETS[dir][0], y = spawn.pos.y + OFFSETS[dir][1];
@@ -60,4 +82,4 @@ function clearExit(spawn) {
     return null;
 }
 
-module.exports = { clearExit };
+module.exports = { clearExit, replaceOnSupply };

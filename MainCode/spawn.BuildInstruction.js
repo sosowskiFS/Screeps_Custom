@@ -580,19 +580,8 @@ var spawn_BuildInstruction = {
             if (configCost <= Memory.CurrentRoomEnergy[energyIndex]) {
                 Memory.CurrentRoomEnergy[energyIndex] -= configCost;
                 
-                // Set up build directions, avoiding supplier spot in autobuild rooms
-                let buildDirections = [TOP, TOP_RIGHT, RIGHT, BOTTOM_RIGHT, BOTTOM, BOTTOM_LEFT, LEFT, TOP_LEFT];
-                if (Memory.autoBuildRooms.indexOf(roomName) > -1 && Game.flags[roomName + "Supply"]) {
-                    // Find supply flag direction and remove it from available directions
-                    let supplyFlag = Game.flags[roomName + "Supply"];
-                    if (supplyFlag.pos.isNearTo(spawn)) {
-                        let supplierDirection = spawn.pos.getDirectionTo(supplyFlag);
-                        let dirIndex = buildDirections.indexOf(supplierDirection);
-                        if (dirIndex > -1) {
-                            buildDirections.splice(dirIndex, 1);
-                        }
-                    }
-                }
+                // Every way out but onto the Supply tile, the tower supplier's alone (spawn.BuildCreeps5.supplierDirections).
+                let buildDirections = require('spawn.BuildCreeps5').supplierDirections(spawn.room, spawn).buildDirections;
                 
                 spawn.spawnCreep(highwayPatrolConfig, 'hwPatrol_' + spawn.name + '_' + Game.time, {
                     memory: {

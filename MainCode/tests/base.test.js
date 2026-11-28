@@ -759,8 +759,13 @@ test('from RCL6, terminal or not, once a tower stands: a one-tile rampart ring o
     // RCL8 with every structure and the ring ramparted already: the depth tiles go down.
     const done = at7.ext.concat(at7.ring.r, [at7.supply]);
     const at8 = ringPass(8, { extraRamparts: done });
-    assert.ok(at8.ramparts.length > 0 && at8.ramparts.every(t => at8.ring.d.includes(t)), 'depth tiles: ' + at8.ramparts);
-    assert.ok(at8.ramparts.every(t => ((t / 50) | 0) === 21), 'the open ground inside (the structures had theirs)');
+    // The controller (25,45) is outside the ring: at RCL8 it is walled in, one rampart for the door.
+    const byController = t => Math.max(Math.abs(((t / 50) | 0) - 25), Math.abs(t % 50 - 45)) <= 1;
+    const base = at8.ramparts.filter(t => !byController(t));
+    assert.ok(base.length > 0 && base.every(t => at8.ring.d.includes(t)), 'depth tiles: ' + base);
+    assert.ok(base.every(t => ((t / 50) | 0) === 21), 'the open ground inside (the structures had theirs)');
+    assert.equal(at8.ramparts.filter(byController).length, 1, 'one door to the controller');
+    assert.ok(at8.walls.length > 0 && at8.walls.every(byController), 'walls on its other open tiles (as the pass budget allows)');
 });
 
 test('before RCL8 the Supply tile is ramparted only once the storage stands', () => {
@@ -822,9 +827,10 @@ test('with the ring standing, established stray ramparts and off-ring walls go; 
         destroy() { gone.push(type + '@' + x + ',' + y); return g.OK; } });
     const ringTilesList = [t(10, 10), t(10, 11), t(10, 12), t(10, 13), t(10, 14)];
     const ringRamparts = ringTilesList.slice(0, 4).map(k => mk('RAMPART', (k / 50) | 0, k % 50, 200000));
-    const stray = mk('RAMPART', 30, 30, 50000000), strayWall = mk('WALL', 31, 31, 90000000), ringWall = mk('WALL', 10, 14, 90000000), byController = mk('WALL', 39, 39, 90000000);
+    // The controller within RING_RANGE of the core (inside the ring): its walls have no use.
+    const stray = mk('RAMPART', 30, 30, 50000000), strayWall = mk('WALL', 31, 31, 90000000), ringWall = mk('WALL', 10, 14, 90000000), byController = mk('WALL', 35, 35, 90000000);
     const list = [...ringRamparts, stray, strayWall, ringWall, byController];
-    const room = { name: 'R', storage: { pos: { x: 25, y: 25 } }, controller: { my: true, level: 8, pos: { x: 40, y: 40 } }, find: type => {
+    const room = { name: 'R', storage: { pos: { x: 25, y: 25 } }, controller: { my: true, level: 8, pos: { x: 36, y: 36 } }, getTerrain: () => ({ get: () => 0 }), find: type => {
         if (type === g.FIND_MY_STRUCTURES) return list.filter(s => s.my);
         if (type === g.FIND_STRUCTURES) return list;
         return [];
@@ -838,12 +844,21 @@ test('with the ring standing, established stray ramparts and off-ring walls go; 
     assert.ok(gone.includes('RAMPART@30,30'));
     assert.ok(gone.includes('WALL@31,31'));
     assert.ok(!gone.includes('WALL@10,14'), 'on the ring: swapped for a rampart by the build pass');
-    assert.ok(gone.includes('WALL@39,39'), 'an established room outside shardX has no use for it');
+    assert.ok(gone.includes('WALL@35,35'), 'an established room outside shardX has no use for it');
+    // Outside the ring at RCL8 (controllerDoor): it stays.
+    gone.length = 0;
+    room.controller.pos = { x: 40, y: 40 };
+    byController.pos = { x: 39, y: 39 };
+    g.Game.time++;
+    builder.clearStrays(room, plan);
+    assert.ok(!gone.includes('WALL@39,39'), 'the controller outside the ring: walled in at RCL8');
+    room.controller.pos = { x: 36, y: 36 };
+    byController.pos = { x: 35, y: 35 };
     gone.length = 0;
     g.Game.shard = { name: 'shardX' };
     g.Game.time++;
     builder.clearStrays(room, plan);
-    assert.ok(!gone.includes('WALL@39,39'), 'on shardX it stays');
+    assert.ok(!gone.includes('WALL@35,35'), 'on shardX it stays');
     // A ring not standing yet: only weak strays go.
     gone.length = 0;
     ringRamparts.forEach(s => { s.hits = 5000; });

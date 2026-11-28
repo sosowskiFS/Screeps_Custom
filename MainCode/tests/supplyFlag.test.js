@@ -255,3 +255,173 @@ test('a supplier walled out of an empty Supply tile is recycled when the spawn b
     assert.deepEqual(recycled, []);
     assert.ok(creep.memory.spotBlockedUntil > g.Game.time, 'the walk to the tile is put off');
 });
+
+
+// shardX E19N44 at RCL8: 2 spawns, the Supply tile 31,37 closed in by Spawn14 (30,36), the storage and
+// 6 towers. The old rule kept the tile clear only in auto-build rooms with 3+ spawns: every creep the
+// spawn made could come out onto it, was recycled there, and its energy lay where nobody could reach it.
+function coreRoom({ spawnsAt = [[30, 36], [38, 35]], onTile = [] } = {}) {
+    const { harness } = require('./harness');
+    const h = harness(), g = h.context;
+    h.load('runtime.memory').ensureInitialized();
+    const D = { '0,-1': g.TOP, '1,-1': g.TOP_RIGHT, '1,0': g.RIGHT, '1,1': g.BOTTOM_RIGHT, '0,1': g.BOTTOM, '-1,1': g.BOTTOM_LEFT, '-1,0': g.LEFT, '-1,-1': g.TOP_LEFT };
+    const P = (x, y) => ({ x, y, roomName: 'R',
+        isNearTo(o) { const p = o.pos || o; return Math.max(Math.abs(p.x - x), Math.abs(p.y - y)) <= 1; },
+        getDirectionTo(o) { const p = o.pos || o; return D[Math.sign(p.x - x) + ',' + Math.sign(p.y - y)]; },
+        lookFor: () => (x === 31 && y === 37 ? onTile : []) });
+    const room = { name: 'R' };
+    const spawns = spawnsAt.map(([x, y], n) => ({ id: 's' + n, name: 'S' + n, room, pos: P(x, y), my: true, structureType: g.STRUCTURE_SPAWN, isActive: () => true }));
+    room.find = () => spawns;
+    g.Game.rooms.R = room;
+    g.Game.flags = { RSupply: { pos: P(31, 37) } };
+    g.Memory.autoBuildRooms = [];   // E19N44 is not on the list: the tile is kept clear anyway
+    return { h, g, room, spawns, all: [1, 2, 3, 4, 5, 6, 7, 8] };
+}
+
+test('the Supply tile is kept for the supplier whatever the room: 2 spawns, not an auto-build room (E19N44)', () => {
+    const { h, g, room, spawns } = coreRoom();
+    const build = h.load('spawn.BuildCreeps5');
+    const core = build.supplierDirections(room, spawns[0]);
+    assert.ok(!plain(core.buildDirections).includes(g.BOTTOM_RIGHT), 'nobody else onto 31,37: ' + JSON.stringify(core.buildDirections));
+    assert.equal(core.buildDirections.length, 7);
+    assert.deepEqual(plain(core.supplierDirection), [g.BOTTOM_RIGHT], 'the supplier straight onto it');
+    const other = build.supplierDirections(room, spawns[1]);
+    assert.equal(other.buildDirections.length, 8);
+    assert.deepEqual(plain(other.supplierDirection), [], 'the spawn beside the tile makes the supplier');
+});
+
+test('a structure on the Supply tile: the supplier from any spawn, but still nothing ordered onto the tile', () => {
+    const { h, g, room, spawns } = coreRoom({ onTile: [{ structureType: 'STRUCTURE_TOWER' }] });
+    const build = h.load('spawn.BuildCreeps5');
+    const core = build.supplierDirections(room, spawns[0]);
+    assert.ok(!plain(core.buildDirections).includes(g.BOTTOM_RIGHT));
+    assert.equal(build.supplierDirections(room, spawns[1]).supplierDirection.length, 8);
+});
+
+test('every spawn order from the spawn beside the Supply tile: only a supplier comes out onto it', () => {
+    const { h, g, spawns, all } = coreRoom();
+    const orders = [];
+    g.StructureSpawn = function () {};
+    g.StructureSpawn.prototype.spawnCreep = function (body, name, opts) { orders.push(opts.directions); return g.OK; };
+    const set = [];
+    g.StructureSpawn.Spawning = function () {};
+    g.StructureSpawn.Spawning.prototype.setDirections = function (d) { set.push(d); return g.OK; };
+    const state = h.load('spawn.state');
+    const spawn = Object.assign(Object.create(g.StructureSpawn.prototype), spawns[0]);
+    const bad = d => d && d.includes(g.BOTTOM_RIGHT);
+    spawn.spawnCreep([], 'x', { memory: { priority: 'farMiner' } });
+    spawn.spawnCreep([], 'x', { memory: { priority: 'distributor' }, directions: all });
+    spawn.spawnCreep([], 'x', { memory: { priority: 'mule' }, directions: [g.BOTTOM_RIGHT] });
+    assert.ok(orders.every(d => Array.isArray(d) && d.length && !bad(d)), JSON.stringify(orders));
+    spawn.spawnCreep([], 'x', { memory: { priority: 'supplier' }, directions: all });
+    assert.deepEqual(plain(orders[3]), [g.BOTTOM_RIGHT], 'the supplier: onto it');
+    // A later change of a spawning creep's directions (base.builder.unstickSpawns) is held to the same.
+    g.Game.creeps = { a: { memory: { priority: 'upgrader' } }, b: { memory: { priority: 'supplier' } } };
+    const job = name => Object.assign(Object.create(g.StructureSpawn.Spawning.prototype), { name, spawn });
+    job('a').setDirections(all);
+    job('b').setDirections(all);
+    assert.ok(!bad(set[0]) && set[0].length === 7, JSON.stringify(set[0]));
+    assert.deepEqual(plain(set[1]), [g.BOTTOM_RIGHT]);
+    // A spawn not beside the tile is left to its orders.
+    assert.deepEqual(plain(state.directionsFor(spawns[1], { priority: 'mule' }, all)), all);
+});
+
+test('unstickSpawns lets a stuck creep out any way but onto the Supply tile', () => {
+    const { h, g, room, spawns, all } = coreRoom();
+    const set = [];
+    spawns[0].spawning = { name: 'a', remainingTime: 0, setDirections(d) { set.push(d); return g.OK; } };
+    g.Game.creeps = { a: { memory: { priority: 'repair' } } };
+    assert.equal(h.load('base.builder').unstickSpawns(room), 1);
+    assert.equal(set[0].length, 7);
+    assert.ok(!set[0].includes(g.BOTTOM_RIGHT));
+    assert.ok(all.length === 8);
+});
+
+test('a new supplier finishing beside the Supply tile: the dying one on it is recycled; a working one, or a creep that can walk off, is not', () => {
+    const { h, g, spawns } = coreRoom();
+    g.console = { log() {} };
+    const recycled = [];
+    let occupant = { name: 'old', my: true, memory: { priority: 'supplierNearDeath' } };
+    let walled = true;
+    const spawn = spawns[0];
+    spawn.room.lookForAt = (type, x, y) => {
+        if (type === g.LOOK_CREEPS) return x === 31 && y === 37 && occupant ? [occupant] : [];
+        if (x === 30 && y === 36) return [spawn];
+        return walled ? [{ structureType: g.STRUCTURE_TOWER }] : [];
+    };
+    spawn.room.getTerrain = () => ({ get: () => 0 });
+    spawn.recycleCreep = c => { recycled.push(c.name); return g.OK; };
+    spawn.spawning = { name: 'new', remainingTime: 1, directions: [g.BOTTOM_RIGHT] };
+    g.Game.creeps = { new: { memory: { priority: 'supplier' } } };
+    const exit = h.load('spawn.exit');
+    assert.ok(exit.replaceOnSupply(spawn, [g.BOTTOM_RIGHT]));
+    assert.deepEqual(recycled, ['old']);
+    occupant = { name: 'sup', my: true, memory: { priority: 'supplier' } };
+    assert.equal(exit.replaceOnSupply(spawn, [g.BOTTOM_RIGHT]), null, 'a working supplier stays');
+    occupant = { name: 'fm', my: true, memory: { priority: 'farMiner' } };
+    assert.ok(exit.replaceOnSupply(spawn, [g.BOTTOM_RIGHT]), 'walled in: recycled');
+    walled = false;
+    occupant = { name: 'dist', my: true, memory: { priority: 'distributor' } };
+    assert.equal(exit.replaceOnSupply(spawn, [g.BOTTOM_RIGHT]), null, 'open core: it can walk off');
+    g.Game.creeps = { new: { memory: { priority: 'mule' } } };
+    occupant = { name: 'old', my: true, memory: { priority: 'supplierNearDeath' } };
+    assert.equal(exit.replaceOnSupply(spawn, [g.TOP]), null, 'not a supplier finishing');
+    assert.deepEqual(recycled, ['old', 'fm']);
+});
+
+
+// shardX E19N44 at RCL8: controller 14,40 in a terrain wall band, 17 tiles from the core (31,37); its only
+// open neighbours 13,39 14,39 15,39 all held walls from its young days, so no operator could enable power.
+function controllerRoom({ level = 8, anchor = 31 * 50 + 37, walls = [[13, 39], [14, 39], [15, 39]], roads = [] } = {}) {
+    const { harness } = require('./harness');
+    const h = harness(), g = h.context;
+    h.load('runtime.memory').ensureInitialized();
+    g.console = { log() {} };
+    const open = new Set(['13,39', '14,39', '15,39']);
+    const terrain = { get: (x, y) => (y >= 40 && x <= 20) || (y === 39 && (x <= 12 || x >= 19)) ? 1 : 0 };
+    const destroyed = [];
+    const at = {}, all = [];
+    const put = (x, y, s) => { (at[x + ',' + y] = at[x + ',' + y] || []).push(s); all.push(s); };
+    for (const [x, y] of walls) put(x, y, { structureType: g.STRUCTURE_WALL, pos: { x, y }, destroy() { destroyed.push(x + ',' + y); return g.OK; } });
+    for (const [x, y] of roads) put(x, y, { structureType: g.STRUCTURE_ROAD, pos: { x, y } });
+    const room = { name: 'R', controller: { my: true, level, pos: { x: 14, y: 40 } }, getTerrain: () => terrain,
+        find: type => (type === g.FIND_STRUCTURES ? all : []) };
+    const plan = { anchor, structures: { link: [16 * 50 + 38] }, roads: [], paths: [], flags: {} };
+    const occupied = new Map();
+    for (const k in at) { const [x, y] = k.split(',').map(Number); occupied.set(x * 50 + y, at[k].map(s => s.structureType)); }
+    const placed = [];
+    const site = (t, type) => { placed.push([(t / 50) | 0, t % 50, type]); return true; };
+    const clearWall = (x, y) => { const s = at[x + ',' + y].pop(); all.splice(all.indexOf(s), 1); };
+    return { g, room, plan, occupied, site, placed, destroyed, open, clearWall, builder: h.load('base.builder') };
+}
+
+test('RCL8: a controller outside the ring is walled in but for one rampart door; its wall goes while the room is quiet', () => {
+    const r = controllerRoom();
+    assert.equal(r.builder.encloseController(r.room, r.plan), true);
+    assert.deepEqual(plain(r.builder.controllerTiles(r.room, r.plan)).sort(), [13 * 50 + 39, 14 * 50 + 39, 15 * 50 + 39].sort());
+    assert.equal(r.builder.controllerDoorTile(r.room, r.plan), 15 * 50 + 39, 'nearest the core');
+    assert.equal(r.builder.controllerDoor(r.room, r.plan, r.site, r.occupied, false), false, 'under attack: the wall stays');
+    assert.deepEqual(r.destroyed, []);
+    assert.equal(r.builder.controllerDoor(r.room, r.plan, r.site, r.occupied, true), true);
+    assert.deepEqual(r.destroyed, ['15,39'], 'only the door tile');
+    assert.deepEqual(r.placed, [], 'the other two stay walls; the rampart goes in next pass');
+    // Next pass: the door tile is clear.
+    r.occupied.delete(15 * 50 + 39);
+    r.clearWall(15, 39);
+    r.g.Game.time++;
+    r.builder.controllerDoor(r.room, r.plan, r.site, r.occupied, true);
+    assert.deepEqual(plain(r.placed), [[15, 39, r.g.STRUCTURE_RAMPART]]);
+});
+
+test('RCL8 controller with nothing round it yet: one rampart door, walls on the rest, a rampart over a road', () => {
+    const r = controllerRoom({ walls: [], roads: [[13, 39]] });
+    r.builder.controllerDoor(r.room, r.plan, r.site, r.occupied, true);
+    const byTile = Object.fromEntries(r.placed.map(([x, y, type]) => [x + ',' + y, type]));
+    assert.deepEqual(byTile, { '13,39': r.g.STRUCTURE_RAMPART, '14,39': r.g.STRUCTURE_WALL, '15,39': r.g.STRUCTURE_RAMPART });
+});
+
+test('no controller enclosure below RCL8, or with the controller inside the ring', () => {
+    assert.equal(controllerRoom({ level: 7 }).builder.encloseController(controllerRoom({ level: 7 }).room, controllerRoom().plan), false);
+    const near = controllerRoom({ anchor: 20 * 50 + 35 });
+    assert.equal(near.builder.encloseController(near.room, near.plan), false);
+});

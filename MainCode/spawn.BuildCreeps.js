@@ -82,24 +82,8 @@ var spawn_BuildCreeps = {
         let distributorMax = getDistributorMax(thisRoom);
 
         let bareMinConfig = [MOVE, MOVE, WORK, CARRY, CARRY];
-        let buildDirections = [TOP, TOP_RIGHT, RIGHT, BOTTOM_RIGHT, BOTTOM, BOTTOM_LEFT, LEFT, TOP_LEFT];
-        let supplierDirection = [];
-        
-        // Suppliers spawn from any direction; with a Supply flag beside this spawn in an auto-build
-        // room, straight onto the flag. No flag (e.g. mid base migration): any direction too.
-        if (!Game.flags[thisRoom.name + "Supply"]) {
-            supplierDirection = buildDirections;
-        } else {
-            // For autobuild rooms with spawn next to Supply flag, prefer the direction towards the flag
-            if (Memory.autoBuildRooms.indexOf(thisRoom.name) > -1 && Game.flags[thisRoom.name + "Supply"].pos.isNearTo(spawn)) {
-                let targetDir = spawn.pos.getDirectionTo(Game.flags[thisRoom.name + "Supply"]);
-                buildDirections.splice(buildDirections.indexOf(targetDir), 1);
-                supplierDirection.push(targetDir);
-            } else {
-                // For all other cases (non-autobuild rooms or spawn not next to flag), use all directions
-                supplierDirection = buildDirections; // Use all available directions
-            }
-        }
+        // The Supply tile is the tower supplier's alone (spawn.BuildCreeps5.supplierDirections).
+        let { buildDirections, supplierDirection } = require('spawn.BuildCreeps5').supplierDirections(thisRoom, spawn);
 
         //For Level 4+ with storage
         if (thisRoom.storage) {

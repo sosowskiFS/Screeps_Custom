@@ -450,14 +450,18 @@ function syncFlags(room, plan) {
 }
 
 // A finished creep a spawn cannot let out (every direction it was given is blocked) waits for ever, and
-// holds the spawn: it may leave any way. Directions are fixed when the creep is ordered, so the move of a
-// flag or a new structure beside the spawn does not reach it.
+// holds the spawn: it may leave any way but onto the Supply tile, which stays the tower supplier's
+// (spawn.state.directionsFor; a supplier from the spawn beside it still goes only there). Directions are
+// fixed when the creep is ordered, so the move of a flag or a new structure beside the spawn does not reach it.
 function unstickSpawns(room) {
     let freed = 0;
+    const { directionsFor } = require('spawn.state');
+    const all = [TOP, TOP_RIGHT, RIGHT, BOTTOM_RIGHT, BOTTOM, BOTTOM_LEFT, LEFT, TOP_LEFT];
     for (const spawn of runtimeCache.find(room, FIND_MY_STRUCTURES, { filter: { structureType: STRUCTURE_SPAWN } })) {
         const job = spawn.spawning;
         if (!job || job.remainingTime > 0 || typeof job.setDirections !== 'function') continue;
-        if (job.setDirections([TOP, TOP_RIGHT, RIGHT, BOTTOM_RIGHT, BOTTOM, BOTTOM_LEFT, LEFT, TOP_LEFT]) === OK) freed++;
+        const creep = Game.creeps && Game.creeps[job.name];
+        if (job.setDirections(directionsFor(spawn, creep && creep.memory, all) || all) === OK) freed++;
     }
     return freed;
 }
@@ -599,6 +603,8 @@ function rampartTiles(room, plan) {
         const ring = ringTiles(room, plan);
         for (const t of ring.r.concat(ring.d || [])) allowed.add(t);
     }
+    // The walled-in controller's door (and ramparts over roads beside it): controllerDoor.
+    if (encloseController(room, plan)) for (const t of controllerTiles(room, plan)) allowed.add(t);
     return allowed;
 }
 
@@ -609,7 +615,8 @@ function rampartTiles(room, plan) {
 //     repair targets among them costs CPU (about 2,240 stray ramparts with 232 billion hits). From
 //     STRAY_KEEP_HITS up, and constructed walls (off the ring, where they get swapped), only once
 //     the ring stands (ringHolds): till then they may be all that covers a gap.
-//   - walls beside the controller stay in young rooms and on shardX (claimers came for controllers).
+//   - walls beside the controller stay in young rooms, on shardX (claimers came for controllers) and
+//     where RCL8 walls in a controller outside the ring (controllerDoor).
 //   - fresh-layout rooms not migrating (base.migrate moves those): a structure of a planned kind
 //     on a tile not planned for that kind, one per pass. Never the last spawn, a spawning one, or
 //     a store holding anything but a little energy (storage, terminal: never while not empty).
@@ -656,7 +663,7 @@ function clearStrays(room, plan) {
     if (holds) {
         const onRing = new Set(ringTiles(room, plan).r);
         const c = room.controller.pos;
-        const keepByController = Game.shard.name === 'shardX' || !stage.established(room);
+        const keepByController = Game.shard.name === 'shardX' || !stage.established(room) || encloseController(room, plan);
         for (const s of runtimeCache.find(room, FIND_STRUCTURES, { filter: { structureType: STRUCTURE_WALL } })) {
             if (removed >= STRAY_RAMPARTS_PER_PASS) break;
             if (onRing.has(tileOf(s.pos))) continue;
@@ -1231,6 +1238,10 @@ function buildRoom(room, plan) {
     }
 
     if (!established) controllerWalls(room, plan, rcl, site, occupied, fortified);
+    else if (encloseController(room, plan)) {
+        const quiet = !underAttack && !runtimeCache.find(room, FIND_HOSTILE_CREEPS).length && !require('system.safeMode').underFire(room);
+        if (controllerDoor(room, plan, site, occupied, quiet)) again = true;
+    }
 
     ensureExtractor(room, rcl, budget);
 
@@ -1268,6 +1279,118 @@ function controllerWalls(room, plan, rcl, site, occupied, always) {
             site(t, STRUCTURE_WALL);
         }
     }
+}
+
+// RCL8 (CONTROLLER_DOOR_RCL): a controller outside the base's ring (ringTiles takes the controller's
+// tiles into the footprint only within RING_RANGE of the core) is walled in all round, but for one
+// door: a rampart, which our creeps walk through and nobody else can. An operator has to stand beside
+// the controller to enable power in the room (creep.baseOp). shardX E19N44's controller, in a terrain
+// wall band 17 tiles from its core, had walls on all 3 of its open tiles from its young days: nothing
+// of ours could reach it. The wall on the door tile is destroyed while the room is quiet (no hostile, not
+// under attack or fire) and the rampart placed on the next pass. Other open tiles get walls; one with a
+// road, or a planned work tile (plan.flags), a rampart. Ramparts there are allowed (rampartTiles), and the walls
+// kept (clearStrays).
+const CONTROLLER_DOOR_RCL = 8;
+function controllerOutside(room, plan) {
+    const c = room.controller && room.controller.pos;
+    if (!c || !plan || plan.anchor === undefined) return false;
+    const ax = (plan.anchor / 50) | 0, ay = plan.anchor % 50;
+    return Math.max(Math.abs(c.x - ax), Math.abs(c.y - ay)) > RING_RANGE;
+}
+function encloseController(room, plan) {
+    return !!(room.controller && room.controller.my && room.controller.level >= CONTROLLER_DOOR_RCL && controllerOutside(room, plan));
+}
+
+// Open tiles beside the controller a barrier can go on: not terrain wall, not the room's edge rows, not
+// holding or planned for another structure (a link beside it stays).
+const BARRIER_OK = () => new Set([STRUCTURE_WALL, STRUCTURE_RAMPART, STRUCTURE_ROAD, STRUCTURE_CONTAINER]);
+function roomTerrain(room) {
+    return room.getTerrain ? room.getTerrain() : Game.map.getRoomTerrain(room.name);
+}
+// Structures near the controller by tile (one cached room scan).
+function structuresAround(room, c, range) {
+    const out = new Map();
+    for (const s of runtimeCache.find(room, FIND_STRUCTURES)) {
+        if (!s.pos || Math.max(Math.abs(s.pos.x - c.x), Math.abs(s.pos.y - c.y)) > range) continue;
+        const t = s.pos.x * 50 + s.pos.y;
+        (out.get(t) || out.set(t, []).get(t)).push(s);
+    }
+    return out;
+}
+function controllerTiles(room, plan) {
+    const c = room.controller.pos;
+    const terrain = roomTerrain(room);
+    const near = structuresAround(room, c, 1);
+    const planned = new Set();
+    for (const kind in plan.structures || {}) {
+        if (kind === 'road' || kind === 'container' || kind === 'rampart') continue;
+        for (const t of plan.structures[kind]) planned.add(t);
+    }
+    const ok = BARRIER_OK();
+    const out = [];
+    for (let dx = -1; dx <= 1; dx++) for (let dy = -1; dy <= 1; dy++) {
+        const x = c.x + dx, y = c.y + dy;
+        if ((!dx && !dy) || x < 1 || x > 48 || y < 1 || y > 48 || terrain.get(x, y) & TERRAIN_MASK_WALL) continue;
+        const t = x * 50 + y;
+        if (planned.has(t) || (near.get(t) || []).some(s => !ok.has(s.structureType))) continue;
+        out.push(t);
+    }
+    return out;
+}
+
+// The door: a rampart of ours already there; else a tile with open ground beyond the enclosure (a creep
+// can come to it), on the plan's roads or paths first, then nearest the core.
+function controllerDoorTile(room, plan, tiles = controllerTiles(room, plan)) {
+    if (!tiles.length) return undefined;
+    const c = room.controller.pos;
+    const near = structuresAround(room, c, 2);
+    const mine = tiles.filter(t => (near.get(t) || []).some(s => s.structureType === STRUCTURE_RAMPART && s.my));
+    if (mine.length) return Math.min(...mine);
+    const terrain = roomTerrain(room);
+    const ok = new Set([STRUCTURE_ROAD, STRUCTURE_CONTAINER, STRUCTURE_RAMPART]);
+    const beyond = t => {
+        const x = (t / 50) | 0, y = t % 50;
+        for (let dx = -1; dx <= 1; dx++) for (let dy = -1; dy <= 1; dy++) {
+            const nx = x + dx, ny = y + dy;
+            if (Math.max(Math.abs(nx - c.x), Math.abs(ny - c.y)) <= 1) continue;   // the enclosure itself
+            if (nx < 0 || ny < 0 || nx > 49 || ny > 49 || terrain.get(nx, ny) & TERRAIN_MASK_WALL) continue;
+            if ((near.get(nx * 50 + ny) || []).every(s => ok.has(s.structureType) && !(s.structureType === STRUCTURE_RAMPART && !s.my))) return true;
+        }
+        return false;
+    };
+    const route = new Set((plan.roads || []).concat(plan.paths || []));
+    const ax = (plan.anchor / 50) | 0, ay = plan.anchor % 50;
+    const dist = t => Math.max(Math.abs(((t / 50) | 0) - ax), Math.abs(t % 50 - ay));
+    const ranked = tiles.slice().sort((a, b) => (beyond(b) - beyond(a)) || (route.has(b) - route.has(a)) || (dist(a) - dist(b)) || (a - b));
+    return ranked[0];
+}
+
+// Returns true when a wall was destroyed for the door (the rampart goes in next pass).
+function controllerDoor(room, plan, site, occupied, quiet) {
+    const tiles = controllerTiles(room, plan);
+    const door = controllerDoorTile(room, plan, tiles);
+    if (door === undefined) return false;
+    const workTiles = new Set(Object.values(plan.flags || {}));   // a parked creep's tile: ours to stand on
+    let opened = false;
+    for (const t of tiles) {
+        const here = occupied.get(t) || [];
+        if (here.includes(STRUCTURE_RAMPART)) continue;
+        if (t === door) {
+            if (here.includes(STRUCTURE_WALL)) {
+                const wall = (structuresAround(room, room.controller.pos, 1).get(t) || []).find(s => s.structureType === STRUCTURE_WALL);
+                if (quiet && wall && wall.destroy() === OK) {
+                    opened = true;
+                    console.log('[base] ' + room.name + ': opened a door to the controller at ' + ((t / 50) | 0) + ',' + (t % 50) + ' (wall out, rampart next)');
+                }
+                continue;
+            }
+            site(t, STRUCTURE_RAMPART);
+            continue;
+        }
+        if (here.includes(STRUCTURE_WALL)) continue;
+        site(t, here.includes(STRUCTURE_ROAD) || workTiles.has(t) ? STRUCTURE_RAMPART : STRUCTURE_WALL);
+    }
+    return opened;
 }
 
 function ensureExtractor(room, rcl, budget) {
@@ -1829,4 +1952,4 @@ function visualizeFlagged() {
     vis.text(`base plan (${plan.mode}${labs.length ? '' : ', no lab stamp fits'})`, 25, 1, { color: '#ffffff', font: 0.7 });
 }
 
-module.exports = { coreStands, sealedWorkTiles, openWorkTiles, clearContainer, ringCover, ringRoads, ringSwampRoads, ringNearlyDone, passDue, layLane, coreRepair, coreDue, repairCore, syncFlags, unstickSpawns, refitDue, refitLabs, behindDue, fixBehind, clearStrays, ringHolds, labsUrgent, migrationTurn, decoyNext, decoySpot, straightenDecoy, markPromoted, decoySiteRoom, decoyPlanDue, DECOY_SITE_LIMIT, RING_RCL, onRing, behindWall, ringTiles, rampartTiles, clearStrays, misplacedStructure, STRAY_KEEP_HITS, run, planRoom, planMigration, buildRoom, liveState, removeBlockingSites, releaseSealed, clearLeftovers, replacementTile, planOf, replan, optOut, labOrder, roadTiles, contextFor, pack, unpack, VERSION, KIND_OF };
+module.exports = { encloseController, controllerTiles, controllerDoorTile, controllerDoor, coreStands, sealedWorkTiles, openWorkTiles, clearContainer, ringCover, ringRoads, ringSwampRoads, ringNearlyDone, passDue, layLane, coreRepair, coreDue, repairCore, syncFlags, unstickSpawns, refitDue, refitLabs, behindDue, fixBehind, clearStrays, ringHolds, labsUrgent, migrationTurn, decoyNext, decoySpot, straightenDecoy, markPromoted, decoySiteRoom, decoyPlanDue, DECOY_SITE_LIMIT, RING_RCL, onRing, behindWall, ringTiles, rampartTiles, clearStrays, misplacedStructure, STRAY_KEEP_HITS, run, planRoom, planMigration, buildRoom, liveState, removeBlockingSites, releaseSealed, clearLeftovers, replacementTile, planOf, replan, optOut, labOrder, roadTiles, contextFor, pack, unpack, VERSION, KIND_OF };
