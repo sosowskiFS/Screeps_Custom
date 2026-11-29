@@ -120,6 +120,28 @@ test('repath around creeps that cannot reach the goal is discarded: wait and pus
     assert.deepEqual(moves, [g.RIGHT], 'still heading east, not back west');
 });
 
+test('replanned every tick (repath: 1, round hostiles): a stuck creep still pushes and then paths around creeps', () => {
+    const { g, Traveler } = setup();
+    const searches = [];
+    Traveler.findTravelPath = (origin, goal, options) => {
+        searches.push(options.ignoreCreeps);
+        return { path: [new g.RoomPosition(11, 10, 'W1N1'), new g.RoomPosition(12, 10, 'W1N1')], incomplete: false };
+    };
+    const pushes = [];
+    const blocker = { name: 'mule2', my: true, spawning: false, fatigue: 0, memory: { priority: 'farMule' },
+        pos: new g.RoomPosition(11, 10, 'W1N1'), move: d => { pushes.push(d); return g.ERR_BUSY; } };
+    g.lookAt['W1N1:11,10'] = [blocker];
+    const creep = { name: 'mule1', fatigue: 0, pos: new g.RoomPosition(10, 10, 'W1N1'), memory: {},
+        move: () => g.OK, say: () => {} };
+    const dest = new g.RoomPosition(30, 10, 'W1N1');
+    for (let t = 0; t < 6; t++) {
+        g.Game.time += 1;
+        Traveler.travelTo(creep, dest, { repath: 1, stuckValue: 3 });   // never actually gets to move
+    }
+    assert.ok(pushes.length > 0, 'pushes the creep in its way');
+    assert.ok(searches.includes(false), 'plans around creeps once stuck long enough');
+});
+
 test('stale claimed rooms: observer homes look, otherwise the nearest home sends a scout', () => {
     const { h, g } = setup();
     const badRooms = h.load('system.badRooms');

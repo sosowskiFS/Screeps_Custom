@@ -65,7 +65,9 @@ for (const kind in TYPES) KIND_OF[TYPES[kind]] = kind;
 // and upgraders without hauling), more spawns, then the terminal (100k to build) and the late kinds.
 // A kind with sites still unfinished holds back every kind after it (buildRoom), so builders work on
 // the most useful thing: a terminal used to go up beside half-built extensions.
-const ORDER = ['tower', 'extension', 'storage', 'link', 'spawn', 'terminal', 'lab', 'factory', 'observer', 'powerSpawn', 'nuker'];
+// At RCL8 the power spawn and then the factory come before the labs (10 labs are 500k of building): the
+// power spawn makes the room a home for an operator (system.powerCreeps) and processes power.
+const ORDER = ['tower', 'extension', 'storage', 'link', 'spawn', 'terminal', 'powerSpawn', 'factory', 'lab', 'observer', 'nuker'];
 const LABS_FIRST = ['tower', 'spawn', 'lab', ...ORDER.filter(kind => !['tower', 'spawn', 'lab'].includes(kind))];
 const PASSABLE = new Set([STRUCTURE_ROAD, STRUCTURE_CONTAINER, STRUCTURE_RAMPART]);
 // Below RCL8 these wait: labs, the factory and the extractor would take energy the controller needs.

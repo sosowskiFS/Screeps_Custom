@@ -1093,3 +1093,25 @@ test('open ground just behind the ring is in its depth (E39N34 13,11: in neither
     assert.ok(inD(25, 21), 'the inlet behind the ring is depth');
     assert.ok(!inD(25, 17), 'outside the ring never is');
 });
+
+// shardX E19N44 at RCL8: the power spawn, then the factory, before the 10 labs (500k of building).
+test('RCL8 build order: the power spawn, then the factory, then the labs', () => {
+    const existing = [];
+    const { g, room, sites, builder } = builderRoom(8, existing);
+    g.Game.shard = { name: 'shardX' };
+    builder.planRoom(room);
+    const plan = builder.planOf(room.name);
+    const have = (kind, type) => {
+        for (const t of plan.structures[kind] || []) existing.push({ structureType: type, my: true, pos: { x: X(t), y: Y(t), roomName: room.name, lookFor: () => [] } });
+    };
+    have('spawn', g.STRUCTURE_SPAWN); have('tower', g.STRUCTURE_TOWER); have('extension', g.STRUCTURE_EXTENSION);
+    have('storage', g.STRUCTURE_STORAGE); have('link', g.STRUCTURE_LINK); have('terminal', g.STRUCTURE_TERMINAL);
+    room.terminal = { my: true, store: { energy: 0 } };
+    const late = () => sites.map(s => s[2]).filter(t => [g.STRUCTURE_POWER_SPAWN, g.STRUCTURE_FACTORY, g.STRUCTURE_LAB, g.STRUCTURE_OBSERVER, g.STRUCTURE_NUKER].includes(t));
+    const pass = () => { sites.length = 0; g.Memory.baseBuild = {}; g.Game.time += 1; builder.buildRoom(room); return late(); };
+    assert.deepEqual(pass(), [g.STRUCTURE_POWER_SPAWN]);
+    have('powerSpawn', g.STRUCTURE_POWER_SPAWN);
+    assert.deepEqual(pass(), [g.STRUCTURE_FACTORY]);
+    have('factory', g.STRUCTURE_FACTORY);
+    assert.ok(pass().every(t => t === g.STRUCTURE_LAB) && late().length > 0, 'then the labs');
+});

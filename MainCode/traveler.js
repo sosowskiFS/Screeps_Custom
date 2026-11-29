@@ -15,6 +15,8 @@
 //    places with it (head-on deadlocks in 1-wide corridors)
 //  - a repath around creeps that cannot reach the target is discarded: the creep waits and
 //    pushes instead of walking away from its goal and back again
+//  - a forced replan (options.repath) keeps the stuck count, so creeps replanned every tick
+//    (round armed hostiles) still push blockers and path around creeps
 //  - portals are never walked onto unless they are the destination: their tiles are remembered
 //    (Memory.portalTiles) and blocked in rooms planned without vision, and a cached path is
 //    replanned when its next step turns out to be a portal (shardX W0N10: a quad's lead member
@@ -122,8 +124,14 @@ class Traveler {
                     delete travelData.path;
                 }
             }
+            // A forced replan (options.repath) of a path that was still good keeps the stuck count. Creeps
+            // routed round armed hostiles (combat.tactics.routeAround) replan every tick, and the reset
+            // below zeroed it each time: they never pushed a blocker or planned around creeps. shardX
+            // E29N36 under a ranged quad: far mules, the builder and a loaded mule jammed the core.
+            let repathed = false;
             if (options.repath && Math.random() < options.repath) {
                 // add some chance that you will find a new path randomly
+                repathed = !!travelData.path;
                 delete travelData.path;
             }
             // A cached path planned without vision can lead onto a portal: replan (portalAhead).
@@ -162,7 +170,7 @@ class Traveler {
                     //options.returnData.pathfinderReturn = ret;
                 }
                 travelData.path = Traveler.serializePath(creep.pos, ret.path, color);
-                state.stuckCount = 0;
+                if (!repathed) state.stuckCount = 0;
             }
             this.serializeState(creep, destination, state, travelData);
             if (!travelData.path || travelData.path.length === 0) {
