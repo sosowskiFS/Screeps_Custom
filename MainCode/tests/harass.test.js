@@ -15,7 +15,12 @@ function setup() {
     const room = name => ({ name, controller: { reservation: { username: 'rival', ticksToEnd: 4000 } }, find: () => hostiles });
     h.load('spawn.essentials').ok = () => true;
     h.load('system.reachability').reachable = () => true;
-    return { h, g, room, hostiles, harass: h.load('system.harass') };
+    const freed = [];
+    const remote = h.load('system.remoteMining');
+    remote.recordIntel = r => freed.push('intel:' + r.name);
+    remote.replanNear = name => freed.push('replan:' + name);
+    remote.isDisabled = () => false;
+    return { h, g, room, hostiles, freed, harass: h.load('system.harass') };
 }
 
 test('a remote of ours another player reserves is recorded lost, for the home that mined it; others are not', () => {
@@ -188,4 +193,229 @@ test('after fleeing over a border it steps off the edge and waits, and only goes
     harasser.run(creep);
     assert.deepEqual(log, ['travel R1']);
     assert.equal(creep.memory.hop, undefined);
+});
+
+
+test('a room the planner contests is harassed by that home; a contest it stops confirming expires; seen free it is planned again', () => {
+    const { g, room, freed, harass } = setup();
+    g.Game.time = 10000;
+    harass.contest('R2', 'H', 'rival', 9000);
+    assert.deepEqual(plain(g.Memory.remoteLost.R2), { h: 'H', n: 0, c: 1, p: 10000, by: 'rival', res: 1, t: 9000 });
+    harass.contest('R2', 'X', 'rival', 9000);
+    assert.equal(g.Memory.remoteLost.R2.h, 'H', 'another home does not take a fresh contest over');
+    const order = harass.spawnOrder('H');
+    assert.equal(order.kind, 'harasser');
+    assert.equal(order.room, 'R2');
+    // Seen still reserved: kept (and the harasser's sighting counts as seen).
+    harass.observe(room('R2'));
+    assert.equal(g.Memory.remoteLost.R2.t, g.Game.time);
+    // Seen free: forgotten, its intel recorded and the homes around replan at once.
+    const free = room('R2'); free.controller = {};
+    harass.observe(free);
+    assert.equal(g.Memory.remoteLost.R2, undefined);
+    assert.deepEqual(freed, ['intel:R2', 'replan:R2']);
+    // Not confirmed by the planner for CONTEST_TTL: dropped, and another home may contest it then.
+    harass.contest('R3', 'H', 'rival', g.Game.time);
+    g.Game.time += harass.CONTEST_TTL;
+    assert.equal(harass.spawnOrder('H'), null, 'stale: no harasser');
+    harass.contest('R3', 'X', 'rival', g.Game.time);
+    assert.equal(g.Memory.remoteLost.R3.h, 'X');
+    g.Game.time += harass.CONTEST_TTL;
+    harass.expire();
+    assert.equal(g.Memory.remoteLost.R3, undefined);
+});
+
+test('a reserver goes to wear their reservation off only with our harasser there, nothing of theirs fighting or reserving, and a reservation it can finish', () => {
+    const { g, hostiles, harass } = setup();
+    g.FIND_HOSTILE_CREEPS = 'hostiles';
+    harass.contest('R2', 'H', 'rival', g.Game.time);
+    const reservation = { username: 'rival', ticksToEnd: 3000 };
+    g.Game.rooms.R2 = { name: 'R2', controller: { reservation }, find: () => hostiles };
+    const harasser = { memory: { priority: 'harasser', destination: 'R2' }, room: { name: 'R1' } };
+    g.Game.creeps = { hz: harasser };
+    const kind = () => { const o = harass.spawnOrder('H'); return o ? o.kind : null; };
+    assert.equal(kind(), null, 'harasser still on its way: nothing (one already out)');
+    harasser.room = { name: 'R2' };
+    const order = harass.spawnOrder('H');
+    assert.equal(order.kind, 'reserver');
+    assert.deepEqual(plain(order.memory), { priority: 'farClaimer', destination: 'R2', homeRoom: 'H', deathWarn: 80 });
+    assert.deepEqual(plain(order.body).filter(p => p === 'claim').length, 8, '8 CLAIM: 9 ticks off their reservation a tick');
+    // Too much reservation left for one reserver: wait for their harassed reservation to run down.
+    reservation.ticksToEnd = 4000;
+    assert.equal(kind(), null);
+    reservation.ticksToEnd = 3000;
+    // Their reserver or a guard in sight: the harasser deals with it first.
+    hostiles.push({ owner: { username: 'rival' }, body: [{ type: 'claim', hits: 100 }] });
+    assert.equal(kind(), null);
+    hostiles[0].body[0].hits = 0;
+    assert.equal(kind(), 'reserver', 'its CLAIM parts shot off: no reserver of theirs');
+    // Whitelisted reservation: never.
+    g.Memory.whiteList = ['rival'];
+    assert.equal(kind(), null);
+    g.Memory.whiteList = [];
+    // Ordered: none again for the gap, nor while ours is out.
+    harass.spawned('R2', 'reserver');
+    assert.equal(kind(), null);
+    g.Game.time += harass.RESERVER_GAP;
+    g.Game.creeps.res = { memory: { priority: 'farClaimer', destination: 'R2' }, room: { name: 'H' } };
+    assert.equal(kind(), null, 'one on its way');
+    delete g.Game.creeps.res;
+    assert.equal(kind(), 'reserver');
+    assert.equal(g.Memory.remoteLost.R2.n, 0, 'the reserver order does not hold the next harasser back');
+});
+
+test('an armed creep it clearly beats through its healing is chased down and fought, not kited; a fight it would not win, or more of them just over the border, still sends it off', () => {
+    const { h, g } = setup();
+    const tactics = h.load('combat.tactics');
+    const log = [];
+    tactics.fight = () => { log.push('fight'); return true; };
+    tactics.escape = () => { log.push('kite'); return true; };
+    tactics.act = () => {};
+    tactics.incomingDamage = () => 10;
+    let across = [];
+    tactics.threatsAround = () => across;
+    const intel = h.load('combat.intel');
+    const part = (type, n) => Array.from({ length: n }, () => ({ type, hits: 100 }));
+    // Kalgen's guardian in shardX E18N44: 1 RANGED_ATTACK, 1 HEAL, 2 MOVE.
+    const guardian = { id: 'g', owner: { username: 'Kalgen' }, hits: 400, hitsMax: 400, body: [...part('move', 2), ...part('ranged_attack', 1), ...part('heal', 1)],
+        pos: { x: 20, y: 20, roomName: 'R1' } };
+    const ours = { id: 'hz', name: 'hz', hits: 800, hitsMax: 800, body: [...part('ranged_attack', 3), ...part('move', 4), ...part('heal', 1)] };
+    const room = { name: 'R1' };
+    const us = intel.assess(ours), them = intel.assess(guardian);
+    const view = list => {
+        const sum = side => side.reduce((t, c) => { const s = intel.assess(c); return { dps: t.dps + s.dps, heal: t.heal + s.heal, ehp: t.ehp + s.ehp }; }, { dps: 0, heal: 0, ehp: 0 });
+        const u = sum([ours]), t = sum(list);
+        return { room: 'R1', hostiles: list, threats: list, friends: [ours], us: u, them: t, verdict: intel.verdictFor(u, t) };
+    };
+    let current = view([guardian]);
+    intel.roomIntel = () => current;
+    intel.focusTarget = () => current.threats[0];
+    intel.killTime = () => 5;
+    assert.ok(us.dps === 30 && them.dps === 10 && them.heal === 12);
+    const creep = Object.assign(ours, { room, ticksToLive: 1000, memory: { priority: 'harasser', destination: 'R1', deathWarn: 30 },
+        pos: { x: 25, y: 25, roomName: 'R1', inRangeTo: () => false } });
+    const harasser = h.load('creep.harasser');
+    harasser.run(creep);
+    assert.deepEqual(log, ['fight'], 'outguns it 3 to 1 against 1 HEAL: chases and fights');
+    // Three of them: no longer a clear win.
+    log.length = 0;
+    const more = [1, 2, 3].map(i => Object.assign({}, guardian, { id: 'g' + i }));
+    current = view(more);
+    harasser.run(creep);
+    assert.deepEqual(log, ['kite']);
+    // One here, two more just across the border close by: kited as well.
+    log.length = 0;
+    current = view([guardian]);
+    across = [1, 2].map(i => ({ t: Object.assign({}, guardian, { id: 'x' + i, pos: { x: 20, y: 48, roomName: 'R0' } }), x: 20, y: 28 - 49 + 49 }));
+    harasser.run(creep);
+    assert.deepEqual(log, ['kite']);
+    // Far from them across the border: only the one here counts.
+    log.length = 0;
+    across.forEach(v => { v.y = -20; });
+    harasser.run(creep);
+    assert.deepEqual(log, ['fight']);
+    // Badly hurt: it kites, whoever would win.
+    log.length = 0;
+    creep.hits = 200;
+    harasser.run(creep);
+    assert.deepEqual(log, ['kite']);
+});
+
+test('harassers beaten there again and again come less often, but never stop: every 4,500 ticks at most', () => {
+    const { g, harass } = setup();
+    harass.contest('R2', 'H', 'rival', g.Game.time);
+    const gapAfter = strikes => {
+        g.Memory.remoteStatus = strikes ? { R2: { strikes, last: g.Game.time, until: g.Game.time + 99999 } } : {};
+        harass.spawned('R2', 'harasser');
+        return g.Memory.remoteLost.R2.n - g.Game.time;
+    };
+    assert.deepEqual([0, 1, 2, 3, 4, 12].map(gapAfter), [1500, 1500, 3000, 4500, 4500, 4500]);
+    // Struck out (disabled for 99,999 ticks): the next harasser still comes once the gap is over.
+    g.Game.creeps = {};
+    assert.equal(harass.spawnOrder('H'), null);
+    g.Game.time += 4500;
+    assert.equal(harass.spawnOrder('H').kind, 'harasser');
+});
+
+test('a fighter it took on is finished off even with its weapons shot off, not left for the miner while it heals them back', () => {
+    const { h, g } = setup();
+    const tactics = h.load('combat.tactics');
+    const log = [];
+    tactics.fight = (c, opts) => { log.push('fight:' + (opts && opts.focus ? opts.focus.id : '-')); return true; };
+    let armedNear = true;
+    tactics.escape = () => { if (armedNear) log.push('kite'); return armedNear; };
+    tactics.noteHop = () => {};
+    tactics.hopWait = () => false;
+    tactics.safeApproach = (c, t) => { log.push('prey:' + t.id); return true; };
+    tactics.act = () => {};
+    tactics.incomingDamage = () => 0;
+    tactics.threatsAround = () => [];
+    const intel = h.load('combat.intel');
+    const part = (type, n, hits = 100) => Array.from({ length: n }, () => ({ type, hits }));
+    const guardian = { id: 'g', owner: { username: 'Kalgen' }, hits: 400, hitsMax: 400, body: [...part('move', 2), ...part('ranged_attack', 1), ...part('heal', 1)],
+        pos: { x: 20, y: 20, roomName: 'R1' } };
+    const miner = { id: 'm', owner: { username: 'Kalgen' }, hits: 1600, hitsMax: 1600, body: [...part('work', 10), ...part('carry', 1), ...part('move', 5)],
+        pos: { x: 18, y: 33, roomName: 'R1' } };
+    const ours = { id: 'hz', name: 'hz', hits: 800, hitsMax: 800, body: [...part('ranged_attack', 3), ...part('move', 4), ...part('heal', 1)] };
+    g.Game.getObjectById = id => ({ g: guardian, m: miner }[id] || null);
+    const view = () => {
+        const tick = {};
+        const stats = c => intel.verdictFor ? (() => { let dps = 0, heal = 0, ehp = 0; for (const p of c.body) { if (p.hits <= 0) continue; ehp += p.hits;
+            if (p.type === 'ranged_attack') dps += 10; if (p.type === 'heal') heal += 12; } return { dps, heal, ehp, combat: dps > 0 || heal > 0 }; })() : tick;
+        intel.assess = stats;
+        const threats = [guardian].filter(c => stats(c).combat);
+        const sum = list => list.reduce((t, c) => { const s = stats(c); return { dps: t.dps + s.dps, heal: t.heal + s.heal, ehp: t.ehp + s.ehp }; }, { dps: 0, heal: 0, ehp: 0 });
+        const u = sum([ours]), t = sum(threats);
+        return { room: 'R1', hostiles: [guardian, miner], threats, friends: [ours], us: u, them: t, verdict: threats.length ? intel.verdictFor(u, t) : 'win' };
+    };
+    intel.roomIntel = () => view();
+    intel.focusTarget = () => guardian;
+    intel.killTime = () => 5;
+    const creep = Object.assign(ours, { room: { name: 'R1' }, ticksToLive: 1000, memory: { priority: 'harasser', destination: 'R1', deathWarn: 30 },
+        pos: { x: 25, y: 25, roomName: 'R1', inRangeTo: () => false, getRangeTo: () => 5 } });
+    const harasser = h.load('creep.harasser');
+    harasser.run(creep);
+    assert.deepEqual(log, ['fight:g']);
+    assert.equal(creep.memory.duel, 'g');
+    // Its RANGED_ATTACK shot off, only its HEAL left: still the one it runs down, not the miner.
+    log.length = 0;
+    guardian.body[2].hits = 0;
+    harasser.run(creep);
+    assert.deepEqual(log, ['fight:g']);
+    // Everything but its MOVE gone: still finished off.
+    log.length = 0;
+    guardian.body[3].hits = 0;
+    harasser.run(creep);
+    assert.deepEqual(log, ['fight:g']);
+    // Dead: back to the miner.
+    log.length = 0;
+    g.Game.getObjectById = id => (id === 'm' ? miner : null);
+    guardian.body = [];
+    armedNear = false;
+    intel.roomIntel = () => ({ room: 'R1', hostiles: [miner], threats: [], friends: [ours], us: { dps: 30, heal: 12, ehp: 800 }, them: { dps: 0, heal: 0, ehp: 0 }, verdict: 'win' });
+    intel.assess = () => ({ dps: 0, heal: 0, ehp: 1600 });
+    harasser.run(creep);
+    assert.deepEqual(log, ['prey:m']);
+    assert.equal(creep.memory.duel, undefined);
+});
+
+test('after a border hop it waits longer when it cannot see the room it left, and heals up before going back in', () => {
+    const { h, g } = setup();
+    const tactics = h.load('combat.tactics');
+    h.load('combat.intel').assess = c => ({ heal: c.heals ? 12 : 0, dps: 0 });
+    g.Game.map.findRoute = () => ({});
+    const creep = { name: 'hz', heals: true, hits: 800, hitsMax: 800, room: { name: 'R0' }, memory: { hop: { r: 'R1', x: 49, y: 12, t: g.Game.time } },
+        pos: { x: 45, y: 12 } };
+    const waits = () => tactics.hopWait(creep);
+    g.Game.time += tactics.HOP_WAIT;
+    assert.equal(waits(), true, 'blind: still waiting after the short wait');
+    g.Game.time += tactics.HOP_BLIND - tactics.HOP_WAIT;
+    creep.hits = 600;
+    assert.equal(waits(), true, 'hurt, and it heals itself: mends first');
+    creep.hits = 760;
+    assert.equal(waits(), false, 'healed (95%) and the blind wait over: back in');
+    // A creep that cannot heal does not wait on its hits.
+    creep.memory.hop = { r: 'R1', x: 49, y: 12, t: g.Game.time - tactics.HOP_BLIND };
+    Object.assign(creep, { heals: false, hits: 100 });
+    assert.equal(waits(), false);
 });

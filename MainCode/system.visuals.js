@@ -323,7 +323,10 @@ function DisplayBoostTotals() {
     const totals = Memory.mineralTotals || {};
     const labRooms = Math.max(1, labRoomCount());
     let targets = {};
-    try { targets = require('system.labs').TARGET_PER_ROOM; } catch (e) { targets = {}; }
+    try {
+        const labs = require('system.labs');
+        for (const res in labs.TARGET_PER_ROOM) targets[res] = labs.targetPerRoom(res);
+    } catch (e) { targets = {}; }
 
     // Boosts against their lab targets.
     const boosts = BOOSTS();

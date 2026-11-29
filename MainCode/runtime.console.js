@@ -217,6 +217,9 @@ global.retireRooms = arg => require('system.retire').report(arg);
 global.shardX = (cmd, picks) => require('system.shardX').command(cmd, picks);
 global.energyFlow = () => require('system.energyFlow').report();
 global.batteries = () => require('system.batteries').report();
+global.trade = require('system.tabTrade').consoleApi();   // TabTrade with allies: trade.partners(), trade.quotes('XKHO2')
+global.tradeReport = () => { print(require('system.tabTrade').report()); return 'ok'; };
+global.tradeDemand = () => { print(require('system.tabTrade').demandReport()); return 'ok'; };
 global.tempGuard = (room, home, count, ticks) => require('system.tempGuards').command(room, home, count, ticks);
 global.guardSquads = () => { const result = require('system.guardSquads').report(); print(json(result)); return result; };
 

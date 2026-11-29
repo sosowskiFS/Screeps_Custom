@@ -477,3 +477,24 @@ test('a far scout skips a target with no way there, and one it cannot reach in i
     scout.run(creep);
     assert.deepEqual(creep.memory.targets.slice(), [], 'out of time for B: skipped');
 });
+
+test('a room worth mining that a player off the whitelist reserves is contested (harassed), not planned, struck out or not; whitelisted ones are left alone', () => {
+    const { g, home, intel, remote } = world();
+    g.Memory.whiteList = ['friend'];
+    intel('E6N5', [['a', 10, 10]]);                                  // free
+    intel('E5N6', [['k', 20, 20], ['k2', 30, 30]], { r: 'rival', t: 7 });  // reserved by a rival
+    intel('E4N5', [['f', 20, 20]], { r: 'friend' });                 // reserved by a whitelisted player
+    intel('E4N4', [['inv', 20, 20]], { r: 'Invader' });              // Invader reservation: planned as before
+    remote.planHome(home);
+    assert.deepEqual(plain(g.Memory.remotePlan.E5N5.list).map(e => e.id).sort(), ['a', 'inv']);
+    assert.deepEqual(Object.keys(g.Memory.remoteLost), ['E5N6']);
+    assert.deepEqual(plain(g.Memory.remoteLost.E5N6), { h: 'E5N5', n: 0, c: 1, p: g.Game.time, by: 'rival', res: 1, t: 7 });
+    // Struck out (4 strikes): still contested (its harassers just come less often, system.harass.harassGap),
+    // while a free room struck out is not planned.
+    g.Memory.remoteLost = {};
+    g.Memory.remoteStatus = { E5N6: { strikes: 4, last: g.Game.time, until: g.Game.time + 1000 },
+        E6N5: { strikes: 4, last: g.Game.time, until: g.Game.time + 1000 } };
+    remote.planHome(home);
+    assert.deepEqual(Object.keys(g.Memory.remoteLost), ['E5N6']);
+    assert.deepEqual(plain(g.Memory.remotePlan.E5N5.list).map(e => e.id), ['inv']);
+});

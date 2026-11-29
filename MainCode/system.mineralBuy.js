@@ -67,7 +67,7 @@ function missingBase(stock, goal) {
         expand(recipe[1], qty);
     };
     const short = res => (goal[res] || 0) > (stock[res] || 0);
-    const combat = [...labs.COMBAT];
+    const combat = [...labs.COMBAT];   // in production order (system.labs.PRIORITY)
     const order = combat.concat(combat.some(short) ? [] : [...labs.AFTER_COMBAT]);
     // The whole target: expand() draws the boost's own stock first (once).
     for (const res of order) if (short(res)) expand(res, goal[res]);

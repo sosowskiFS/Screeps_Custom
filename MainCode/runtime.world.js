@@ -23,6 +23,50 @@ function market() {
     return !isSeason() && typeof Game.market === 'object' && !!Game.market && typeof Game.market.deal === 'function';
 }
 
+// Shards whose rooms keep every mineral they hold: no base minerals, compounds or factory goods made
+// straight from them (bars, oxidant, reductant, purifier, ghodium melt) are sold there, by order or by
+// deal. shardX (2026-11-29): our allies there are going to war and the rooms stockpile.
+// Memory.settings.holdMinerals = true / false forces it on or off for the shard it is set on.
+const HOLD_MINERAL_SHARDS = new Set(['shardX']);
+function holdMinerals() {
+    const forced = Memory.settings && Memory.settings.holdMinerals;
+    if (forced === true || forced === false) return forced;
+    return !!(Game.shard && HOLD_MINERAL_SHARDS.has(Game.shard.name));
+}
+
+let mineralSet;
+// Base minerals and every compound (anything in the REACTIONS table), and the commodities made
+// directly from one of them.
+function mineralMaterial(resource) {
+    if (!mineralSet) {
+        mineralSet = new Set();
+        const reactions = typeof REACTIONS !== 'undefined' ? REACTIONS : {};
+        for (const a in reactions) {
+            mineralSet.add(a);
+            for (const b in reactions[a]) { mineralSet.add(b); mineralSet.add(reactions[a][b]); }
+        }
+        const commodities = typeof COMMODITIES !== 'undefined' ? COMMODITIES : {};
+        for (const res in commodities) {
+            if (Object.keys(commodities[res].components || {}).some(c => c !== res && reactions[c])) mineralSet.add(res);
+        }
+    }
+    return mineralSet.has(resource);
+}
+
+// Selling this resource to other players here: a market, and not a mineral held on this shard.
+function maySell(resource) {
+    return market() && !(holdMinerals() && mineralMaterial(resource));
+}
+
+// How many times its normal stock target each T3 boost is kept at (system.labs). shardX: double
+// (2026-11-29), for the war there. Memory.settings.t3StockFactor (a number) overrides it.
+const T3_STOCK_FACTOR = { shardX: 2 };
+function t3StockFactor() {
+    const forced = Memory.settings && Memory.settings.t3StockFactor;
+    if (typeof forced === 'number' && forced > 0) return forced;
+    return (Game.shard && T3_STOCK_FACTOR[Game.shard.name]) || 1;
+}
+
 // Generating pixels from the CPU bucket.
 function pixels() {
     return !isSeason() && !!Game.cpu && typeof Game.cpu.generatePixel === 'function';
@@ -46,4 +90,4 @@ function transactionCost(amount, fromRoom, toRoom) {
     return Math.ceil(amount * (1 - Math.exp(-distance / 30)));
 }
 
-module.exports = { isSeason, market, pixels, accountResources, multiShard, transactionCost };
+module.exports = { isSeason, market, pixels, accountResources, multiShard, transactionCost, holdMinerals, mineralMaterial, maySell, t3StockFactor };

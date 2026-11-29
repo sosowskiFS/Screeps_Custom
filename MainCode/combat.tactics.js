@@ -333,12 +333,15 @@ function escape(creep) {
 // and leave. Walking straight back in put them in reach again at once (and a creep left on an exit tile
 // is put back over the border by the game itself). So in the room it hopped to: off the edge on the
 // first tick, then it waits HOP_WAIT ticks, and with sight of the room it left (our other creeps, an
-// observer) until no armed creep stands within REENTRY_SAFE of where it crossed, HOP_MAX at most.
+// observer) until no armed creep stands within REENTRY_SAFE of where it crossed, HOP_MAX at most. Without
+// sight of it, HOP_BLIND ticks. A creep that heals itself also waits until it is above HOP_HEALED.
 // Kiting still comes first meanwhile (escape counts hostiles in sight across the border). Harassers and
 // civilians (avoidDanger) both: remote haulers fled over a border and walked straight back into the
 // campers they had just got away from.
 const HOP_FLED = 3;          // ticks between fleeing and the room change for it to count as a hop
 const HOP_WAIT = 4;
+const HOP_BLIND = 20;        // no sight of the room it left: wait this long before going back in
+const HOP_HEALED = 0.9;      // a creep that heals itself goes back in only above this share of its hits
 const HOP_MAX = 60;
 const REENTRY_SAFE = 6;
 
@@ -393,6 +396,11 @@ function hopWait(creep, target) {
     }
     if (Game.time - hop.t < HOP_WAIT) return true;
     const left = Game.rooms[hop.r];
+    // Blind (nothing of ours sees it): its chasers may well still be at the crossing. ShardX E18N44's harasser
+    // walked back in after 5 ticks, a 5 RANGED_ATTACK guardian 4 tiles from where it had crossed.
+    if (!left && Game.time - hop.t < HOP_BLIND) return true;
+    // Hurt and able to heal itself (a harasser): mended first, out here.
+    if (creep.hits < creep.hitsMax * HOP_HEALED && intel.assess(creep).heal > 0) return true;
     if (left && armedThreats(left).some(t => Math.max(Math.abs(t.pos.x - hop.x), Math.abs(t.pos.y - hop.y)) <= REENTRY_SAFE)) return true;
     delete m.hop;
     return false;
@@ -576,6 +584,7 @@ function regroup(creep) {
 
 // Run one tick of combat. Returns false when the room holds no hostiles (caller continues
 // its normal routine). opts.transit: the creep is passing through; only fight what is near.
+// opts.focus: the target to run down instead of the room's shared focus (a harasser finishing a fighter off).
 function fight(creep, opts = {}) {
     const room = creep.room;
     const roomIntel = intel.roomIntel(room);
@@ -595,7 +604,7 @@ function fight(creep, opts = {}) {
     if (roomIntel.verdict === 'lose') intel.markOutmatched(room.name);
     if (mode === 'engage' && threats.length) delete creep.memory.regroupUntil; // reinforcements arrived
 
-    const focus = intel.focusTarget(room);
+    const focus = opts.focus || intel.focusTarget(room);
     const kiter = me.ranged >= me.melee;
     const meleeNear = near.filter(t => intel.assess(t).melee > 0 && creep.pos.inRangeTo(t, 2));
 
@@ -1040,4 +1049,4 @@ function seekRepair(creep) {
 }
 
 module.exports = { safeApproach, parkAtHome, workTiles, kiteRoom, workerDanger, unsafeFor, stepOut, moveStats, terrainCosts, threatsAround, escape,
-    noteHop, hopWait, stepInward, roomsAhead, routeAhead, HOP_WAIT, HOP_MAX, avoidReach, routeAround, guardRepairs, safeWorkTile, unsafeToEnter, armedThreats, markDanger, fight, act, flee, avoidDanger, regroup, startRegroup, incomingDamage, crippled, healerNear, stranded, repaired, seekRepair };
+    noteHop, hopWait, stepInward, roomsAhead, routeAhead, HOP_WAIT, HOP_BLIND, HOP_MAX, avoidReach, routeAround, guardRepairs, safeWorkTile, unsafeToEnter, armedThreats, markDanger, fight, act, flee, avoidDanger, regroup, startRegroup, incomingDamage, crippled, healerNear, stranded, repaired, seekRepair };

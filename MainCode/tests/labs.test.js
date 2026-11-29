@@ -81,7 +81,7 @@ test('lab reactions follow the plan; terminal logistics request its reagents and
     assert.deepEqual(plain(g.Memory.mineralNeed[R('CATALYST')]), [], 'previous reaction\'s reagent no longer requested');
 });
 
-test('combat boosts first, lowest stock first; upgrade and repair wait; spare rooms build combat boosts past target', () => {
+test('boosts in priority order; repair no longer waits, upgrade does; spare rooms build boosts past target', () => {
     // Shard2-like: heal well below target, the other combat boosts above it, repair/upgrade nearly empty.
     const names = Array.from({ length: 12 }, (_, i) => 'R' + i);
     const stores = {};
@@ -90,21 +90,23 @@ test('combat boosts first, lowest stock first; upgrade and repair wait; spare ro
     const { g, labs } = world(stores);
     const n = names.length;
     const set = (res, ratio) => { g.Game.rooms.R0.terminal.store[res] = Math.floor(labs.TARGET_PER_ROOM[res] * n * ratio); };
-    for (const res of labs.COMBAT) set(res, 1.6);
+    for (const res of labs.COMBAT) if (res !== R('CATALYZED_LEMERGIUM_ACID')) set(res, 1.6);
     set(R('CATALYZED_LEMERGIUM_ALKALIDE'), 0.3);   // heal
     set(R('CATALYZED_ZYNTHIUM_ALKALIDE'), 1.2);    // move: above target, lowest of the rest
     set(R('GHODIUM'), 2);
     const jobs = Object.values(plain(labs.plan()));
     const count = p => jobs.filter(j => j.p === R(p)).length;
     assert.equal(count('CATALYZED_LEMERGIUM_ALKALIDE'), 3, 'heal takes the most rooms allowed (12 lab rooms / 4)');
-    assert.equal(count('CATALYZED_LEMERGIUM_ACID') + count('CATALYZED_GHODIUM_ACID'), 0, 'no repair/upgrade while heal is short');
+    assert.ok(count('CATALYZED_LEMERGIUM_ACID') >= 1, 'repair is ahead of attack and short: made alongside heal');
+    assert.equal(count('CATALYZED_GHODIUM_ACID'), 0, 'no upgrade while a boost ahead of it is short');
     assert.ok(count('CATALYZED_ZYNTHIUM_ALKALIDE') >= 1, 'spare rooms build the next-lowest combat boost: ' + JSON.stringify(jobs.map(j => j.p)));
 
-    // Heal stocked: repair and upgrade are made now.
+    // Heal and repair stocked: upgrade is made now.
     set(R('CATALYZED_LEMERGIUM_ALKALIDE'), 1.6);
+    set(R('CATALYZED_LEMERGIUM_ACID'), 1.6);
     g.Game.time = labs.MIN_RUN + 100;   // past the minimum run
     const after = Object.values(plain(labs.plan()));
-    assert.ok(after.some(j => j.p === R('CATALYZED_LEMERGIUM_ACID')) && after.some(j => j.p === R('CATALYZED_GHODIUM_ACID')),
+    assert.ok(after.some(j => j.p === R('CATALYZED_GHODIUM_ACID')),
         JSON.stringify(after.map(j => j.p)));
 });
 
@@ -190,4 +192,35 @@ test('a reaction runs its minimum time before demand can take the room away', ()
     assert.equal(plain(labs.plan()).A && plain(labs.plan()).A.p, R('HYDROXIDE'), 'still young: kept');
     g.Game.time = labs.MIN_RUN + 100;
     assert.equal(plain(labs.plan()).A, undefined, 'its time run: released');
+});
+
+test('shardX keeps double the T3 boost target (not ghodium) and makes nothing for sale', () => {
+    const { g, labs } = world({ A: {}, B: {} });
+    const normal = plain(labs.targets(2));
+    g.Game.shard.name = 'shardX';
+    const war = plain(labs.targets(2));
+    for (const res in normal) {
+        assert.equal(war[res], res === R('GHODIUM') ? normal[res] : 2 * normal[res], res);
+    }
+    assert.equal(war[R('CATALYZED_UTRIUM_ACID')], 40000, '10,000 per lab room, doubled');
+    assert.deepEqual(plain(labs.profitList({}, {}, war)), []);
+    g.Memory.settings = { t3StockFactor: 3 };
+    assert.equal(labs.targets(1)[R('CATALYZED_KEANIUM_ALKALIDE')], 30000, 'Memory.settings.t3StockFactor overrides it');
+});
+
+test('production order: ranged, move, heal, tough, dismantle, repair, attack, then upgrade once all of those are stocked', () => {
+    const { labs } = world({ A: {} });
+    const T3 = ['CATALYZED_KEANIUM_ALKALIDE', 'CATALYZED_ZYNTHIUM_ALKALIDE', 'CATALYZED_LEMERGIUM_ALKALIDE', 'CATALYZED_GHODIUM_ALKALIDE',
+        'CATALYZED_ZYNTHIUM_ACID', 'CATALYZED_LEMERGIUM_ACID', 'CATALYZED_UTRIUM_ACID', 'CATALYZED_GHODIUM_ACID'].map(R);
+    assert.deepEqual(plain(labs.PRIORITY), T3);
+    const stock = { [R('CATALYST')]: 1e6 };
+    for (const p of T3) stock[labs.recipeOf(p).find(x => x !== R('CATALYST'))] = 1e6;   // each one's T2 on hand
+    const goal = {};
+    for (const p of T3) goal[p] = 1e7;   // everything short; attack nearly empty, ranged nearly full
+    stock[R('CATALYZED_UTRIUM_ACID')] = 0;
+    stock[R('CATALYZED_KEANIUM_ALKALIDE')] = 9e6;
+    const order = plain(labs.candidates(stock, goal, false).list).map(c => c.p).filter(p => T3.includes(p));
+    assert.deepEqual(order, T3.slice(0, 7), 'fixed order whatever the stock; upgrade waits');
+    for (const p of T3.slice(0, 7)) stock[p] = 2e7;
+    assert.deepEqual(plain(labs.candidates(stock, goal, false).list).map(c => c.p).filter(p => T3.includes(p)), [T3[7]]);
 });

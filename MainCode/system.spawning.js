@@ -203,13 +203,14 @@ function processSpecialSpawnCommands(spawn, thisRoom, energyIndex, spawnRoleCach
         return;
     }
 
-    // A harasser for a remote another player took from this room (system.harass): one at a time, rarely.
+    // A harasser for a remote another player took from this room or holds where it would mine
+    // (system.harass): one at a time, rarely; and the reserver that takes the room over once it can.
     const harass = require('system.harass');
     const ho = harass.spawnOrder(roomName);
     if (ho && !isSpawnBusy(spawn) && spawn.spawnCreep(ho.body, ho.name, { memory: ho.memory }) === OK) {
-        harass.spawned(ho.room);
+        harass.spawned(ho.room, ho.kind);
         global.setSpawnBusy(spawn);
-        console.log('[harass] ' + roomName + ': harasser for ' + ho.room);
+        console.log('[harass] ' + roomName + ': ' + ho.kind + ' for ' + ho.room);
         return;
     }
 

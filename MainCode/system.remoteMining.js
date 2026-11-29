@@ -15,6 +15,8 @@
 //         more; flags this system placed before are removed and their creeps moved to their node.
 //         Hand-placed FarMining/FarGuard flags still work as before, and their sources are left
 //         to them.
+//         A room another player reserves (off the whitelist) whose sources would make the plan is
+//         contested instead: system.harass sends the home's harassers and a reserver to take it over.
 // Safety: player attacks register strikes per room (Memory.remoteStatus). A struck room
 //         stops spawning for an escalating back-off, and only resumes after it has been
 //         seen clear (observer, passing creep, or scout) once the back-off has passed.
@@ -341,14 +343,28 @@ function muleCapacity(energyCapacity) {
     return pairs * CARRY_CAPACITY;
 }
 
-function eligibleRoom(roomName, intel, homeName) {
+// Reserved by another player (not us, not the Invaders), from the room's intel.
+function playerReserved(intel) {
+    return !!(intel && intel.r && intel.r !== ME && intel.r !== 'Invader');
+}
+
+// A room another player reserves that we would push them out of (system.harass): anyone off the
+// whitelist. Whitelisted players' remotes are left to them.
+function contestable(intel) {
+    return playerReserved(intel) && !require('system.harass').white(intel.r);
+}
+
+// contesting: a player reservation we would contest doesn't rule the room out (planHome sorts it out).
+function eligibleRoom(roomName, intel, homeName, contesting) {
     if (!intel || !intel.c || !intel.s.length) return false;
     if (intel.o) return false;                                   // owned by anyone (us included: that's a home)
-    if (intel.r && intel.r !== ME && intel.r !== 'Invader') return false; // reserved by a player
+    if (playerReserved(intel) && !(contesting && contestable(intel))) return false; // reserved by a player
     if (intel.k || intel.tw) return false;                       // keeper rooms and towers need other roles
     if (Memory.blockedRooms && Memory.blockedRooms.indexOf(roomName) !== -1) return false;
+    // Struck out: not mined until the strikes decay. A contested room stays contested whatever its
+    // strikes: its harassers only come less often the more they are beaten (system.harass.harassGap).
     const st = status(roomName);
-    if (st && st.strikes >= MAX_STRIKES) return false;
+    if (st && st.strikes >= MAX_STRIKES && !(contesting && playerReserved(intel))) return false;
     return require('room.status').accessible(homeName, roomName);
 }
 
@@ -413,7 +429,8 @@ function planHome(home) {
     let complete = true;
     const list = [];
     for (const roomName of nearbyRooms(home.name)) {
-        if (!eligibleRoom(roomName, intel[roomName], home.name)) continue;
+        if (!eligibleRoom(roomName, intel[roomName], home.name, true)) continue;
+        const contested = playerReserved(intel[roomName]);
         for (const [id, x, y] of intel[roomName].s) {
             if (taken.has(id) || taken.has(flagKey(roomName, x, y))) continue;
             let cached = trips[id];
@@ -428,13 +445,22 @@ function planHome(home) {
             }
             const trip = cached.trip === null ? undefined : cached.trip;
             if (trip === undefined || !worthMining(home.energyCapacityAvailable, trip, intel[roomName].s.length, !!intel[roomName].b)) continue;
-            list.push({ r: roomName, id, x, y, trip });
+            list.push(contested ? { r: roomName, id, x, y, trip, contested: 1 } : { r: roomName, id, x, y, trip });
         }
     }
     // Nearest first; ties broken by room then id so plans (and flag slots) stay stable.
     list.sort((a, b) => a.trip - b.trip || (a.r < b.r ? -1 : a.r > b.r ? 1 : 0) || (a.id < b.id ? -1 : 1));
+    // Rooms another player (off the whitelist) reserves whose sources would make the plan's slots, had
+    // they been free: contested. They are no nodes (their reservation stops harvesting and reserving);
+    // the home harasses them and wears the reservation off (system.harass), and once free they plan as
+    // any other room. They never take a slot from a source we can mine now.
+    const harass = require('system.harass');
+    for (const entry of list.slice(0, SLOTS.length)) {
+        if (entry.contested) harass.contest(entry.r, home.name, intel[entry.r].r, intel[entry.r].t);
+    }
+    const free = list.filter(e => !e.contested);
     // Unfinished (search cap hit): keep what we have and continue on a later tick.
-    plans[home.name] = { t: complete ? Game.time : Game.time - PLAN_INTERVAL + 5, list: list.slice(0, SLOTS.length) };
+    plans[home.name] = { t: complete ? Game.time : Game.time - PLAN_INTERVAL + 5, list: free.slice(0, SLOTS.length) };
 }
 
 // Flags this system used to place are retired: their creeps carry the node instead (so none is
@@ -592,5 +618,5 @@ function run() {
 module.exports = { routeLength, SCOUT_ROUTE_MAX, expireStrikes, clearQuietAttacks,
     run, recordIntel, noteIncident, isDisabled, workable, reachable, cutOff, needsProbe, needsScout, scoutTargets, observeRequest,
     planHome, applyPlan, roundTrip, muleCapacity, inspectRoom, tripFor, SOURCE_RATE, nodes, target, nodeRef, guardRef, rescoutAge,
-    haul, haulFor, netGain, worthMining,
+    haul, haulFor, netGain, worthMining, replanNear, contestable,
 };

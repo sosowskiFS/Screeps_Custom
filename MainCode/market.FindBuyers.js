@@ -165,6 +165,8 @@ var market_buyers = {
             // Selling to other players' buy orders (not in the Seasonal World: no market there).
             if (!hasSent && TerminalEnergy >= sellEnergyCap && (Game.time % 1000 === 0 || panicSell) && require('runtime.world').market()) {
                 for (const mineral of sellMinerals) {
+                    // Held on this shard (runtime.world.holdMinerals: shardX): never sold.
+                    if (!require('runtime.world').maySell(mineral)) continue;
                     if (!noStoreMinerals.includes(mineral) && Memory.mineralTotals[mineral] < 75000) {
                         continue; // Not a lot stockpiled, skip the sell
                     }

@@ -197,3 +197,39 @@ test('CPU unlocks are not bought below the floor', () => {
     m.buyCpuUnlocks();
     assert.deepEqual(plain(calls), []);
 });
+
+test('shardX holds its minerals: no compound listed, its mineral sell orders cancelled; trade goods still sold; other shards unchanged', () => {
+    const { ours, orders } = XUH2O_BOOK('RESOURCE_CATALYZED_UTRIUM_ACID');
+    const silicon = sell('si', 10, 500, 'silicon');
+    const mine = Object.fromEntries(ours.map(o => [o.id, o]));
+    mine.si = silicon;
+    const env = market({ orders: [...orders, silicon], mine, credits: 6000000 });
+    for (const o of ours) env.g.Game.rooms[o.roomName = 'E1N1'] = { name: 'E1N1' };
+    env.g.Game.shard.name = 'shardX';
+    env.m.sellCompounds();
+    const calls = plain(env.calls);
+    assert.deepEqual(calls.filter(c => c[0] === 'cancel').map(c => c[1]).sort(), ours.map(o => o.id).sort(), 'every T3 order taken down, not the silicon');
+    assert.ok(!calls.some(c => c[0] === 'create' || c[0] === 'price'), 'nothing listed or repriced');
+    // Another shard: sold as before.
+    const other = market({ orders, mine: Object.fromEntries(ours.map(o => [o.id, o])), credits: 6000000 });
+    other.g.Game.shard.name = 'shard2';
+    other.m.sellCompounds();
+    assert.ok(!plain(other.calls).some(c => c[0] === 'cancel'));
+    assert.ok(plain(other.calls).some(c => c[0] === 'price'));
+});
+
+test('what counts as a held mineral: base minerals, compounds and goods made straight from them; not energy, power or deposit goods', () => {
+    const h = harness(), g = h.context;
+    g.COMMODITIES = { utrium_bar: { components: { [g.RESOURCE_UTRIUM || 'RESOURCE_UTRIUM']: 500, energy: 200 } }, wire: { level: 0, components: { silicon: 100, utrium_bar: 40 } } };
+    g.Game.market.deal = () => g.OK;
+    const world = h.load('runtime.world');
+    g.Game.shard.name = 'shardX';
+    for (const res of ['RESOURCE_UTRIUM', 'RESOURCE_HYDROXIDE', 'RESOURCE_CATALYZED_UTRIUM_ACID', 'RESOURCE_CATALYST', 'utrium_bar']) {
+        assert.equal(world.maySell(res), false, res);
+    }
+    for (const res of ['energy', 'power', 'silicon', 'wire', 'pixel']) assert.equal(world.maySell(res), true, res);
+    g.Game.shard.name = 'shard2';
+    assert.equal(world.maySell('RESOURCE_UTRIUM'), true, 'other shards sell as before');
+    g.Memory.settings = { holdMinerals: true };
+    assert.equal(world.maySell('RESOURCE_UTRIUM'), false, 'Memory.settings.holdMinerals forces it');
+});

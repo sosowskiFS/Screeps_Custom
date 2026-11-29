@@ -1,23 +1,42 @@
-// system.harass — raise what another player pays to keep a remote they took from us.
+// system.harass — push other players off remotes we want: ones they took from us, and ones they hold
+// that we would mine.
 //
-// A remote one of our homes was mining (in its plan, or under one of its hand-placed FarMining flags)
-// that another player reserves, or mines under armed cover, is recorded as lost: Memory.remoteLost[room]
+// Lost: a remote one of our homes was mining (in its plan, or under one of its hand-placed FarMining
+// flags) that another player reserves, or mines under armed cover, is recorded in Memory.remoteLost[room]
 // = { h: home, by: player, res: 1 while they reserve it, t: last seen so, n: next harasser not before }.
-// It is forgotten once the room is seen free of them, or claimed outright (a harasser would only feed
-// towers there), or after LOST_TTL unseen.
+// Contested: a room the remote planner (system.remoteMining.planHome) would mine for a home but another
+// player reserves (anyone off the whitelist) is recorded the same way, with c: 1 and p: last confirmed by
+// the planner. A contest the planner stops confirming (the room struck out, the home no longer wants
+// remotes, the reserver whitelisted) goes after CONTEST_TTL.
+// Either is forgotten once the room is seen free of them (it is planned again at once), or claimed
+// outright (a harasser would only feed towers there), or after LOST_TTL unseen.
 //
-// That home, and only for its lost rooms, sends one cheap harasser (creep.harasser) at a time, and the
-// next one only HARASS_GAP after that one was ordered: a few hundred energy every few thousand ticks
+// That home, and only for its rooms, sends one cheap harasser (creep.harasser) at a time, and the
+// next one only HARASS_GAP after that one was ordered (longer, up to 3x, the more often ours are beaten
+// there: harassGap; never stopped): a few hundred energy every few thousand ticks
 // against their reserver, miners, haulers and the guards they need to keep it. No CLAIM part (it would
 // cut its life to 600 ticks). On every shard, shardX included; never while the CPU governor sheds harassers
 // (runtime.cpuGovernor 'harasser'), the home is missing an essential creep, or is under attack.
+// Taking it over: with a harasser of ours there, no armed hostile or reserver of theirs in sight and
+// their reservation short enough for one reserver to wear off (attackController, a tick per CLAIM part per
+// tick, on top of its own decay), the home sends one reserver (farClaimer). Once the reservation is gone
+// it reserves the room for us, and the planner mines it.
 // Observers no longer send harassers at any room they see reserved.
 const LOST_TTL = 100000;
 const HARASS_GAP = 1500;
+const MAX_GAP_FACTOR = 3;     // beaten again and again: a harasser every 4,500 ticks still (harassGap)
+const CONTEST_TTL = 5000;     // 2.5 plans (system.remoteMining PLAN_INTERVAL) without the planner confirming
+const RESERVER_GAP = 600;     // after a reserver is ordered, the next not before (a CLAIM creep lives 600)
+const RESERVER_WORK = 400;    // ticks it works the controller, the trip taken off
+const RESERVER_PAIRS = 8;     // CLAIM/MOVE pairs at most, as spawn.BuildFarCreeps' reservers
 const WHITE = () => new Set(['Montblanc', 'Invader', 'Source Keeper'].concat(Memory.whiteList || []));
 
 function lost() {
     return Memory.remoteLost || (Memory.remoteLost = {});
+}
+
+function white(name) {
+    return WHITE().has(name);
 }
 
 // The home mining this room: a plan node, a hand-placed FarMining flag named after the home, or the
@@ -36,21 +55,52 @@ function minerHome(roomName) {
     return known ? known.h : undefined;
 }
 
-// A visible room we mine (or lost): record it lost, or forget it. Called with the remote-mining checks.
+function staleContest(entry) {
+    return !!entry.c && Game.time - (entry.p || 0) >= CONTEST_TTL;
+}
+
+// The planner wants this room for homeName, but `by` reserves it (seen: the intel's tick). A room
+// another home already holds a fresh record for stays that home's.
+function contest(roomName, homeName, by, seen) {
+    const all = lost();
+    let entry = all[roomName];
+    if (entry && entry.h !== homeName) {
+        if (!staleContest(entry)) return;
+        entry = undefined;
+    }
+    if (!entry) entry = all[roomName] = { h: homeName, n: 0, c: 1 };
+    entry.p = Game.time;
+    entry.by = by;
+    entry.res = 1;
+    entry.t = Math.max(entry.t || 0, seen || 0);
+}
+
+// Free of them now: planned again on the homes' next turn, with fresh intel.
+function freed(room) {
+    const remoteMining = require('system.remoteMining');
+    remoteMining.recordIntel(room);
+    remoteMining.replanNear(room.name);
+}
+
+// A visible room we mine (or lost, or contest): record it lost, or forget it. Called with the
+// remote-mining checks.
 function observe(room) {
     const all = lost();
     const c = room.controller;
-    const white = WHITE();
+    const whiteSet = WHITE();
     if (c && c.owner && !c.my) {
         delete all[room.name];   // claimed: their towers, not a remote any more
         return;
     }
-    const reservedBy = c && c.reservation && !white.has(c.reservation.username) ? c.reservation.username : undefined;
-    const players = room.find(FIND_HOSTILE_CREEPS).filter(h => h.owner && !white.has(h.owner.username));
+    const reservedBy = c && c.reservation && !whiteSet.has(c.reservation.username) ? c.reservation.username : undefined;
+    const players = room.find(FIND_HOSTILE_CREEPS).filter(h => h.owner && !whiteSet.has(h.owner.username));
     const working = players.find(h => h.body.some(p => p.type === WORK || p.type === CLAIM || p.type === CARRY));
     const by = reservedBy || (working && working.owner.username);
     if (!by) {
-        delete all[room.name];
+        if (all[room.name]) {
+            delete all[room.name];
+            freed(room);
+        }
         return;
     }
     const home = minerHome(room.name);
@@ -58,12 +108,16 @@ function observe(room) {
     const entry = all[room.name] || (all[room.name] = { h: home, n: 0 });
     entry.by = by;
     entry.t = Game.time;
-    if (reservedBy) entry.res = 1; else delete entry.res;
+    if (reservedBy) entry.res = 1;
+    else if (entry.res) {
+        delete entry.res;
+        freed(room);   // their reservation is gone (their creeps may linger): ours to reserve and mine
+    }
 }
 
 function expire() {
     const all = lost();
-    for (const room in all) if (Game.time - all[room].t > LOST_TTL) delete all[room];
+    for (const room in all) if (Game.time - all[room].t > LOST_TTL || staleContest(all[room])) delete all[room];
 }
 
 // The harasser's body: 3 RANGED_ATTACK and a HEAL, a MOVE each (900): full speed off road, shooting from
@@ -81,7 +135,43 @@ function body(energyCapacity) {
     return null;
 }
 
-// Spawning hook (system.spawning): { body, name, memory } for this home, or null.
+// The reserver that takes a room over: CLAIM/MOVE pairs, as many as the home affords (up to 8). Null
+// below one pair.
+function reserverBody(energyCapacity) {
+    const pairs = Math.min(RESERVER_PAIRS, Math.floor(energyCapacity / (BODYPART_COST[CLAIM] + BODYPART_COST[MOVE])));
+    if (pairs < 1) return null;
+    const out = [];
+    for (let i = 0; i < pairs; i++) out.push(CLAIM);
+    for (let i = 0; i < pairs; i++) out.push(MOVE);
+    return out;
+}
+
+const live = (creep, types) => creep.body.some(p => types.includes(p.type) && p.hits > 0);
+
+// A reserver for this room now? Our harasser is there, nothing of theirs that fights or reserves is in
+// sight, and one reserver can wear the rest of their reservation off. Otherwise the harassers keep
+// their reservers off and the reservation runs down on its own.
+function reserverOrder(home, roomName, entry) {
+    if (!entry.res || Game.time < (entry.rn || 0)) return null;
+    const room = Game.rooms[roomName];
+    const c = room && room.controller;
+    if (!c || !c.reservation || white(c.reservation.username)) return null;
+    if (require('system.remoteMining').isDisabled(roomName)) return null;   // its reserver would wait at home
+    const parts = reserverBody(home.energyCapacityAvailable);
+    if (!parts) return null;
+    const claims = parts.filter(p => p === CLAIM).length;
+    if (c.reservation.ticksToEnd > (claims + 1) * RESERVER_WORK) return null;
+    const whiteSet = WHITE();
+    const theirs = room.find(FIND_HOSTILE_CREEPS).filter(h => h.owner && !whiteSet.has(h.owner.username));
+    if (theirs.some(h => live(h, [ATTACK, RANGED_ATTACK, CLAIM]))) return null;
+    const ours = Object.values(Game.creeps).filter(cr => cr.memory.destination === roomName);
+    if (!ours.some(cr => /^harasser/.test(cr.memory.priority || '') && cr.room && cr.room.name === roomName)) return null;
+    if (ours.some(cr => /^farClaimer/.test(cr.memory.priority || ''))) return null;
+    return { kind: 'reserver', body: parts, room: roomName, name: 'reserver',
+        memory: { priority: 'farClaimer', destination: roomName, homeRoom: home.name, deathWarn: parts.length * 5 } };
+}
+
+// Spawning hook (system.spawning): { kind, body, room, name, memory } for this home, or null.
 function spawnOrder(homeName) {
     if (Game.time % 100 === 0) expire();
     const governor = require('runtime.cpuGovernor');
@@ -90,22 +180,42 @@ function spawnOrder(homeName) {
     if (!home || !require('spawn.essentials').ok(home)) return null;
     if ((Memory.roomsUnderAttack || []).includes(homeName)) return null;
     const all = lost();
-    for (const room of Object.keys(all)) {
+    const rooms = Object.keys(all).filter(room => all[room].h === homeName && !staleContest(all[room]));
+    for (const room of rooms) {
+        if (!governor.allows('remoteSpawning') || !require('system.reachability').reachable(homeName, room)) continue;
+        const order = reserverOrder(home, room, all[room]);
+        if (order) return order;
+    }
+    for (const room of rooms) {
         const entry = all[room];
-        if (entry.h !== homeName || Game.time < (entry.n || 0)) continue;
+        if (Game.time < (entry.n || 0)) continue;
         if (Object.values(Game.creeps).some(c => /^harasser/.test(c.memory.priority || '') && c.memory.destination === room)) continue;
         if (!require('system.reachability').reachable(homeName, room)) continue;
         const parts = body(home.energyCapacityAvailable);
         if (!parts) continue;
-        return { body: parts, room, name: 'harasser', memory: { priority: 'harasser', destination: room, homeRoom: homeName, deathWarn: parts.length * 3 } };
+        return { kind: 'harasser', body: parts, room, name: 'harasser', memory: { priority: 'harasser', destination: room, homeRoom: homeName, deathWarn: parts.length * 3 } };
     }
     return null;
 }
 
-// The order went through: the next harasser for that room not before HARASS_GAP.
-function spawned(room) {
-    const entry = lost()[room];
-    if (entry) entry.n = Game.time + HARASS_GAP;
+// Ticks to the next harasser for a room. HARASS_GAP while ours hold their own there; each time they are
+// beaten (a strike: player fighters there and ours not clearly winning, system.remoteMining) it grows by
+// HARASS_GAP, up to MAX_GAP_FACTOR times: a harasser every 4,500 ticks however often they lose. Never
+// stopped: their miners are never left to harvest in peace. Strikes decay after 30,000 quiet ticks.
+function harassGap(room) {
+    const st = Memory.remoteStatus && Memory.remoteStatus[room];
+    const strikes = st ? st.strikes || 0 : 0;
+    return HARASS_GAP * Math.min(MAX_GAP_FACTOR, Math.max(1, strikes));
 }
 
-module.exports = { spawned, observe, spawnOrder, body, minerHome, expire, LOST_TTL, HARASS_GAP };
+// The order went through: the next harasser for that room not before harassGap (the next reserver
+// not before RESERVER_GAP).
+function spawned(room, kind) {
+    const entry = lost()[room];
+    if (!entry) return;
+    if (kind === 'reserver') entry.rn = Game.time + RESERVER_GAP;
+    else entry.n = Game.time + harassGap(room);
+}
+
+module.exports = { spawned, observe, contest, white, spawnOrder, body, reserverBody, reserverOrder, minerHome, expire,
+    harassGap, LOST_TTL, HARASS_GAP, MAX_GAP_FACTOR, CONTEST_TTL, RESERVER_GAP };

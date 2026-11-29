@@ -272,8 +272,13 @@ function sellPixels() {
     }
 }
 
-// Surplus T3 compounds above the planner's keep level, listed from the room holding the most.
+// Surplus T3 compounds above the planner's keep level, listed from the room holding the most. A shard
+// holding its minerals (runtime.world.holdMinerals: shardX) lists none, and takes down what it had listed.
 function sellCompounds() {
+    if (require('runtime.world').holdMinerals()) {
+        withdrawMineralOrders();
+        return;
+    }
     const stock = labPlanner.empireStock();
     const budget = raiseBudget();
     for (const resource of labPlanner.sellable()) {
@@ -324,6 +329,20 @@ function sellCompounds() {
     }
 }
 
+// Our sell orders for minerals on this shard (runtime.world.mineralMaterial), cancelled: what is left
+// in them stays in the terminal.
+function withdrawMineralOrders() {
+    const world = require('runtime.world');
+    let cancelled = 0;
+    for (const id in Game.market.orders) {
+        const order = Game.market.orders[id];
+        if (order.type !== ORDER_SELL || !world.mineralMaterial(order.resourceType)) continue;
+        if (order.roomName && !Game.rooms[order.roomName]) continue;   // another shard's room
+        if (Game.market.cancelOrder(id) === OK) cancelled++;
+    }
+    return cancelled;
+}
+
 // Trade goods (system.mineralBudget.tradeGood: silicon, metal, biomass, mist and their commodity
 // chain) and ops are used by nothing here: sold first chance, every market run. Each room sells
 // what its terminal holds into the best buy order still paying at least TRADE_FLOOR of the recent
@@ -346,6 +365,7 @@ function sellTradeGoods() {
             // Ops only above the operator's bank (system.mineralBudget.spareOps).
             const amount = resource === RESOURCE_OPS ? Math.min(t.store[resource] || 0, budget.spareOps(room)) : t.store[resource] || 0;
             if (amount < TRADE_MIN || !(budget.tradeGood(resource) || resource === RESOURCE_OPS)) continue;
+            if (!world.maySell(resource)) continue;   // a mineral held on this shard
             const ref = referencePrice(resource);
             const floor = ref ? ref * TRADE_FLOOR : 0;
             const bids = competitors(resource, ORDER_BUY, 1).filter(o => o.price >= floor && o.price > 0)
@@ -405,4 +425,4 @@ function handleCPUUnlocking() {
     }
 }
 
-module.exports = { SPEND_FLOOR, recoverCredits, referencePrice, sellTradeGoods, MARKET_SHARD,managesIntershard, isIntershard, cleanupOrders, handleMarketOperations, handleCPUUnlocking, sellPrice, competitiveLevel, reprice, buyCpuUnlocks, sellPixels, sellCompounds, referencePrice, competitors };
+module.exports = { withdrawMineralOrders, SPEND_FLOOR, recoverCredits, referencePrice, sellTradeGoods, MARKET_SHARD,managesIntershard, isIntershard, cleanupOrders, handleMarketOperations, handleCPUUnlocking, sellPrice, competitiveLevel, reprice, buyCpuUnlocks, sellPixels, sellCompounds, referencePrice, competitors };

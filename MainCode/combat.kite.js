@@ -135,17 +135,21 @@ function plan(room, creep, hitAt) {
         if (!pick || score > pick.score || (score === pick.score && inHand > pick.hitIn)) pick = { dx, dy, hitIn: inHand, score };
     }
     if (pick) return { dx: pick.dx, dy: pick.dy, hitIn: pick.hitIn, score: pick.score, safe: true };
-    // Nowhere safe this tick: the step on the quickest way to firm ground (escapeCost: off swamp, or to a
-    // tile it can stand on safely), a tick in reach on the way counting double. Chased by something as
-    // fast as it, it cannot get clear, but on firm ground it keeps moving every tick, and every step it
-    // takes into a swamp holds it there for its chaser. It used to take the step hittable latest, whatever
-    // the ground: shard2 E38N35's harasser waded north-west through the swamp at 33,43, five ticks a step,
-    // and was shot down by a ranger keeping pace with it.
+    // Nowhere safe this tick: the step on the quickest way out of their reach (escapeCost: a tile it can
+    // stand on safely, or a safe exit, over the border the tick it steps on it), a tick in reach on the way
+    // counting double. Chased by something as fast as it and already in reach, it never gets clear on this
+    // side: the border is the way out, and the hop costs its chaser the crossing. Only with neither in
+    // HORIZON, the quickest way to firm ground: on firm ground it keeps moving every tick, and every step it
+    // takes into a swamp holds it there for its chaser (shard2 E38N35's harasser waded north-west through
+    // the swamp at 33,43, five ticks a step, and was shot down by a ranger keeping pace with it).
+    // Firm ground used to end the search, and on plain ground every next tile is firm: shardX E18N44's
+    // harasser, in reach of a 5 RANGED_ATTACK guardian, ran along the north edge away from the safe
+    // E19N44 border two tiles off, and was shot to death going back and forth at 44,1 and 45,1.
     for (const u of unsafe) {
         const e = escapeCost(room, creep, hitAt, start, u.n, startWait);
-        if (!fallback || e.cost < fallback.cost || (e.cost === fallback.cost && hitAt[u.n] - startWait > fallback.slack)) {
-            fallback = { dx: u.dx, dy: u.dy, cost: e.cost, slack: hitAt[u.n] - startWait };
-        }
+        const better = !fallback || (e.out && !fallback.out) ||
+            (!!e.out === !!fallback.out && (e.cost < fallback.cost || (e.cost === fallback.cost && hitAt[u.n] - startWait > fallback.slack)));
+        if (better) fallback = { dx: u.dx, dy: u.dy, cost: e.cost, out: !!e.out, slack: hitAt[u.n] - startWait };
     }
     return fallback ? { dx: fallback.dx, dy: fallback.dy, hitIn: fallback.slack, score: 0, safe: false } : null;
 }
@@ -156,9 +160,11 @@ function hitTicks(room, creep, hitAt, k, arrive) {
     const leave = arrive + waitOn(room.cost[k], creep.weight, creep.power);
     return Math.max(0, leave - Math.max(arrive, hitAt[k]));
 }
-// From tile 'from' (arriving at 'arrive'): the cheapest way to firm ground (a tile off swamp, past 'from'),
-// a tile it can stand on safely, or a safe exit: { cost, hits, time }, cost = time + ESCAPE_HIT a tick
-// in reach. The hits count the hostiles where they are; they follow, so time matters as much.
+// From tile 'from' (arriving at 'arrive'): the cheapest way out of their reach, to a tile it can stand on
+// safely or onto a safe exit (gone over the border the tick it gets there: no tick in reach on it),
+// { cost, hits, time, out: true }, cost = time + ESCAPE_HIT a tick in reach. None within HORIZON: the
+// cheapest way to firm ground (a tile off swamp, past 'from'), out false. The hits count the hostiles
+// where they are; they follow, so time matters as much.
 const ESCAPE_HIT = 1;            // a tick in reach costs this on top of the tick itself
 function escapeCost(room, creep, hitAt, start, from, arrive) {
     const best = new Int32Array(2500).fill(0x7fffffff);
@@ -187,14 +193,16 @@ function escapeCost(room, creep, hitAt, start, from, arrive) {
         }
         return top;
     };
-    const h0 = hitTicks(room, creep, hitAt, from, arrive);
+    const isExit = k => !!(room.exits && room.exits.has(k));
+    const h0 = isExit(from) ? 0 : hitTicks(room, creep, hitAt, from, arrive);
     push(h0 * ESCAPE_HIT + arrive, from, arrive, h0);
     let frontier = { cost: Infinity, hits: Infinity, time: Infinity };
+    let firm = null;
     while (heap.length) {
         const [cost, k, t, hits] = pop();
         if (cost > best[k]) continue;
-        if (safeOn(room, creep, hitAt, k, t) || (k !== from && room.cost[k] < TERRAIN.swamp) ||
-            (room.exits && room.exits.has(k) && t < hitAt[k])) return { cost, hits, time: t };
+        if (isExit(k) || safeOn(room, creep, hitAt, k, t)) return { cost, hits, time: t, out: true };
+        if (!firm && k !== from && room.cost[k] < TERRAIN.swamp) firm = { cost, hits, time: t, out: false };
         if (cost < frontier.cost) frontier = { cost, hits, time: t };
         const next = t + waitOn(room.cost[k], creep.weight, creep.power);
         if (next > HORIZON) continue;
@@ -204,11 +212,11 @@ function escapeCost(room, creep, hitAt, start, from, arrive) {
             if (nx < 0 || ny < 0 || nx > 49 || ny > 49) continue;
             const n = nx * 50 + ny;
             if (n === start || !room.walk[n]) continue;
-            const nh = hits + hitTicks(room, creep, hitAt, n, next);
+            const nh = hits + (isExit(n) ? 0 : hitTicks(room, creep, hitAt, n, next));
             push(nh * ESCAPE_HIT + next, n, next, nh);
         }
     }
-    return frontier;
+    return firm || frontier;
 }
 
 // On this tile from arrive: off it before a hostile can hit it there (an exit: gone the tick after).

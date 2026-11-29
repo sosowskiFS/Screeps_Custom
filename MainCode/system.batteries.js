@@ -255,6 +255,6 @@ function report() {
     return lines.length - 1 + ' rooms';
 }
 
-module.exports = { mode, modeOf, runFactory, factoryEnergyCap, haulTask, stockCredit, receives, spare, awaitsBatteries, serve, report,
+module.exports = { usable, mode, modeOf, runFactory, factoryEnergyCap, haulTask, stockCredit, receives, spare, awaitsBatteries, serve, report,
     stock, liquid, BATTERY_ENERGY, BATTERY_TARGET, BATTERY_CAP, MAKE_ABOVE, MAKE_STOP, CRACK_STOP, RECEIVE_CAP,
     RECEIVE_MIN_LIQUID, DONOR_KEEP, BATCH, FACTORY_ENERGY };

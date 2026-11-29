@@ -142,3 +142,32 @@ test('nowhere safe in a swamp: it makes for the nearest firm ground, not deeper 
         assert.ok(firmNear && step.dy >= 0, 'ranger at ' + hx + ',' + hy + ': stepped to ' + nx + ',' + ny);
     }
 });
+
+// shardX E18N44's east side: open ground, the border into our E19N44 (no hostiles there) a safe exit.
+function eastExit() {
+    const r = room();
+    for (let y = 1; y < 49; y++) { const k = I(49, y); r.cost[k] = 2; r.walk[k] = 1; r.threatWalk[k] = 1; r.exits.add(k); }
+    return r;
+}
+// The harasser (3 RANGED_ATTACK, 4 MOVE, a HEAL) and Kalgen's guardian (5 RANGED_ATTACK, 5 HEAL, 10 MOVE): both a tick a plain step.
+const harasser = (x, y) => ({ x, y, weight: 4, power: 8, fatigue: 0 });
+const guardian = (x, y) => ({ x, y, reach: 3, weight: 10, power: 20 });
+test('in reach of a chaser as fast as it, nowhere safe this side: it makes for the safe border, not along the edge (shardX E18N44)', () => {
+    const r = eastExit();
+    for (const [[cx, cy], [gx, gy]] of [[[47, 9], [47, 12]], [[48, 8], [47, 10]], [[44, 4], [46, 6]], [[45, 1], [43, 3]]]) {
+        const at = kite.threatField(r, [guardian(gx, gy)]);
+        const step = kite.plan(r, harasser(cx, cy), at);
+        assert.ok(step && step.dx === 1, 'at ' + cx + ',' + cy + ' (guardian ' + gx + ',' + gy + '): east, got ' + JSON.stringify(step));
+    }
+    // One step from the edge: straight onto the exit.
+    const at = kite.threatField(r, [guardian(46, 10)]);
+    const step = kite.plan(r, harasser(48, 9), at);
+    assert.equal(48 + step.dx, 49);
+});
+
+test('no exit and nowhere safe on open ground: it still keeps moving away rather than standing', () => {
+    const r = room();
+    const at = kite.threatField(r, [guardian(25, 28)]);
+    const step = kite.plan(r, harasser(25, 25), at);
+    assert.ok(step && step.dy <= 0, JSON.stringify(step));
+});

@@ -6,8 +6,8 @@
 // keep their reaction while it is still useful, so labs are not flushed every check, and prefer
 // reactions whose inputs are already in their own terminal so less has to be shipped around.
 //
-// Combat boosts (attack, ranged, heal, dismantle, move, tough) come first, lowest stock relative to
-// its target first; upgrade and repair boosts are only made once every combat boost is stocked.
+// Boosts are made in PRIORITY order: ranged, move, heal, tough, dismantle, repair, attack, upgrade, then
+// ghodium; the upgrade boost only once every boost ahead of it is stocked.
 //
 // Every target met (or rooms left over once the shortages are covered): profit mode (profitList). Rooms
 // make what pays most per tick on this shard's market: its price less its inputs' (median of the
@@ -58,9 +58,26 @@ const TARGET_PER_ROOM = {
     [RESOURCE_CATALYZED_GHODIUM_ACID]: 4000,       // upgrade (after the combat boosts)
     [RESOURCE_GHODIUM]: 3000,                      // nukers
 };
-// Upgrade and repair boosts wait until every combat boost is at its target.
-const AFTER_COMBAT = new Set([RESOURCE_CATALYZED_LEMERGIUM_ACID, RESOURCE_CATALYZED_GHODIUM_ACID]);
-const COMBAT = new Set(Object.keys(TARGET_PER_ROOM).filter(res => res !== RESOURCE_GHODIUM && !AFTER_COMBAT.has(res)));
+// Production order (2026-11-29), most used and needed first: ranged, move, heal, tough, dismantle, repair,
+// attack, upgrade. Ghodium (nukers) comes after them all. A squad waiting for a boost still goes first.
+const PRIORITY = [
+    RESOURCE_CATALYZED_KEANIUM_ALKALIDE,   // ranged attack
+    RESOURCE_CATALYZED_ZYNTHIUM_ALKALIDE,  // move
+    RESOURCE_CATALYZED_LEMERGIUM_ALKALIDE, // heal
+    RESOURCE_CATALYZED_GHODIUM_ALKALIDE,   // tough
+    RESOURCE_CATALYZED_ZYNTHIUM_ACID,      // dismantle
+    RESOURCE_CATALYZED_LEMERGIUM_ACID,     // repair
+    RESOURCE_CATALYZED_UTRIUM_ACID,        // attack
+    RESOURCE_CATALYZED_GHODIUM_ACID,       // upgrade
+];
+function rank(res) {
+    const i = PRIORITY.indexOf(res);
+    return i < 0 ? PRIORITY.length : i;
+}
+// The upgrade boost waits until every boost ahead of it is at its target; COMBAT is those (the name
+// predates repair joining them).
+const AFTER_COMBAT = new Set([RESOURCE_CATALYZED_GHODIUM_ACID]);
+const COMBAT = new Set(PRIORITY.filter(res => !AFTER_COMBAT.has(res)));
 
 let recipes;
 // product -> [inputA, inputB], derived from the game's REACTIONS table.
@@ -136,10 +153,17 @@ function stockCached() {
     return stockCache.stock;
 }
 
+// Stock to keep per lab room for one resource: TARGET_PER_ROOM, the T3 boosts times the shard's
+// stockpile factor (runtime.world.t3StockFactor: double on shardX for the war there). Ghodium unchanged.
+function targetPerRoom(res) {
+    const base = TARGET_PER_ROOM[res] || 0;
+    return res === RESOURCE_GHODIUM ? base : base * require('runtime.world').t3StockFactor();
+}
+
 function targets(roomCount) {
     const out = {};
     const n = Math.max(1, roomCount);
-    for (const res in TARGET_PER_ROOM) out[res] = TARGET_PER_ROOM[res] * n;
+    for (const res in TARGET_PER_ROOM) out[res] = targetPerRoom(res) * n;
     const reserved = require('system.guardBoosts').empireNeed();
     for (const res in reserved) out[res] = (out[res] || 0) + reserved[res];
     return out;
@@ -180,11 +204,11 @@ function candidates(stock, goal, surplus, avail = stock) {
     }
 
     const guardNeed = require('system.guardBoosts').empireNeed();
-    // Boosts a squad is waiting for, then combat boosts, then the rest; lowest stock (relative to
-    // its target) first within each.
+    // Boosts a squad is waiting for, then PRIORITY order; lowest stock (relative to its target) first
+    // only among products outside it.
     const demands = Object.keys(goal)
         .map(res => ({ res, ratio: (stock[res] || 0) / goal[res], urgent: (guardNeed[res] || 0) > (stock[res] || 0), combat: COMBAT.has(res) }))
-        .sort((x, y) => Number(y.urgent) - Number(x.urgent) || Number(y.combat) - Number(x.combat) || x.ratio - y.ratio);
+        .sort((x, y) => Number(y.urgent) - Number(x.urgent) || rank(x.res) - rank(y.res) || x.ratio - y.ratio);
     const combatShort = demands.some(d => d.combat && d.ratio < 1);
     for (const { res, ratio } of demands) {
         if (ratio < 1 && !(combatShort && AFTER_COMBAT.has(res))) want(res, goal[res], 0);
@@ -209,7 +233,10 @@ function sellLine(resource, goal) {
 // Reactions worth running for sale, best profit per tick first: { p, a, b, rate, missing }. Empty with
 // no market.
 function profitList(stock, free, goal) {
-    if (!require('runtime.world').market()) return [];
+    // No market, or a shard holding its minerals (runtime.world.holdMinerals): nothing made for sale. Its
+    // spare labs make boosts past target instead (candidates' surplus mode), which it keeps.
+    const world = require('runtime.world');
+    if (!world.market() || world.holdMinerals()) return [];
     const history = require('system.mineralBuy').history;
     const price = res => history(res).avg || 0;
     const out = [];
@@ -415,4 +442,4 @@ function sellable() {
     return SELLABLE.concat(Object.keys(Memory.labForSale || {}).filter(res => !SELLABLE.includes(res)));
 }
 
-module.exports = { MIN_RUN, sellable, profitList, freeStock, sellLine, PROFIT_CAP, PROFIT_KEEP, DRY_TICKS, DRY_COOLDOWN, run, plan, jobFor, surplus, recipeOf, candidates, targets, empireStock, stockCached, labRooms, SELLABLE, TARGET_PER_ROOM, COMBAT, AFTER_COMBAT };
+module.exports = { PRIORITY, targetPerRoom, MIN_RUN, sellable, profitList, freeStock, sellLine, PROFIT_CAP, PROFIT_KEEP, DRY_TICKS, DRY_COOLDOWN, run, plan, jobFor, surplus, recipeOf, candidates, targets, empireStock, stockCached, labRooms, SELLABLE, TARGET_PER_ROOM, COMBAT, AFTER_COMBAT };

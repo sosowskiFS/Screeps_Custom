@@ -11,7 +11,10 @@ const ROUTE_CHECK = 25;   // ticks between "can I still get there" checks while 
 //    shot, or a mass attack when several are close; a heal when it needs one; a melee body strikes the
 //    best adjacent one): reservers first, then miners, then haulers carrying energy (pickPrey), else the
 //    best target in reach, scouts included.
-//  * It kites anything armed that could hit it within a step or two (combat.tactics.escape, the
+//  * Against armed hostiles it clearly beats (overpowers: all of them here and just over the border, their
+//    healing and towers counted), it fights as a guard does instead: chases the room's focus down and shoots it,
+//    and finishes off a fighter it took on even once its weapons are shot off (memory.duel).
+//  * Otherwise it kites anything armed that could hit it within a step or two (combat.tactics.escape, the
 //    combat.kite planner: their walking speed, its fatigue, open ground over pockets), still firing
 //    while it backs off and drawing their guards after it.
 //  * Otherwise it closes to range 2 of unarmed prey (CLAIM, then WORK, then loaded haulers; never a
@@ -32,8 +35,19 @@ var creep_harasser = {
             return;
         }
 
-        // Fire (and heal) at whatever is in reach this tick, wherever it is.
+        // A fight it clearly wins comes first, wherever it is: it runs their armed creep down as our guards
+        // do (combat.tactics.fight: engage, the room's shared focus, firing and healing as it goes).
         const intel = combatIntel.roomIntel(creep.room);
+        const target = overpowers(creep, intel);
+        if (target) {
+            // A fighter it takes on is finished off (memory.duel), even with its weapons shot off.
+            if (fighterBody(target)) creep.memory.duel = target.id;
+            combat.fight(creep, { focus: target });
+            return;
+        }
+        delete creep.memory.duel;
+
+        // Fire (and heal) at whatever is in reach this tick, wherever it is.
         const inReach = intel.hostiles.filter(h => creep.pos.inRangeTo(h, 3));
         combat.act(creep, creep.room, pickPrey(creep, inReach));
 
@@ -77,6 +91,56 @@ var creep_harasser = {
         }
     }
 };
+
+// Can it take on the armed hostiles here and win? Every armed hostile in the room and those just across
+// its borders within CHASE_SEEN of it (they join in a tick or two), their healing (on themselves and each
+// other) and towers, against our fighters in the room (combat.intel.verdictFor: we must kill them
+// decisively faster than they kill us). Not while it is about to die (fight's own retreat line), and only
+// with a focus our damage gets through the healing on it. It used to kite every armed creep, even a
+// 1 RANGED_ATTACK + 1 HEAL guardian it outguns three to one (shardX E18N44, Kalgen).
+//
+// The fighter it takes on it keeps after until it dies (duelTarget: memory.duel), even once its weapons are
+// shot off: a creep that still has HEAL heals them back. It used to bring Kalgen's guardian down to its
+// HEAL, count it unarmed, go for the miner, and turn back when the guardian had healed its RANGED_ATTACK.
+// Returns the creep to run down, or null.
+const CHASE_SEEN = 6;
+const LOW_HEALTH = 0.35;
+// Built to fight (any ATTACK, RANGED_ATTACK or HEAL part, working or not: a part shot off can be healed back).
+function fighterBody(hostile) {
+    return !!hostile.body && hostile.body.some(p => p.type === ATTACK || p.type === RANGED_ATTACK || p.type === HEAL);
+}
+
+// The fighter it was finishing off, still alive in this room; memory cleared otherwise.
+function duelTarget(creep) {
+    const id = creep.memory.duel;
+    if (!id) return null;
+    const target = Game.getObjectById(id);
+    if (target && target.pos && target.pos.roomName === creep.room.name) return target;
+    delete creep.memory.duel;
+    return null;
+}
+
+function overpowers(creep, intel) {
+    if (intel.verdict !== 'win') return null;
+    const duel = duelTarget(creep);
+    const armed = intel.threats.filter(t => combatIntel.assess(t).dps > 0);
+    if (!armed.length && !duel) return null;
+    if (creep.hits < creep.hitsMax * LOW_HEALTH || combat.incomingDamage(creep, intel.threats) >= creep.hits) return null;
+    const them = { dps: intel.them.dps, heal: intel.them.heal, ehp: intel.them.ehp };
+    for (const v of combat.threatsAround(creep.room.name)) {
+        if (v.t.room === creep.room || (v.t.pos && v.t.pos.roomName === creep.room.name)) continue;   // counted already
+        if (Math.max(Math.abs(v.x - creep.pos.x), Math.abs(v.y - creep.pos.y)) > CHASE_SEEN) continue;
+        const stats = combatIntel.assess(v.t);
+        them.dps += stats.dps;
+        them.heal += stats.heal;
+        them.ehp += stats.ehp;
+    }
+    if (combatIntel.verdictFor(intel.us, them) !== 'win') return null;
+    if (duel && combatIntel.killTime(duel, intel) < Infinity) return duel;
+    if (!armed.length) return null;
+    const focus = combatIntel.focusTarget(creep.room);
+    return focus && combatIntel.killTime(focus, intel) < Infinity ? focus : null;
+}
 
 // What keeps their remote going, in order: reservers (working CLAIM parts) hold the reservation, miners
 // (WORK) make the income, haulers carrying energy move it. Nothing else is worth chasing: it used to
@@ -130,5 +194,6 @@ function selfHeal(creep) {
 }
 
 creep_harasser.pickPrey = pickPrey; // exposed for tests
+creep_harasser.overpowers = overpowers;
 creep_harasser.HOP_WAIT = combat.HOP_WAIT;
 module.exports = creep_harasser;
