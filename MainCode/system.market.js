@@ -392,10 +392,62 @@ function sellTradeGoods() {
     return deals;
 }
 
+// Batteries above each room's stockpile (system.batteries.forSale: what profitable rooms make for sale).
+// Not where TabTrade runs (shardX): the allies get them there. Per room: into the best buy order paying
+// at least what the energy in them is worth (BATTERY_ENERGY_COST x the energy reference price) and
+// BATTERY_FLOOR of the battery's recent price, else one sell order from its terminal, repriced each run.
+// A room's order is cancelled once it has nothing for sale (cracking, defending, back at its stockpile).
+const BATTERY_ENERGY_COST = 12;   // energy one battery takes to make
+const BATTERY_FLOOR = 0.7;
+const BATTERY_MIN = 1000;
+const MAX_BATTERY_DEALS = 3;
+function sellBatteries() {
+    if (require('system.tabTrade').enabled()) return 0;
+    const world = require('runtime.world');
+    if (!world.maySell(RESOURCE_BATTERY)) return 0;
+    const b = require('system.batteries');
+    const energyRef = referencePrice(RESOURCE_ENERGY) || 0;
+    const ref = referencePrice(RESOURCE_BATTERY) || 0;
+    const floor = Math.max(0.001, energyRef * BATTERY_ENERGY_COST, ref * BATTERY_FLOOR);
+    const budget = raiseBudget();
+    let deals = 0;
+    for (const name in Game.rooms) {
+        const room = Game.rooms[name];
+        const t = room.controller && room.controller.my && room.terminal;
+        if (!t) continue;
+        const orders = myOrders(RESOURCE_BATTERY, ORDER_SELL).filter(o => o.roomName === name);
+        const surplus = Math.min(b.forSale(room), t.store[RESOURCE_BATTERY] || 0);
+        if (surplus < BATTERY_MIN) {
+            if (!b.forSale(room)) for (const o of orders) Game.market.cancelOrder(o.id);
+            continue;
+        }
+        const bids = competitors(RESOURCE_BATTERY, ORDER_BUY, 100).filter(o => o.price >= floor).sort((x, y) => y.price - x.price);
+        if (bids.length && !t.cooldown && deals < MAX_BATTERY_DEALS) {
+            let qty = Math.min(surplus, bids[0].amount);
+            const energy = (t.store[RESOURCE_ENERGY] || 0) - TRADE_ENERGY_RESERVE;
+            const cost = world.transactionCost(qty, name, bids[0].roomName);
+            if (cost > energy) qty = Math.floor(qty * Math.max(0, energy) / cost);
+            if (qty >= BATTERY_MIN && Game.market.deal(bids[0].id, qty, name) === OK) deals++;
+            continue;
+        }
+        if (orders.length) {
+            for (const o of orders) reprice(o, sellPrice(RESOURCE_BATTERY, 100, floor, o.price, o.remainingAmount), budget);
+            continue;
+        }
+        const ask = sellPrice(RESOURCE_BATTERY, 100, floor, 0, surplus);
+        if (budget.credits >= ask * surplus * FEE) {
+            budget.credits -= ask * surplus * FEE;
+            Game.market.createOrder({ type: ORDER_SELL, resourceType: RESOURCE_BATTERY, price: ask, totalAmount: surplus, roomName: name });
+        }
+    }
+    return deals;
+}
+
 function handleMarketOperations() {
     if (Game.time % 50 !== 0) return;
     if (!require('runtime.world').market()) return;   // Seasonal World: no trading with other players
     sellTradeGoods();   // first chance, every run
+    sellBatteries();
     cleanupOrders();
     const intershard = managesIntershard();
     if (intershard) {
@@ -425,4 +477,4 @@ function handleCPUUnlocking() {
     }
 }
 
-module.exports = { withdrawMineralOrders, SPEND_FLOOR, recoverCredits, referencePrice, sellTradeGoods, MARKET_SHARD,managesIntershard, isIntershard, cleanupOrders, handleMarketOperations, handleCPUUnlocking, sellPrice, competitiveLevel, reprice, buyCpuUnlocks, sellPixels, sellCompounds, referencePrice, competitors };
+module.exports = { sellBatteries, withdrawMineralOrders, SPEND_FLOOR, recoverCredits, referencePrice, sellTradeGoods, MARKET_SHARD,managesIntershard, isIntershard, cleanupOrders, handleMarketOperations, handleCPUUnlocking, sellPrice, competitiveLevel, reprice, buyCpuUnlocks, sellPixels, sellCompounds, referencePrice, competitors };

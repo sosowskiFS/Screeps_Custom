@@ -25,12 +25,15 @@
 //    back to E18N44 the same way.
 //  * While a link stands it never chases: it fires on what is in reach as it goes (guards it beats included)
 //    and kites only a fight it would lose (engage).
-//  * Both links down: it parks in E18N44 and harasses there as a normal harasser. A link seen standing again
-//    (rebuilt) sends it back.
+//  * No link standing: it holds E18N44 and E18N43 as a normal harasser, going to whichever has his creeps in it
+//    (the observer looks at the other). A link seen standing again (rebuilt) sends it back.
 const ENABLED = true;
 const HOME = 'E19N44';
 const TARGET = 'E17N43';
 const PARK = 'E18N44';
+// With no link to break it holds these remotes of his (contested by E19N44): whichever has his creeps in it,
+// else where it is (PARK at first). The observer looks at the one it is not in.
+const PARKS = ['E18N44', 'E18N43'];
 const OWNER = 'Kalgen';
 // Each link, the edge of E17N43 it is shot from, and the room on the other side of that edge.
 const SIDES = {
@@ -84,8 +87,33 @@ function noteLinks(room) {
 
 // The observer's turn (system.observers): E17N43 every LOOK_EVERY ticks.
 function observeRequest(roomName) {
-    if (roomName !== HOME || !enabled() || Game.time % LOOK_EVERY !== 0) return undefined;
-    return TARGET;
+    if (roomName !== HOME || !enabled()) return undefined;
+    if (Game.time % LOOK_EVERY === 0) return TARGET;
+    const st = state();
+    const raider = st.name && Game.creeps[st.name];
+    if (!raider || ORDER.some(sd => st.links && st.links[sd])) return undefined;
+    return PARKS.find(r => r !== raider.room.name && !Game.rooms[r]);
+}
+
+// His creeps (not whitelisted, not keepers) in a park room in sight.
+function enemiesIn(roomName) {
+    const room = Game.rooms[roomName];
+    if (!room) return false;
+    const white = Memory.whiteList || [];
+    return room.find(FIND_HOSTILE_CREEPS).some(h => h.owner && h.owner.username !== 'Source Keeper' && !white.includes(h.owner.username));
+}
+// Where it holds: its room while his creeps are in it, else the other park room with his creeps, else where
+// it was holding.
+function parkRoom(creep) {
+    const here = creep.room.name;
+    let park = creep.memory.park || PARK;
+    if (PARKS.includes(here) && enemiesIn(here)) park = here;
+    else {
+        const busy = PARKS.find(r => r !== here && enemiesIn(r));
+        if (busy) park = busy;
+    }
+    creep.memory.park = park;
+    return park;
 }
 // Every tick for an observer room (system.observers): E17N43 in sight, recorded.
 function look(roomName) {
@@ -284,12 +312,13 @@ function park(creep) {
             return;
         }
     }
-    creep.memory.destination = PARK;
-    if (creep.room.name !== PARK) {
-        // Back to PARK round E17N43, as on its raid (the harasser's own travel would cut through it).
+    const park = parkRoom(creep);
+    creep.memory.destination = park;
+    if (creep.room.name !== park) {
+        // To its park room round E17N43, as on its raid (the harasser's own travel would cut through it).
         if (engage(creep)) return;
         heal(creep);
-        travel(creep, PARK, [25, 25], 20);
+        travel(creep, park, [25, 25], 20);
         return;
     }
     require('creep.harasser').run(creep);
@@ -307,5 +336,5 @@ function run(creep) {
     else park(creep);
 }
 
-module.exports = { ENABLED, HOME, TARGET, PARK, SIDES, ROLE, KILLED_DELAY, MAX_DELAY, LOOK_EVERY,
+module.exports = { PARKS, parkRoom, ENABLED, HOME, TARGET, PARK, SIDES, ROLE, KILLED_DELAY, MAX_DELAY, LOOK_EVERY,
     enabled, observeRequest, look, spawnOrder, run, body, spot, fireAt, towerDamage, enterAt, noteLinks, checkLost };

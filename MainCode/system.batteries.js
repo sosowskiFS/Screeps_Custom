@@ -13,7 +13,10 @@
 //   make   RCL8 with a factory, not defending: liquid above reserve + MAKE_ABOVE (350k), until it
 //          falls to reserve + MAKE_STOP (300k) or the stockpile reaches BATTERY_TARGET (50k
 //          batteries, 500k energy). A tight storage (under STORAGE_TIGHT free) keeps making up to
-//          BATTERY_CAP: batteries take a tenth of the room.
+//          BATTERY_CAP: batteries take a tenth of the room. A profitable room (income beats spending
+//          by PROFIT_MIN a tick, energyFlow) with an outlet makes SELL_STOCK more, for sale: forSale
+//          (above BATTERY_TARGET) is sold on the market (system.market.sellBatteries) or, where
+//          TabTrade runs (shardX), offered to the allies instead (system.tabTrade asks).
 //   crack  any room with a factory and batteries: liquid under the reserve (where energyFlow starts
 //          cutting spending and lean spawning sets in), until it is back at reserve + CRACK_STOP
 //          (275k). Defending (guard boosts staged, or under attack): under reserve + DEFEND_BELOW
@@ -44,6 +47,9 @@ const MAKE_STOP = 50000;            // liquid under reserve + this: stop
 const BATTERY_TARGET = 50000;       // stockpile goal (500k energy's worth)
 const BATTERY_CAP = 100000;         // with the storage tight; also the keep floor (system.mineralBudget)
 const STORAGE_TIGHT = 200000;       // storage free under this: keep making past the target
+const SELL_STOCK = 25000;           // a profitable room makes this many more, to sell (forSale)
+const KEEP_MAX = BATTERY_CAP + SELL_STOCK;   // the mineral budget's keep floor
+const PROFIT_MIN = 5;               // income above spending (energy a tick) that makes a room profitable
 const CRACK_STOP = 25000;           // cracking: back at reserve + this, stop
 const DEFEND_BELOW = 50000;         // defending: crack under reserve + this...
 const DEFEND_STOP = 100000;         // ...back to reserve + this
@@ -100,6 +106,32 @@ function state() {
     return s;
 }
 
+// Somewhere to sell batteries: allies through TabTrade (shardX), else the market.
+function outlet() {
+    return require('system.tabTrade').enabled() || require('runtime.world').maySell(RESOURCE_BATTERY);
+}
+// Income beats spending: harvested less spawning, upgrading, building and repairing (energyFlow's
+// averages), by PROFIT_MIN a tick or more. Battery making is not counted as spending there.
+function profitable(room) {
+    const flow = require('system.energyFlow');
+    const e = Memory.energyFlow && Memory.energyFlow[room.name];
+    if (!e || !(e.n >= flow.MIN_SAMPLES)) return false;
+    return e.in - e.sp - e.up - e.bu - e.re >= PROFIT_MIN;
+}
+// Batteries the room makes up to: the stockpile (more with a tight storage), and SELL_STOCK more in a
+// profitable room with somewhere to sell them.
+function goalOf(room) {
+    const base = room.storage.store.getFreeCapacity() < STORAGE_TIGHT ? BATTERY_CAP : BATTERY_TARGET;
+    return base + (profitable(room) && outlet() ? SELL_STOCK : 0);
+}
+// Batteries the room may sell or trade away: above BATTERY_TARGET, not while it cracks them, defends,
+// or asks for energy.
+function forSale(room) {
+    if (!mine(room) || defending(room) || modeOf(room.name) === 'crack' ||
+        (Memory.energyNeedRooms || []).includes(room.name)) return 0;
+    return Math.max(0, stock(room) - BATTERY_TARGET);
+}
+
 // 'make', 'crack' or null; updates the room's mode (hysteresis).
 function mode(room) {
     const s = state();
@@ -111,7 +143,7 @@ function mode(room) {
     const now = liquid(room), have = stock(room), base = reserve(room);
     const defend = defending(room);
     const crackBelow = defend ? base + DEFEND_BELOW : base, crackStop = base + (defend ? DEFEND_STOP : CRACK_STOP);
-    const goal = room.storage.store.getFreeCapacity() < STORAGE_TIGHT ? BATTERY_CAP : BATTERY_TARGET;
+    const goal = goalOf(room);
     let m = s[room.name] || null;
     if (m === 'crack' && (now >= crackStop || have <= 0)) m = null;
     if (m === 'make' && (defend || now < base + MAKE_STOP || have >= goal || room.controller.level < 8)) m = null;
@@ -255,6 +287,6 @@ function report() {
     return lines.length - 1 + ' rooms';
 }
 
-module.exports = { usable, mode, modeOf, runFactory, factoryEnergyCap, haulTask, stockCredit, receives, spare, awaitsBatteries, serve, report,
+module.exports = { profitable, goalOf, forSale, outlet, SELL_STOCK, KEEP_MAX, usable, mode, modeOf, runFactory, factoryEnergyCap, haulTask, stockCredit, receives, spare, awaitsBatteries, serve, report,
     stock, liquid, BATTERY_ENERGY, BATTERY_TARGET, BATTERY_CAP, MAKE_ABOVE, MAKE_STOP, CRACK_STOP, RECEIVE_CAP,
     RECEIVE_MIN_LIQUID, DONOR_KEEP, BATCH, FACTORY_ENERGY };

@@ -232,3 +232,89 @@ test('no claim until most of the area is known (the best room, not the first see
     expansion.run();
     assert.equal(g.Memory.expansion.t, 'E14N10', 'scanned long enough: the best of what is known');
 });
+
+// Seasonal World: 100 CPU, one young home.
+function seasonSetup(opts = {}) {
+    const s = setup(Object.assign({ ema: 30, harasser: 0 }, opts));
+    s.g.Game.shard = { name: 'shardSeason' };
+    s.g.Game.cpu.limit = 100;
+    return s;
+}
+
+test('Seasonal World: scouting from RCL3 without a storage, sponsoring from RCL4 with 10k stored', () => {
+    const { g, expansion } = seasonSetup();
+    const home = g.Game.rooms.E10N10;
+    home.controller.level = 2;
+    delete home.storage;
+    expansion.run();
+    assert.ok(!g.Memory.expansion.scan, 'RCL2: no scouting');
+    home.controller.level = 3;
+    g.Memory.expansion.next = 0;
+    expansion.run();
+    assert.ok(g.Memory.expansion.scan > g.Game.time, 'RCL3, no storage: scanning');
+    assert.equal(g.Memory.expansion.t, undefined, 'no sponsor yet');
+    assert.ok(g.Memory.expansion.next <= g.Game.time + 100, 'evaluated again within 100 ticks');
+    home.controller.level = 4;
+    home.storage = { store: { energy: 10000 } };
+    g.Memory.expansion.next = 0;
+    expansion.run();
+    assert.equal(g.Memory.expansion.t, 'E14N10', 'RCL4 with 10k: claims');
+    assert.equal(expansion.sponsorFit(home), true);
+    // The MMO keeps its bar.
+    const mmo = setup();
+    mmo.g.Game.rooms.E10N10.controller.level = 4;
+    assert.equal(mmo.expansion.sponsorFit(mmo.g.Game.rooms.E10N10), false);
+    assert.equal(mmo.expansion.scoutFit(mmo.g.Game.rooms.E10N10), false);
+});
+
+test('Seasonal World: scans ahead while GCL is short, claims as soon as it allows; GCL refusal backs off briefly', () => {
+    const { g, expansion } = seasonSetup();
+    g.Game.gcl = { level: 1 };
+    expansion.run();
+    assert.ok(g.Memory.expansion.scan > g.Game.time, 'scanning while GCL 1 holds one room');
+    assert.equal(g.Memory.expansion.t, undefined, 'no claim at GCL 1');
+    g.Game.gcl = { level: 2 };
+    g.Memory.expansion.next = 0;
+    expansion.run();
+    assert.equal(g.Memory.expansion.t, 'E14N10');
+    expansion.claimFailed('E14N10', g.ERR_GCL_NOT_ENOUGH);
+    assert.equal(g.Memory.expansion.gcl, g.Game.time + expansion.SEASON.GCL_BACKOFF);
+    // The MMO does not scan while GCL is short.
+    const mmo = setup();
+    mmo.g.Game.gcl = { level: 1 };
+    mmo.expansion.run();
+    assert.ok(!mmo.g.Memory.expansion.scan);
+});
+
+test('Seasonal World: half the area known is enough to claim', () => {
+    const { g, expansion } = seasonSetup({ scouted: false });
+    // Know a little over half of the area around the home.
+    const area = expansion.around('E10N10', 6);
+    for (const name of area.slice(0, Math.ceil(area.length * 0.55))) g.Memory.expandIntel[name] = g.Memory.expandIntel[name] || { t: g.Game.time };
+    expansion.run();
+    assert.ok(g.Memory.expansion.cov >= 50);
+    assert.equal(g.Memory.expansion.t, 'E14N10');
+});
+
+test('Seasonal World: support ends once the new room has RCL3, a spawn and a tower; it is not adopted again', () => {
+    const { g, expansion } = seasonSetup();
+    expansion.run();
+    expansion.claimed('E14N10');
+    const structures = [];
+    const room = { name: 'E14N10', controller: { my: true, level: 3 },
+        find: (type, opts) => type === g.FIND_MY_SPAWNS ? structures.filter(s => s.structureType === 'spawn')
+            : type === g.FIND_MY_STRUCTURES ? structures.filter(s => !opts || s.structureType === opts.filter.structureType) : [] };
+    g.Game.rooms.E14N10 = room;
+    structures.push({ structureType: 'spawn' });
+    expansion.run();
+    assert.equal(g.Memory.expansion.t, 'E14N10', 'no tower yet: still supported');
+    structures.push({ structureType: g.STRUCTURE_TOWER });
+    expansion.run();
+    assert.equal(g.Memory.expansion.t, undefined, 'on its own: the next claim may follow');
+    g.Game.time = 100100;   // the adoption check (every 100 ticks) leaves it alone
+    g.Memory.expansion.next = g.Game.time + 1000;
+    expansion.run();
+    assert.equal(g.Memory.expansion.t, undefined);
+    // On the MMO the same room is supported until its terminal.
+    assert.equal(setup().expansion.onOwn(room), false);
+});

@@ -157,3 +157,30 @@ test('defenders are only requested for hostiles inside the room, never for an em
     watch.update(room, [hostile(12, 20)]);
     assert.equal(watch.hasInnerHostile('A'), true, 'inside the room');
 });
+
+test('a quiet shardX decoy (no hostile, not under attack, nobody hurt) runs no defense pass and its towers do nothing', () => {
+    const { harness } = require('./harness');
+    const h = harness(), g = h.context;
+    h.load('runtime.memory').ensureInitialized();
+    g.Game.shard.name = 'shardX';
+    g.Memory.bait = { rooms: { D: { t: 'X' } } };
+    g.Memory.whiteList = ['friend'];
+    let hostiles = [], mine = [{ hits: 100, hitsMax: 100 }];
+    const room = name => ({ name, find: type => (type === g.FIND_HOSTILE_CREEPS ? hostiles : type === g.FIND_MY_CREEPS ? mine : []) });
+    const defense = h.load('system.defense');
+    assert.equal(defense.quietDecoy(room('D')), true);
+    assert.equal(defense.quietDecoy(room('MAIN')), false, 'a main room: always the full pass');
+    hostiles = [{ owner: { username: 'friend' } }];
+    assert.equal(defense.quietDecoy(room('D')), true, 'an ally passing');
+    g.Game.time++;
+    hostiles = [{ owner: { username: 'Harabi' } }];
+    assert.equal(defense.quietDecoy(room('D')), false, 'a hostile');
+    g.Game.time++;
+    hostiles = [];
+    mine = [{ hits: 50, hitsMax: 100 }];
+    assert.equal(defense.quietDecoy(room('D')), false, 'our creep hurt: the towers heal it');
+    g.Game.time++;
+    mine = [];
+    g.Memory.roomsUnderAttack = ['D'];
+    assert.equal(defense.quietDecoy(room('D')), false, 'still listed: the pass takes it off');
+});

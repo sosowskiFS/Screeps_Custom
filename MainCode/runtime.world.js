@@ -3,9 +3,9 @@
 // The Seasonal World (screeps.com/season, shard "shardSeason") is a separate, temporary server:
 //   - one shard only: no other shards to share InterShardMemory with, no intershard portals,
 //     no shard CPU limits to manage (CPU is a fixed amount there)
-//   - no market trading: no NPC orders, and deals and terminal sends between different players
-//     are not processed (our own terminals still send to each other; the market API is still
-//     there, so calcTransactionCost works)
+//   - no market of other players' orders (market() is false): the market holds NPC orders only
+//     (npcMarket(): the current season's NPC traders buy commodities for score, system.commodities),
+//     and terminals send only to our own terminals
 //   - no pixels (Game.cpu.generatePixel is not a function) and no account resources to trade or
 //     use (CPU unlocks)
 //   - each season may change constants and add mechanics (handled per season, not here)
@@ -21,6 +21,16 @@ function isSeason() {
 // Trading with other players: orders, deals, prices.
 function market() {
     return !isSeason() && typeof Game.market === 'object' && !!Game.market && typeof Game.market.deal === 'function';
+}
+
+// Seasonal World: a market of NPC buy orders to sell commodities into (system.commodities).
+function npcMarket() {
+    return isSeason() && typeof Game.market === 'object' && !!Game.market && typeof Game.market.deal === 'function';
+}
+
+// Somewhere to sell deposit goods (system.mineralBudget keeps them instead of dumping them).
+function sellsTradeGoods() {
+    return market() || npcMarket();
 }
 
 // Shards whose rooms keep every mineral they hold: no base minerals, compounds or factory goods made
@@ -90,4 +100,4 @@ function transactionCost(amount, fromRoom, toRoom) {
     return Math.ceil(amount * (1 - Math.exp(-distance / 30)));
 }
 
-module.exports = { isSeason, market, pixels, accountResources, multiShard, transactionCost, holdMinerals, mineralMaterial, maySell, t3StockFactor };
+module.exports = { isSeason, market, npcMarket, sellsTradeGoods, pixels, accountResources, multiShard, transactionCost, holdMinerals, mineralMaterial, maySell, t3StockFactor };

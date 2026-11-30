@@ -108,6 +108,16 @@ function me() {
 function baitCreeps() {
     return Object.values(Game.creeps).filter(c => c.memory.priority === 'xBait');
 }
+// Rooms that have a creep of their own (baitLocal), once a tick: keepLocal asks for every decoy spawn (about
+// 45 on shardX), each scanning every creep.
+let localTick = -1, localRooms = new Set();
+function localHeld() {
+    if (localTick !== Game.time) {
+        localTick = Game.time;
+        localRooms = new Set(baitCreeps().filter(c => c.memory.baitLocal).map(c => c.memory.destination));
+    }
+    return localRooms;
+}
 
 // Estimated trip from the target's sponsor to the room: the scouted trip from that home, else the
 // target's plus 50 a room.
@@ -264,7 +274,7 @@ function keepLocal(spawn) {
     if (Game.time % LOCAL_CHECK !== 0 || spawn.spawning) return false;
     const room = spawn.room, name = room.name;
     if (localOrdered[name] === Game.time || Game.cpu.bucket < LOCAL_BUCKET || !spawn.isActive()) return false;
-    if (baitCreeps().some(c => c.memory.destination === name && c.memory.baitLocal)) return false;
+    if (localHeld().has(name)) return false;
     if (require('combat.tactics').armedThreats(room).length) return false;
     if (room.energyAvailable < LOCAL_MIN) return false;
     const mark = state().rooms[name];

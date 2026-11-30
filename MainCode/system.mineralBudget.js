@@ -17,8 +17,9 @@
 //
 // Trade goods (deposit commodities: silicon, metal, biomass, mist and what factories make from
 // them) are used by nothing here: system.market sells them first chance it gets, they are the
-// first excess dumped when space is short, and with no market (the Seasonal World) they are
-// dumped outright. Ops are used by nothing in storage or terminal (operators make their own) and
+// first excess dumped when space is short, and with no market at all they are dumped outright.
+// The Seasonal World sells them to NPC traders for score (system.commodities): there they are
+// kept like any other good, never dumped first. Ops are used by nothing in storage or terminal (operators make their own) and
 // are dumped whenever any lie there. Power and energy are never dumped.
 //
 // Terminal vs storage (terminalBalance): the terminal is a working buffer, TERMINAL_STOCK of each
@@ -55,7 +56,7 @@ function tradeGood(resource) {
     return Object.keys(c.components || {}).some(r => RAW_DEPOSITS().has(r));
 }
 function disposable(resource) {
-    return resource === RESOURCE_OPS || tradeGood(resource);
+    return resource === RESOURCE_OPS || (tradeGood(resource) && !require('runtime.world').npcMarket());
 }
 
 function goods(store) {
@@ -86,7 +87,7 @@ function tier(resource) {
 function keepFloor(room, resource) {
     if (resource === RESOURCE_OPS) return OPS_KEEP;
     // Banked energy (system.batteries): only what is above its largest stockpile is excess.
-    if (resource === RESOURCE_BATTERY) return require('system.batteries').BATTERY_CAP;
+    if (resource === RESOURCE_BATTERY) return require('system.batteries').KEEP_MAX;
     if (disposable(resource)) return 0;
     const reserved = require('system.guardBoosts').reserved(room.name, resource);
     if (reserved) return Math.max(KEEP_USEFUL, reserved);
@@ -126,7 +127,7 @@ function factoryOf(room) {
 // that goes, here and on the market. They used to be dumped as soon as they reached a store.
 const OPS_KEEP = 10000;
 function disposeNow(resource) {
-    return tradeGood(resource) && !require('runtime.world').market();
+    return tradeGood(resource) && !require('runtime.world').sellsTradeGoods();
 }
 // Ops a room holds (storage + terminal) above OPS_KEEP.
 function spareOps(room) {
@@ -193,12 +194,12 @@ function roomAmount(room, resource) {
 //     the largest excess goes to the storage, within what keeps the storage in its budget
 //   the terminal low on something the storage holds, and room in the terminal: top it up to
 //     TERMINAL_STOCK (hysteresis: below half), energy to TERMINAL_ENERGY (below half)
-// Trade goods stay in the terminal (that is where they are sold from) while there is a market;
+// Trade goods stay in the terminal (that is where they are sold from) while there is a market (or NPC traders);
 // power stays in the storage (the power spawn is fed from there).
 function terminalBalance(room) {
     const t = room.terminal, s = room.storage;
     if (!t || !s || t.my === false) return null;
-    const market = require('runtime.world').market();
+    const market = require('runtime.world').sellsTradeGoods();
     const keep = res => (res === RESOURCE_ENERGY ? TERMINAL_ENERGY : tradeGood(res) && market ? Infinity : TERMINAL_STOCK);
     const storageRoom = res => res === RESOURCE_ENERGY
         ? free(s) - STORAGE_FREE_MIN

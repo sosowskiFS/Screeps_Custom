@@ -60,11 +60,12 @@ function handleObservedRoomOperations(thisRoom, observedRoom, roomName, observed
     // Feed remote-mining intel (sources, owner, reservation) from every observer sweep.
     remoteMining.recordIntel(observedRoom);
 
-    // Handle power bank operations
-    handlePowerBankOperations(thisRoom, observedRoom, roomName);
-
-    // Handle resource deposit operations
-    handleResourceDepositOperations(thisRoom, observedRoom, roomName, observedRoomName);
+    // Seasonal World: no power banks; deposits are found and assigned by system.commodities from
+    // whatever highway room is visible (this sweep included).
+    if (!require('runtime.world').isSeason()) {
+        handlePowerBankOperations(thisRoom, observedRoom, roomName);
+        handleResourceDepositOperations(thisRoom, observedRoom, roomName, observedRoomName);
+    }
 
     // Handle harasser operations for reserved controllers
     handleHarasserOperations(thisRoom, observedRoom, roomName, observedRoomName);

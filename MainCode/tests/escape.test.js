@@ -34,12 +34,12 @@ function setup({ hostiles = [{ x: 20, y: 20 }], towers = [], guards = [] } = {})
     return { h, g, room, creep, moves, searches, tactics: h.load('combat.tactics') };
 }
 
-test('the reach of an armed hostile (ranged 3, plus the step it can take, at least its flee range) is marked as danger', () => {
+test('the reach of an armed hostile (ranged 3, plus the step it can take, plus the ticks to spare a kite keeps) is marked as danger', () => {
     const s = setup();
     const m = s.tactics.markDanger('R', new Matrix(), 255);
     assert.equal(m.get(24, 20), 255, '4 tiles away: still in reach next tick');
-    assert.equal(m.get(25, 20), 255, '5 tiles away: close enough to set off a flee, so not a path');
-    assert.equal(m.get(26, 20), 0, '6 tiles away: safe');
+    assert.equal(m.get(26, 20), 255, '6 tiles away: close enough to set off a kite for a full-speed creep, so not a path');
+    assert.equal(m.get(27, 20), 0, '7 tiles away: a path');
 });
 
 test('a worker with an armed hostile close heads for a tower only by a path that stays out of reach', () => {
@@ -88,7 +88,8 @@ test('a hostile just across the border counts: the worker that fled over it keep
     const m = s.tactics.markDanger('R', new Matrix(), 255);
     assert.equal(m.get(20, 2), 255, 'within its reach once it steps over');
     assert.equal(m.get(20, 3), 255, 'within its flee range');
-    assert.equal(m.get(20, 4), 0);
+    assert.equal(m.get(20, 4), 255, 'close enough to set off a kite');
+    assert.equal(m.get(20, 5), 0);
     // Far enough in: it stops fleeing and works.
     const t = setup({ hostiles: [] });
     t.g.Game.rooms.N = s.g.Game.rooms.N; t.g.Game.map.describeExits = s.g.Game.map.describeExits;

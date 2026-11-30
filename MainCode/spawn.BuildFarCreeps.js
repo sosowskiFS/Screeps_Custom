@@ -182,8 +182,9 @@ var spawn_BuildFarCreeps = {
                 }
             }
 
-            // Check mineral mining operations
-            if (prioritizedRole === '' && thisRoom.terminal) {
+            // Check mineral mining operations (Seasonal World: system.commodities spawns these itself,
+            // without the remote-mining conditions this spawner runs under).
+            if (prioritizedRole === '' && thisRoom.terminal && !require('runtime.world').isSeason()) {
                 const mineralConfigs = [
                     { index: 0, flag: "FarMineral" },
                     { index: 1, flag: "FarMineral2" },
@@ -197,7 +198,7 @@ var spawn_BuildFarCreeps = {
                         roomTarget = Game.flags[thisRoom.name + config.flag].pos.roomName;
                         flagName = Game.flags[thisRoom.name + config.flag].name;
                         storageID = thisRoom.terminal.id;
-                        farMinerConfig = [WORK,WORK,WORK,WORK,WORK,WORK,WORK,WORK,WORK,WORK,WORK,WORK,WORK,WORK,WORK,CARRY,CARRY,CARRY,CARRY,CARRY,CARRY,CARRY,CARRY,CARRY,CARRY,MOVE,MOVE,MOVE,MOVE,MOVE,MOVE,MOVE,MOVE,MOVE,MOVE,MOVE,MOVE,MOVE,MOVE,MOVE,MOVE,MOVE,MOVE,MOVE,MOVE,MOVE,MOVE,MOVE,MOVE,MOVE];
+                        farMinerConfig = depositMinerBody(thisRoom.energyCapacityAvailable);
                         break;
                     }
                 }
@@ -389,6 +390,18 @@ function getClaimerBuild(energyCap, walled) {
 // roads). Sized to the source (system.remoteMining.haul): the source's mules together carry one
 // round trip of output plus 15%, so close sources don't get (and don't lose) a 2500-energy
 // hauler, and far ones get several. Unplanned (manual) flags get the max.
+// Highway deposit miner: WORK, CARRY and MOVE 3:2:5 (650 energy a set), up to 5 sets (50 parts, 15
+// WORK). It used to be the 50-part body only (3,250 energy: RCL7+); a smaller home sends a smaller
+// one (the Seasonal World mines deposits from RCL6, a terminal and 2,300 energy).
+function depositMinerBody(energyCap) {
+    const sets = Math.max(1, Math.min(5, Math.floor(energyCap / 650)));
+    const body = [];
+    for (let i = 0; i < sets * 3; i++) body.push(WORK);
+    for (let i = 0; i < sets * 2; i++) body.push(CARRY);
+    for (let i = 0; i < sets * 5; i++) body.push(MOVE);
+    return body;
+}
+
 function getMuleBuild(energyCap, thisRoom, trip) {
     const affordable = Math.min(25, Math.floor(energyCap / (BODYPART_COST[CARRY] + BODYPART_COST[MOVE])));
     const pairs = trip ? remoteMining.haul(energyCap, trip).pairs : affordable;
@@ -581,5 +594,6 @@ spawn_BuildFarCreeps.getMuleBuild = getMuleBuild;   // exposed for tests
 spawn_BuildFarCreeps.guardBodyFor = guardBodyFor;
 spawn_BuildFarCreeps.guardPlanFor = guardPlanFor;
 spawn_BuildFarCreeps.getClaimerBuild = getClaimerBuild;
+spawn_BuildFarCreeps.depositMinerBody = depositMinerBody;
 spawn_BuildFarCreeps.nodeJob = nodeJob;
 module.exports = spawn_BuildFarCreeps;

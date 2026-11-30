@@ -28,6 +28,13 @@
 // Memory.expansion = { t: target, sp: sponsor, st: 'claim'|'develop', since, next: next
 //   evaluation tick, scan: scanning active until, gcl: GCL back-off until, bad: { room: tick } }
 // Memory.settings.autoExpand = false switches it off (manual ClaimThis/SendHelper flags still work).
+//
+// Seasonal World (SEASON below): territory is a race, so it starts and repeats sooner. Homes scout from
+// RCL3 (no storage needed) and keep scanning ahead while GCL is still short, so the claim goes out
+// the moment GCL allows; RCL4 rooms with 10k stored sponsor; half the area known is enough (or
+// 5,000 ticks of scanning); scouts every 300 ticks, evaluations every 100, a GCL refusal backs off 1,000; nearer
+// candidates are not ranked below farther ones past 3 rooms; and support for a new room ends once it
+// stands on its own (RCL3, a spawn and a tower), not at its terminal, so the next claim follows.
 const roomCpu = require('runtime.roomCpu');
 const reachability = require('system.reachability');
 const badRooms = require('system.badRooms');
@@ -62,6 +69,18 @@ const SPONSOR_RCL = 6;
 const SPONSOR_ENERGY = 50000;
 const DISTANCE_WEIGHT = 1;
 const REMOTE_WEIGHT = 1;
+const SEASON = {
+    SCOUT_RCL: 3, SPONSOR_RCL: 4, SPONSOR_ENERGY: 10000, COVERAGE: 0.5, SCAN_PATIENCE: 5000,
+    EVAL_EVERY: 100, GCL_BACKOFF: 1000, DISTANCE_CAP: 3, ON_OWN_RCL: 3, SCOUT_EVERY: 300,
+};
+
+function season() {
+    return require('runtime.world').isSeason();
+}
+// The setting in force: the season's where it has one.
+function setting(name, normal) {
+    return season() && SEASON[name] !== undefined ? SEASON[name] : normal;
+}
 
 // ---------------------------------------------------------------- rooms and coordinates
 
@@ -181,8 +200,8 @@ function round(n) {
 // ---------------------------------------------------------------- sponsors
 
 function sponsorFit(room) {
-    return !!(room && room.controller && room.controller.my && room.controller.level >= SPONSOR_RCL &&
-        room.storage && room.storage.store[RESOURCE_ENERGY] >= SPONSOR_ENERGY &&
+    return !!(room && room.controller && room.controller.my && room.controller.level >= setting('SPONSOR_RCL', SPONSOR_RCL) &&
+        room.storage && room.storage.store[RESOURCE_ENERGY] >= setting('SPONSOR_ENERGY', SPONSOR_ENERGY) &&
         (Memory.roomsUnderAttack || []).indexOf(room.name) === -1 && !require('system.retire').retiring(room.name) &&
         room.find(FIND_MY_SPAWNS).length > 0);
 }
@@ -195,9 +214,10 @@ function sponsors() {
     return myRooms().filter(name => sponsorFit(Game.rooms[name]));
 }
 
-// Homes that scout for expansion candidates: RCL6+ with a storage, whatever it holds.
+// Homes that scout for expansion candidates: RCL6+ with a storage, whatever it holds (Seasonal
+// World: RCL3+, storage or not).
 function scoutFit(room) {
-    return !!(room && room.controller && room.controller.my && room.controller.level >= SCOUT_RCL && room.storage &&
+    return !!(room && room.controller && room.controller.my && room.controller.level >= setting('SCOUT_RCL', SCOUT_RCL) && (room.storage || season()) &&
         (Memory.roomsUnderAttack || []).indexOf(room.name) === -1 && !require('system.retire').retiring(room.name) &&
         room.find(FIND_MY_SPAWNS).length > 0);
 }
@@ -377,7 +397,7 @@ function score(name, mine) {
     for (const own of mine) distance = Math.min(distance, linear(own, name));
     if (!isFinite(distance)) distance = 0;
     const remote = remotePotential(name);
-    return { distance, remote, score: DISTANCE_WEIGHT * Math.min(distance, SEARCH_RANGE) + REMOTE_WEIGHT * remote };
+    return { distance, remote, score: DISTANCE_WEIGHT * Math.min(distance, setting('DISTANCE_CAP', SEARCH_RANGE)) + REMOTE_WEIGHT * remote };
 }
 
 // Can the base planner lay out a full base here? Terrain needs no vision.
@@ -461,7 +481,7 @@ function observerCovers(name) {
 
 // Homes without an observer: rooms for a scout to visit, every SCOUT_EVERY ticks while scanning.
 function scoutTargets(home) {
-    if (!scanning() || Game.time % SCOUT_EVERY !== 0 || hasObserver(home) || !scoutFit(Game.rooms[home])) return [];
+    if (!scanning() || Game.time % setting('SCOUT_EVERY', SCOUT_EVERY) !== 0 || hasObserver(home) || !scoutFit(Game.rooms[home])) return [];
     return scanQueue(home).filter(name => !observerCovers(name)).slice(0, SCOUT_TARGETS);
 }
 
@@ -483,7 +503,15 @@ function finish(message) {
     delete s.sp;
     delete s.st;
     delete s.since;
-    s.next = Game.time + EVAL_EVERY;
+    s.next = Game.time + setting('EVAL_EVERY', EVAL_EVERY);
+}
+
+// Seasonal World: a claimed room stands on its own (support ends, the next claim may follow) at
+// ON_OWN_RCL with a spawn and a tower of its own. Never on the MMO (there: its terminal).
+function onOwn(room) {
+    if (!season() || !room || !room.controller || !room.controller.my || room.controller.level < SEASON.ON_OWN_RCL) return false;
+    return room.find(FIND_MY_SPAWNS).length > 0 &&
+        room.find(FIND_MY_STRUCTURES, { filter: { structureType: STRUCTURE_TOWER } }).length > 0;
 }
 
 function fail(reason) {
@@ -509,8 +537,9 @@ function claimFailed(roomName, code) {
     const room = Game.rooms[roomName];
     if (room && room.controller && room.controller.my) return;
     if (code === ERR_GCL_NOT_ENOUGH) {
-        s.gcl = Game.time + GCL_BACKOFF;
-        finish('GCL too low, waiting ' + GCL_BACKOFF + ' ticks');
+        const backoff = setting('GCL_BACKOFF', GCL_BACKOFF);
+        s.gcl = Game.time + backoff;
+        finish('GCL too low, waiting ' + backoff + ' ticks');
     } else {
         fail('claim refused: ' + code);
     }
@@ -535,6 +564,7 @@ function progress() {
     } else if (s.st === 'develop') {
         if (!room || !room.controller || !room.controller.my) return fail('room lost');
         if (room.terminal && room.terminal.my) return finish('terminal built, the room develops itself now');
+        if (onOwn(room)) return finish('RCL' + room.controller.level + ' with a spawn and a tower, the room develops itself now');
     }
     // Keep a fit sponsor (the old one may have come under attack or run low).
     if (Game.time % 100 === 0 && !sponsorFit(Game.rooms[s.sp])) {
@@ -545,20 +575,24 @@ function progress() {
 
 function evaluate() {
     const s = state();
-    s.next = Game.time + EVAL_EVERY;
+    const every = setting('EVAL_EVERY', EVAL_EVERY);
+    s.next = Game.time + every;
     const cpu = budget();
     const scouts = scoutHomes();
-    if (!cpu.allowed || (s.gcl && Game.time < s.gcl) || !scouts.length || myRooms().length >= Game.gcl.level) {
+    // GCL short of another room: the Seasonal World scans on regardless, ready for the level.
+    const gclShort = cpu.allowed && ((s.gcl && Game.time < s.gcl) || myRooms().length >= Game.gcl.level);
+    if (!cpu.allowed || !scouts.length || (gclShort && !season())) {
         delete s.scan;
         delete s.scanFrom;
         return;
     }
-    s.scan = Game.time + EVAL_EVERY * 2;
+    s.scan = Game.time + Math.max(every, EVAL_EVERY) * 2;
     if (!s.scanFrom) s.scanFrom = Game.time;
     // Scouting only until enough of the area is known to tell the best candidate.
     const cov = coverage(scouts);
     s.cov = Math.round(cov.share * 100);
-    if (cov.share < COVERAGE && Game.time - s.scanFrom < SCAN_PATIENCE) return;
+    if (gclShort) return;
+    if (cov.share < setting('COVERAGE', COVERAGE) && Game.time - s.scanFrom < setting('SCAN_PATIENCE', SCAN_PATIENCE)) return;
     const list = sponsors();
     if (!list.length) return;   // RCL6 homes scouting, none able to sponsor yet
     let checks = 0;
@@ -617,7 +651,7 @@ function adoptYoungRoom() {
     for (const name of myRooms()) {
         const room = Game.rooms[name];
         // Established rooms (able to sponsor others) do not need help, terminal or not.
-        if ((room.terminal && room.terminal.my) || sponsorFit(room) || require('system.retire').retiring(name) || unsupported(name)) continue;
+        if ((room.terminal && room.terminal.my) || sponsorFit(room) || onOwn(room) || require('system.retire').retiring(name) || unsupported(name)) continue;
         const sponsor = pickSponsor(name, sponsors().filter(n => n !== name));
         if (!sponsor) continue;
         if (s.bad) delete s.bad[name];
@@ -722,7 +756,7 @@ function report(limit = 10) {
         (cpu.allowed ? 'room to expand' : 'no room to expand'),
         'GCL ' + Game.gcl.level + ', rooms here ' + myRooms().length + (s.gcl > Game.time ? ', GCL back-off until ' + s.gcl : ''),
         s.t ? 'In progress: ' + s.t + ' (' + s.st + ' since ' + s.since + ', sponsor ' + s.sp + ')' : 'Nothing in progress; next evaluation at ' + s.next,
-        'Scanning: ' + (scanning() ? 'until ' + s.scan + ' (since ' + s.scanFrom + ', ' + s.cov + '% of the area known, ' + Math.round(COVERAGE * 100) + '% needed)' : 'off') +
+        'Scanning: ' + (scanning() ? 'until ' + s.scan + ' (since ' + s.scanFrom + ', ' + s.cov + '% of the area known, ' + Math.round(setting('COVERAGE', COVERAGE) * 100) + '% needed)' : 'off') +
         ', scouting homes: ' + scoutHomes().join(', ') + ', sponsors: ' + sponsors().join(', ')];
     const list = candidates();
     lines.push('Candidates (' + list.filter(c => !c.reason).length + ' valid of ' + list.length + ' with a free controller):');
@@ -737,5 +771,5 @@ function report(limit = 10) {
 module.exports = {
     run, budget, sponsors, sponsorFit, scoutFit, scoutHomes, coverage, pickSponsor, candidates, invalidReason, score, remotePotential, planCheck,
     record, observe, observeRequest, scoutTargets, spawnOrder, claimed, claimFailed, pruneIntel, report, supplyWanted,
-    parse, format, linear, around, HARASSER_KEY, CPU_MARGIN, HELPERS, HAULERS, COVERAGE, SCAN_PATIENCE, SPACING,
+    onOwn, SEASON, parse, format, linear, around, HARASSER_KEY, CPU_MARGIN, HELPERS, HAULERS, COVERAGE, SCAN_PATIENCE, SPACING,
 };

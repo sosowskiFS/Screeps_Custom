@@ -238,7 +238,7 @@ test('a reserver goes to wear their reservation off only with our harasser there
     harasser.room = { name: 'R2' };
     const order = harass.spawnOrder('H');
     assert.equal(order.kind, 'reserver');
-    assert.deepEqual(plain(order.memory), { priority: 'farClaimer', destination: 'R2', homeRoom: 'H', deathWarn: 80 });
+    assert.deepEqual(plain(order.memory), { priority: 'farClaimer', destination: 'R2', homeRoom: 'H', deathWarn: 80, contest: 1 });
     assert.deepEqual(plain(order.body).filter(p => p === 'claim').length, 8, '8 CLAIM: 9 ticks off their reservation a tick');
     // Too much reservation left for one reserver: wait for their harassed reservation to run down.
     reservation.ticksToEnd = 4000;
@@ -434,4 +434,46 @@ test('E19N44 harassers beat two of Kalgen\'s 5 RANGED_ATTACK + 5 HEAL guards; ot
     harass.contest('R2', 'E19N44', 'Kalgen', g.Game.time);
     g.Game.rooms.E19N44 = { name: 'E19N44', controller: { my: true }, energyCapacityAvailable: 12900 };
     assert.equal(harass.spawnOrder('E19N44').body.length, 50);
+});
+
+test('a struck contested room still gets its reserver once held (by a harasser or the parked link raider); taken, its strikes go', () => {
+    const { g, hostiles, freed, harass } = setup();
+    g.FIND_HOSTILE_CREEPS = 'hostiles';
+    harass.contest('R2', 'H', 'Kalgen', g.Game.time);
+    g.Memory.remoteStatus = { R2: { strikes: 10, last: g.Game.time, until: g.Game.time + 40000 } };
+    const remote = require('./harness');
+    const reservation = { username: 'Kalgen', ticksToEnd: 1100 };
+    g.Game.rooms.R2 = { name: 'R2', controller: { reservation }, find: () => hostiles };
+    g.Game.creeps = { lr: { memory: { priority: 'linkRaider', destination: 'E18N44' }, room: { name: 'R2' } } };
+    const order = harass.spawnOrder('H');
+    assert.equal(order.kind, 'reserver', 'struck, held by the link raider: a reserver');
+    assert.equal(order.memory.contest, 1, 'goes whatever the back-off');
+    // Ours now: forgotten, and its strikes with it.
+    const ours = { name: 'R2', controller: { reservation: { username: 'Montblanc' } }, find: () => [] };
+    harass.observe(ours);
+    assert.equal(g.Memory.remoteLost.R2, undefined);
+    assert.equal(g.Memory.remoteStatus.R2, undefined);
+    assert.deepEqual(freed, ['intel:R2', 'replan:R2']);
+});
+
+test('a home with the strong body keeps a harasser on each contested room, and answers their creeps at once', () => {
+    const { g, hostiles, harass } = setup();
+    g.FIND_HOSTILE_CREEPS = 'hostiles';
+    g.Game.rooms.E19N44 = { name: 'E19N44', controller: { my: true }, energyCapacityAvailable: 12900 };
+    harass.contest('R2', 'E19N44', 'Kalgen', g.Game.time);
+    g.Memory.remoteStatus = { R2: { strikes: 10, last: g.Game.time, until: g.Game.time + 40000 } };
+    harass.spawned('R2', 'harasser');
+    assert.equal(g.Memory.remoteLost.R2.n - g.Game.time, harass.HARASS_GAP, 'no stretching for strikes');
+    g.Game.creeps = {};
+    assert.equal(harass.spawnOrder('E19N44'), null, 'within the gap, nothing of theirs seen');
+    g.Game.rooms.R2 = { name: 'R2', controller: {}, find: () => hostiles };
+    hostiles.push({ owner: { username: 'Kalgen' }, body: [{ type: 'ranged_attack', hits: 100 }] });
+    assert.equal(harass.spawnOrder('E19N44').kind, 'harasser', 'their guard there and none of ours: at once');
+    g.Game.creeps = { lr: { memory: { priority: 'linkRaider', destination: 'R2' }, room: { name: 'R2' } } };
+    assert.equal(harass.spawnOrder('E19N44'), null, 'the link raider holding it counts');
+    // Another home: strikes still stretch it.
+    harass.contest('R3', 'H', 'rival', g.Game.time);
+    g.Memory.remoteStatus.R3 = { strikes: 10 };
+    harass.spawned('R3', 'harasser');
+    assert.equal(g.Memory.remoteLost.R3.n - g.Game.time, 3 * harass.HARASS_GAP);
 });

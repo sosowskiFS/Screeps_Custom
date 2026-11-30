@@ -61,7 +61,11 @@ test('trade goods stay in the terminal (sold from there); ops are kept up to the
     assert.equal(w.budget.pick(w.room), null, 'with a market, trade goods wait to be sold');
     assert.ok(w.budget.tier('silicon') < w.budget.tier('H'), 'and they are the first excess dumped when space runs out');
     const season = world({ terminal: { silicon: 30000 }, storage: { energy: 400000 }, market: false });
-    assert.equal(season.budget.pick(season.room).resource, 'silicon', 'no market: dumped');
+    assert.equal(season.budget.pick(season.room), null, 'Seasonal World: NPC traders buy them for score, kept');
+    assert.ok(season.budget.tier('silicon') >= season.budget.tier('H'), 'and not dumped first there');
+    const none = world({ terminal: { silicon: 30000 }, storage: { energy: 400000 }, market: false });
+    delete none.g.Game.market.deal;   // no market at all
+    assert.equal(none.budget.pick(none.room).resource, 'silicon', 'no market at all: dumped');
     const opsBank = world({ terminal: { ops: 15000 }, storage: { energy: 400000 }, market: false });
     assert.deepEqual([opsBank.budget.pick(opsBank.room).resource, opsBank.budget.pick(opsBank.room).amount], ['ops', 5000], 'no market: only the ops above the bank');
 });

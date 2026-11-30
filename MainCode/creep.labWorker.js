@@ -542,7 +542,9 @@ function batteryWork(creep) {
         return true;
     }
     if (carried) return false;
-    const task = require('system.batteries').haulTask(creep.room, creep.carryCapacity);
+    // Seasonal World: commodity inputs in and products out (system.commodities) when batteries need nothing.
+    const task = require('system.batteries').haulTask(creep.room, creep.carryCapacity) ||
+        require('system.commodities').haulTask(creep.room, creep.carryCapacity);
     if (!task) return false;
     const result = creep.withdraw(task.from, task.resource, Math.min(task.amount, creep.carryCapacity));
     if (result === ERR_NOT_IN_RANGE) {

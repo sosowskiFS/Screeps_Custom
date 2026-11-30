@@ -188,5 +188,80 @@ test('no batteries for a room nearly dry, defending, holding plenty, or without 
 
 test('mineral budget never dumps the battery stockpile', () => {
     const { h, rooms } = world({ A: { storage: { energy: 10000, [BATTERY]: 60000 } } });
-    assert.equal(h.load('system.mineralBudget').keepFloor(rooms.A, BATTERY), h.load('system.batteries').BATTERY_CAP);
+    assert.equal(h.load('system.mineralBudget').keepFloor(rooms.A, BATTERY), h.load('system.batteries').KEEP_MAX);
+});
+
+// A room earning 20 a tick more than it spends (energyFlow averages, trusted).
+function profit(g, name, net = 20) {
+    g.Memory.energyFlow = g.Memory.energyFlow || {};
+    g.Memory.energyFlow[name] = { n: 100, in: 40 + net, sp: 10, up: 15, bu: 5, re: 10, nb: 0, bank: 0, t: 1 };
+}
+// A market: buy orders, price history, and the calls made.
+function withMarket(g, { bids = [], history = {} } = {}) {
+    const calls = [];
+    Object.assign(g.Game.market, {
+        credits: 10000000, orders: {},
+        getAllOrders: ({ resourceType, type }) => bids.filter(o => o.resourceType === resourceType && o.type === type),
+        getHistory: res => history[res] || [],
+        deal: (id, n, room) => { calls.push(['deal', id, n, room]); return g.OK; },
+        createOrder: p => { calls.push(['create', plain(p)]); return g.OK; },
+        changeOrderPrice: () => g.OK, cancelOrder: id => { calls.push(['cancel', id]); return g.OK; },
+    });
+    return calls;
+}
+
+test('a profitable room with somewhere to sell makes 25k batteries past its stockpile', () => {
+    const w = world({ A: { storage: { energy: 400000, [BATTERY]: 50000 } } });
+    withMarket(w.g);
+    assert.equal(w.b.mode(w.rooms.A), null, 'not profitable: stockpile full');
+    profit(w.g, 'A');
+    assert.equal(w.b.goalOf(w.rooms.A), w.b.BATTERY_TARGET + w.b.SELL_STOCK);
+    assert.equal(w.b.mode(w.rooms.A), 'make');
+    w.rooms.A.storage.store[BATTERY] = 75000;
+    assert.equal(w.b.mode(w.rooms.A), null, 'sale stock made');
+    profit(w.g, 'A', 2);
+    assert.equal(w.b.goalOf(w.rooms.A), w.b.BATTERY_TARGET, 'barely breaking even: stockpile only');
+    const noMarket = world({ A: { storage: { energy: 400000, [BATTERY]: 50000 } } });
+    profit(noMarket.g, 'A');
+    assert.equal(noMarket.b.goalOf(noMarket.rooms.A), noMarket.b.BATTERY_TARGET, 'nowhere to sell (no market)');
+});
+
+test('batteries for sale: above the stockpile, none while cracking, defending or asking for energy', () => {
+    const w = world({ A: { storage: { energy: 400000, [BATTERY]: 60000 }, terminal: { [BATTERY]: 10000 } } });
+    assert.equal(w.b.forSale(w.rooms.A), 20000);
+    w.g.Memory.energyNeedRooms = ['A'];
+    assert.equal(w.b.forSale(w.rooms.A), 0);
+    w.g.Memory.energyNeedRooms = [];
+    w.g.Memory.roomsUnderAttack = ['A'];
+    assert.equal(w.b.forSale(w.rooms.A), 0);
+    const low = world({ A: { storage: { energy: 100000, [BATTERY]: 60000 } } });
+    low.b.mode(low.rooms.A);
+    assert.equal(low.b.forSale(low.rooms.A), 0, 'cracking');
+    assert.equal(low.h.load('system.mineralBudget').keepFloor(low.rooms.A, BATTERY), low.b.KEEP_MAX, 'sale stock is not dumped');
+});
+
+test('market: surplus batteries go into a bid worth their energy, else a sell order; not on a TabTrade shard', () => {
+    const terminalSurplus = () => world({ A: { storage: { energy: 400000, [BATTERY]: 60000 }, terminal: { energy: 50000, [BATTERY]: 10000 } } });
+    const history = { energy: [{ avgPrice: 1, volume: 10 }] };   // a battery takes 12 energy: floor 12
+    const bid = (id, price) => ({ id, type: 'ORDER_BUY', resourceType: BATTERY, price, amount: 50000, remainingAmount: 50000, roomName: 'B' });
+
+    let w = terminalSurplus();
+    let calls = withMarket(w.g, { bids: [bid('cheap', 10), bid('good', 15)], history });
+    w.h.load('system.market').sellBatteries();
+    assert.deepEqual(plain(calls), [['deal', 'good', 10000, 'A']]);
+
+    w = terminalSurplus();
+    calls = withMarket(w.g, { bids: [bid('cheap', 10)], history });
+    w.h.load('system.market').sellBatteries();
+    assert.equal(calls.length, 1);
+    assert.equal(calls[0][0], 'create');
+    assert.equal(calls[0][1].totalAmount, 10000);
+    assert.ok(calls[0][1].price >= 12, 'never under the energy it took');
+
+    w = terminalSurplus();
+    calls = withMarket(w.g, { bids: [bid('good', 15)], history });
+    w.g.Game.shard.name = 'shardX';
+    w.h.load('system.market').sellBatteries();
+    assert.deepEqual(plain(calls), [], 'shardX: allies through TabTrade instead');
+    assert.equal(w.h.load('system.tabTrade').spareIn(w.rooms.A, BATTERY), 20000, 'offered to the allies');
 });

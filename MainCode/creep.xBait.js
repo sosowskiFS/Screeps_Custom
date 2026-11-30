@@ -30,6 +30,10 @@ const SPAWN_RETRY = 1500;        // a spawn site destroyed (stomped) is placed a
 const BLOCK_RETRY = 1500;        // owned/reserved by someone else: look again after this long
 const TIMER_LOW = 0.3;           // of the controller's full timer: stop building and upgrade...
 const TIMER_OK = 0.5;            // ...up to this share
+// CPU (shardX's ~45 decoys): checks that find nothing to do are not repeated every tick.
+const WALL_IDLE = 25;            // controller walls all fine: look again after this long (only an attack hurts them)
+const BASE_IDLE = 100;           // nothing of the plan to place: look again after this long (decoyNext's path checks are costly)
+const SITE_RETRY = 20;           // a site that could not be placed
 
 function give(creep, until) {
     bait.noteBlock(creep.memory.destination, until);
@@ -129,8 +133,12 @@ function walls(creep) {
         if (creep.build(site) === ERR_NOT_IN_RANGE) creep.travelTo(site, { range: 3 });
         return true;
     }
+    if (Game.time < (creep.memory.wallOk || 0)) return false;
     const weak = require('system.claimDefense').controllerWalls(room).filter(w => w.hits < WALL_HITS && !(w.hitsMax <= w.hits)).sort((a, b) => a.hits - b.hits)[0];
-    if (!weak) return false;
+    if (!weak) {
+        creep.memory.wallOk = Game.time + WALL_IDLE;
+        return false;
+    }
     if (creep.repair(weak) === ERR_NOT_IN_RANGE) creep.travelTo(weak, { range: 3 });
     return true;
 }
@@ -204,11 +212,17 @@ function timerLow(creep) {
 
 // Spawns and extensions, nearest first, until the room holds what the largest next creep costs (the
 // energy stays there for it). Returns true when it used the tick.
+// isActive() (costly: it ranks the room's structures of that type) only where the room holds more of a type
+// than its level allows (after a downgrade): otherwise every one is active.
 function fillSpawning(creep) {
     const room = creep.room;
     if (room.energyAvailable >= bait.LOCAL_FULL) return false;
-    const hungry = room.find(FIND_MY_STRUCTURES).filter(s => (s.structureType === STRUCTURE_EXTENSION || s.structureType === STRUCTURE_SPAWN) &&
-        s.store.getFreeCapacity(RESOURCE_ENERGY) > 0 && s.isActive());
+    const mine = room.find(FIND_MY_STRUCTURES).filter(s => s.structureType === STRUCTURE_EXTENSION || s.structureType === STRUCTURE_SPAWN);
+    const count = {};
+    for (const s of mine) count[s.structureType] = (count[s.structureType] || 0) + 1;
+    const level = room.controller.level;
+    const over = type => typeof CONTROLLER_STRUCTURES !== 'undefined' && count[type] > ((CONTROLLER_STRUCTURES[type] || {})[level] || 0);
+    const hungry = mine.filter(s => s.store.getFreeCapacity(RESOURCE_ENERGY) > 0 && (!over(s.structureType) || s.isActive()));
     const target = creep.pos.findClosestByRange(hungry);
     if (!target) return false;
     if (creep.transfer(target, RESOURCE_ENERGY) === ERR_NOT_IN_RANGE) creep.travelTo(target, { range: 1 });
@@ -225,10 +239,12 @@ function buildBase(creep) {
         if (creep.build(site) === ERR_NOT_IN_RANGE) creep.travelTo(site, { range: 3 });
         return true;
     }
+    if (Game.time < (creep.memory.baseIdle || 0)) return false;
     const builder = require('base.builder');
     if (!builder.decoySiteRoom()) return false;
     const next = builder.decoyNext(room);
-    if (next) room.createConstructionSite(next.x, next.y, next.type);
+    if (!next) creep.memory.baseIdle = Game.time + BASE_IDLE;
+    else if (room.createConstructionSite(next.x, next.y, next.type) !== OK) creep.memory.baseIdle = Game.time + SITE_RETRY;
     return false;
 }
 

@@ -33,11 +33,14 @@ function handleTowersAndRooms() {
     var towers = _.filter(Game.structures, (structure) => structure.structureType == STRUCTURE_TOWER);
     if (towers.length) {
         var roomIntel = {};
+        const quiet = {};
         // Tower targeting, healing, repair and room threat handling are charged to the tower's room.
         const cpu = roomCpu.timer();
         for (var y = 0; y < towers.length; y++) {
             if (towers[y].room.controller.owner && towers[y].room.controller.owner.username == "Montblanc") {
                 const roomName = towers[y].room.name;
+                if (quiet[roomName] === undefined) quiet[roomName] = quietDecoy(towers[y].room);
+                if (quiet[roomName]) continue;
                 if (!roomIntel[roomName]) {
                     roomIntel[roomName] = processTowerRoom(towers[y]);
                 }
@@ -46,6 +49,19 @@ function handleTowersAndRooms() {
             }
         }
     }
+}
+
+// A shardX decoy (system.bait) with nothing for its towers: no hostile creep or power creep, not on the attack
+// lists, no creep of ours hurt. Its towers do nothing that tick, and no defense pass runs for it. A decoy has no
+// roads or ramparts for them to repair, and its creep keeps its controller walls (creep.xBait). About 45 such
+// rooms ran the whole defense pass and every tower's logic every tick.
+function quietDecoy(room) {
+    if (!require('system.bait').isBait(room.name)) return false;
+    if ((Memory.roomsUnderAttack || []).includes(room.name) || (Memory.roomsPrepSalvager || []).includes(room.name)) return false;
+    const white = Memory.whiteList || [];
+    const foe = c => !white.includes(c.owner && c.owner.username);
+    if (runtimeCache.find(room, FIND_HOSTILE_CREEPS).some(foe) || runtimeCache.find(room, FIND_HOSTILE_POWER_CREEPS).some(foe)) return false;
+    return !runtimeCache.find(room, FIND_MY_CREEPS).some(c => c.hits < c.hitsMax);
 }
 
 function processTowerRoom(tower) {
@@ -246,4 +262,4 @@ function determineCreepThreat(eCreep, totalHostiles) {
     return eCreep.body.some(thisPart => thisPart.boost);
 }
 
-module.exports = { pruneAttackLists, armedHostile, handleTowersAndRooms, processTowerRoom, handleHostileDetection, handleRampartControl, controlRamparts, determineCreepThreat };
+module.exports = { quietDecoy, pruneAttackLists, armedHostile, handleTowersAndRooms, processTowerRoom, handleHostileDetection, handleRampartControl, controlRamparts, determineCreepThreat };

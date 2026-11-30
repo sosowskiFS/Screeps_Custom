@@ -275,3 +275,27 @@ test('wall damage seen in the event log counts: a ranger firing at the ramparts 
     g.Game.time = 130;
     assert.equal(intel.wallThreat(ranger, room), 0, 'gone');
 });
+
+test('a ranged shot at an adjacent target becomes a mass attack (same damage, and it hits the rest in reach); not near allies, not at unowned walls', () => {
+    const { harness } = require('./harness');
+    const h = harness(), g = h.context;
+    h.load('runtime.memory').ensureInitialized();
+    g.Memory.whiteList = ['friend'];
+    const tactics = h.load('combat.tactics');
+    const calls = [];
+    const proto = { rangedAttack(t) { calls.push('single:' + t.id); return g.OK; }, rangedMassAttack() { calls.push('mass'); return g.OK; } };
+    tactics.installMassBeside(proto);
+    tactics.installMassBeside(proto);   // once only
+    let near = [];
+    const creep = Object.create(proto);
+    const dist = (a, b) => Math.max(Math.abs(a.x - b.x), Math.abs(a.y - b.y));
+    creep.pos = { x: 10, y: 10, isNearTo: t => dist(creep.pos, t.pos || t) <= 1, findInRange: type => (type === g.FIND_HOSTILE_CREEPS ? near : []) };
+    const foe = (id, x, y, extra = {}) => Object.assign({ id, pos: { x, y }, owner: { username: 'Kalgen' }, body: [] }, extra);
+    creep.rangedAttack(foe('adj', 11, 10));
+    creep.rangedAttack(foe('far', 12, 10));
+    creep.rangedAttack({ id: 'wall', pos: { x: 11, y: 11 }, structureType: 'constructedWall' });
+    creep.rangedAttack({ id: 'link', pos: { x: 9, y: 9 }, structureType: 'link', owner: { username: 'Kalgen' } });
+    near = [foe('ally', 13, 10, { owner: { username: 'friend' } })];
+    creep.rangedAttack(foe('adj2', 11, 10));
+    assert.deepEqual(calls, ['mass', 'single:far', 'single:wall', 'mass', 'single:adj2']);
+});

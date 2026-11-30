@@ -568,6 +568,7 @@ test('only one of its own at a time; a creep from the sponsor does not count', (
     s.g.Game.creeps.own = { memory: { priority: 'xBait', destination: 'D', baitLocal: 1 } };
     assert.equal(s.keep(s.spawn), false);
     delete s.g.Game.creeps.own;
+    s.g.Game.time += 10;
     assert.equal(s.keep(s.spawn), true, 'the next once it is gone');
 });
 
@@ -843,4 +844,30 @@ test('the deconstructor breaks the claimers\' way in, notes what is left, and go
     assert.ok(opts && typeof opts.roomCallback === 'function', 'its way to the wall kept out of their reach');
     opts.roomCallback('W2N22', {});
     assert.deepEqual(marked, ['W2N22']);
+});
+
+test('CPU: isActive only where the room holds more than its level allows; nothing to build or repair is looked at again only after a while', () => {
+    let c = fillCase({ ext: [[30, 30, 50], [31, 30, 50]] });
+    c.g.CONTROLLER_STRUCTURES[c.g.STRUCTURE_EXTENSION] = Object.assign({}, c.g.CONTROLLER_STRUCTURES[c.g.STRUCTURE_EXTENSION], { 5: 30 });
+    let asked = 0;
+    for (const e of c.list) e.isActive = () => { asked++; return true; };
+    c.role.run(c.creep);
+    assert.deepEqual(c.gave, ['e30']);
+    assert.equal(asked, 0, 'within its level: every one active, none asked');
+    c = fillCase({ ext: [[30, 30, 50, false], [31, 30, 50]] });
+    c.g.CONTROLLER_STRUCTURES[c.g.STRUCTURE_EXTENSION] = Object.assign({}, c.g.CONTROLLER_STRUCTURES[c.g.STRUCTURE_EXTENSION], { 5: 1 });
+    c.role.run(c.creep);
+    assert.deepEqual(c.gave, ['e31'], 'over its level (a downgrade): the inactive one skipped');
+    // Nothing of the plan to place: decoyNext not asked again for a while.
+    c = fillCase({ energyAvailable: 1250 });
+    const builder = c.h.load('base.builder');
+    let looks = 0;
+    builder.decoySiteRoom = () => true;
+    builder.decoyNext = () => { looks++; return null; };
+    c.role.run(c.creep);
+    c.role.run(c.creep);
+    assert.equal(looks, 1);
+    c.g.Game.time += 100;
+    c.role.run(c.creep);
+    assert.equal(looks, 2);
 });

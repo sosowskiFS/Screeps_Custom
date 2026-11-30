@@ -236,3 +236,30 @@ test('west and south links too, each from its own border, the way there round E1
     raid.run(r.creep);
     assert.deepEqual(r.log, ['travel:E17N42@' + south.wait[0] + ',1 avoiding']);
 });
+
+test('no link standing: it holds whichever of E18N44 and E18N43 has his creeps in it; the observer looks at the other', () => {
+    const { g, raid } = setup();
+    g.Memory.linkRaid.links = { east: null, north: null, west: null, south: null };
+    g.FIND_HOSTILE_CREEPS = 'hostiles';
+    const kalgen = [{ owner: { username: 'Kalgen' } }];
+    g.Game.rooms.E18N44 = { name: 'E18N44', find: () => [] };
+    g.Game.rooms.E18N43 = { name: 'E18N43', find: () => kalgen };
+    const r = raider(g, 'E18N44', 25, 25);
+    r.creep.room = g.Game.rooms.E18N44;
+    assert.equal(raid.parkRoom(r.creep), 'E18N43', 'his guard in E18N43: there');
+    g.Game.rooms.E18N44 = { name: 'E18N44', find: () => kalgen };
+    r.creep.room = g.Game.rooms.E18N44;
+    assert.equal(raid.parkRoom(r.creep), 'E18N44', 'his creeps here too: stays');
+    g.Game.rooms.E18N44 = { name: 'E18N44', find: () => [] };
+    g.Game.rooms.E18N43 = { name: 'E18N43', find: () => [] };
+    r.creep.room = g.Game.rooms.E18N44;
+    assert.equal(raid.parkRoom(r.creep), 'E18N44', 'none anywhere: where it was holding');
+    // Observer: the park room it is not in, when out of sight.
+    g.Memory.linkRaid.name = 'lr';
+    g.Game.creeps = { lr: r.creep };
+    delete g.Game.rooms.E18N43;
+    g.Game.time = 120;
+    assert.equal(raid.observeRequest('E19N44'), 'E18N43');
+    g.Game.time = 200;
+    assert.equal(raid.observeRequest('E19N44'), 'E17N43', 'E17N43 every 100 ticks still');
+});

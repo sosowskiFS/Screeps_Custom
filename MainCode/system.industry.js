@@ -212,11 +212,18 @@ function managePowerSpawnOperations(thisRoom) {
 }
 
 // Batteries (system.batteries): RCL8 rooms bank surplus energy as batteries, and crack them back into
-// energy when running low.
+// energy when running low. Seasonal World: commodities first (system.commodities), unless the room
+// is cracking batteries for energy it is short of; batteries only when there is no commodity to make.
 function manageFactoryOperations(thisRoom) {
     const factoryIds = Memory.factoryList[thisRoom.name];
     if (!factoryIds || factoryIds.length == 0) return;
-    return require('system.batteries').runFactory(thisRoom);
+    const batteries = require('system.batteries');
+    const commodities = require('system.commodities');
+    if (commodities.enabled() && batteries.mode(thisRoom) !== 'crack') {
+        const made = commodities.runFactory(thisRoom);
+        if (made !== null) return made;
+    }
+    return batteries.runFactory(thisRoom);
 }
 
 function manageNukerOperations(thisRoom) {

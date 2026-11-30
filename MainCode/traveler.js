@@ -711,7 +711,7 @@ class Traveler {
          */
     static fixedTile(creep) {
             const priority = (creep.memory && creep.memory.priority) || '';
-            return PARKED_ROLES.has(priority) || FIGHTERS.has(priority) || priority === 'reactorClaimer';
+            return PARKED_ROLES.has(priority) || FIGHTERS.has(priority);
         }
     /**
          * a parked creep (atSpot/onPoint) keeps its tile: always on a fixed tile; a worker that chose its

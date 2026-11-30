@@ -116,7 +116,11 @@ function markDanger(roomName, matrix, cost = 255) {
     if (!Game.rooms[roomName] || !matrix) return matrix;
     for (const { t, x: tx, y: ty } of threatsAround(roomName)) {
         const stats = intel.assess(t);
-        const reach = Math.max((stats.ranged > 0 ? 3 : 1) + 1, fleeRange(stats));
+        // Out to where escape() sets off a kite for a full-speed creep: its reach, plus its step, plus
+        // KITE_TRIGGER ticks to spare (ranged 6, melee 4). One less (the flee range, 5 for a ranger), and a
+        // path along the edge of the zone set off a kite every tick: a step away, a step back onto the route,
+        // standing still in effect while the chaser walked up.
+        const reach = Math.max((stats.ranged > 0 ? 3 : 1) + 1 + KITE_TRIGGER, fleeRange(stats));
         for (let dx = -reach; dx <= reach; dx++) {
             for (let dy = -reach; dy <= reach; dy++) {
                 const x = tx + dx, y = ty + dy;
@@ -565,7 +569,7 @@ function act(creep, room, focus) {
         // the rest of the quad takes some on top. Unhealed groups still take mass attack.
         const focusShot = single && single === focus && intel.supportHealing(focus, roomIntel) > 0 && creep.pos.getRangeTo(focus) > 1;
         if (!allyCritical) {
-            if (!focusShot && mass > (single ? me.ranged : 0)) {
+            if (!focusShot && mass > (single ? me.ranged : 0) && !allyNear(creep)) {
                 creep.rangedMassAttack();
                 usedRanged = true;
             } else if (single) {
@@ -578,6 +582,40 @@ function act(creep, room, focus) {
         creep.rangedHeal(rangedHealTarget);
     }
 }
+
+// ---------------------------------------------------------------- mass attack beside the target
+// rangedMassAttack does a single shot's full damage at range 1, and hits everything else within 3 on top
+// (4 at range 2, 1 at range 3). So every rangedAttack on an adjacent target, from any role, is turned into one
+// (Creep.prototype.rangedAttack, wrapped once), when mass attack would hit the target at all (a creep, or a
+// structure someone else owns; never an unowned wall or road) and nobody we are friends with is within 3: mass
+// attack hits everything not ours, whitelisted players' creeps and structures included.
+function allyNear(creep) {
+    const white = Memory.whiteList || [];
+    if (!white.length || !creep.pos || typeof creep.pos.findInRange !== 'function') return false;
+    const ally = o => !!(o.owner && white.includes(o.owner.username));
+    return creep.pos.findInRange(FIND_HOSTILE_CREEPS, 3).some(ally) ||
+        (typeof FIND_HOSTILE_POWER_CREEPS !== 'undefined' && creep.pos.findInRange(FIND_HOSTILE_POWER_CREEPS, 3).some(ally)) ||
+        creep.pos.findInRange(FIND_HOSTILE_STRUCTURES, 3).some(ally);
+}
+function massHits(target) {
+    if (!target || target.my) return false;
+    if (target.structureType) return !!target.owner;
+    return !!target.body || !!target.owner;
+}
+function massBeside(creep, target) {
+    return !!(target && target.pos && creep.pos && typeof creep.pos.isNearTo === 'function' && creep.pos.isNearTo(target) &&
+        massHits(target) && !allyNear(creep));
+}
+function installMassBeside(proto) {
+    if (!proto || typeof proto.rangedAttack !== 'function' || proto.rangedAttack.massBeside) return;
+    const single = proto.rangedAttack;
+    const wrapped = function (target) {
+        return massBeside(this, target) && typeof this.rangedMassAttack === 'function' ? this.rangedMassAttack() : single.call(this, target);
+    };
+    wrapped.massBeside = true;
+    proto.rangedAttack = wrapped;
+}
+if (typeof Creep !== 'undefined') installMassBeside(Creep.prototype);
 
 function startRegroup(creep) {
     creep.memory.regroupUntil = Game.time + REGROUP_TICKS;
@@ -675,7 +713,8 @@ function avoidDanger(creep, workRoom) {
         if (held.length) routeAhead(creep, held);
         else delete creep.memory.ahead;
     }
-    if (workRoom && remoteMining.isDisabled(workRoom) && !remoteMining.workable(workRoom)) {
+    // A reserver sent to take a contested room (system.harass, memory.contest) goes whatever its back-off says.
+    if (workRoom && !creep.memory.contest && remoteMining.isDisabled(workRoom) && !remoteMining.workable(workRoom)) {
         // Another player's now: wait at home (alive) until it is re-enabled, clear of the core.
         if (!goHome(creep) && !stepOffBorder(creep)) parkAtHome(creep);
         return true;
@@ -1061,5 +1100,5 @@ function seekRepair(creep) {
     return true;
 }
 
-module.exports = { safeApproach, parkAtHome, workTiles, kiteRoom, workerDanger, unsafeFor, stepOut, moveStats, terrainCosts, threatsAround, escape,
+module.exports = { installMassBeside, massBeside, allyNear, safeApproach, parkAtHome, workTiles, kiteRoom, workerDanger, unsafeFor, stepOut, moveStats, terrainCosts, threatsAround, escape,
     noteHop, hopWait, stepInward, roomsAhead, routeAhead, HOP_WAIT, HOP_BLIND, HOP_MAX, avoidReach, routeAround, guardRepairs, safeWorkTile, unsafeToEnter, armedThreats, markDanger, fight, act, flee, avoidDanger, regroup, startRegroup, incomingDamage, crippled, healerNear, stranded, repaired, seekRepair };

@@ -76,7 +76,10 @@ function contest(roomName, homeName, by, seen) {
 }
 
 // Free of them now: planned again on the homes' next turn, with fresh intel.
+// Its strikes go too: they were earned taking it, and would keep our miners out of a room now ours for up to
+// 50,000 ticks (E18N44 and E18N43 held 10 each).
 function freed(room) {
+    if (Memory.remoteStatus) delete Memory.remoteStatus[room.name];
     const remoteMining = require('system.remoteMining');
     remoteMining.recordIntel(room);
     remoteMining.replanNear(room.name);
@@ -154,6 +157,8 @@ function reserverBody(energyCapacity) {
     return out;
 }
 
+// Our fighters that hold a room for a reserver: harassers, and the link raider parked there (special.linkRaid).
+const FIGHTER = /^(harasser|linkRaider)/;
 const live = (creep, types) => creep.body.some(p => types.includes(p.type) && p.hits > 0);
 
 // A reserver for this room now? Our harasser is there, nothing of theirs that fights or reserves is in
@@ -164,7 +169,9 @@ function reserverOrder(home, roomName, entry) {
     const room = Game.rooms[roomName];
     const c = room && room.controller;
     if (!c || !c.reservation || white(c.reservation.username)) return null;
-    if (require('system.remoteMining').isDisabled(roomName)) return null;   // its reserver would wait at home
+    // Struck or not: what counts is now (our fighter there, nothing of theirs fighting or reserving). The
+    // reserver carries memory.contest, so a struck room's back-off doesn't keep it at home (combat.tactics
+    // avoidDanger). E18N44 and E18N43, held by our harassers, got none while their 10 strikes ran.
     const parts = reserverBody(home.energyCapacityAvailable);
     if (!parts) return null;
     const claims = parts.filter(p => p === CLAIM).length;
@@ -173,10 +180,19 @@ function reserverOrder(home, roomName, entry) {
     const theirs = room.find(FIND_HOSTILE_CREEPS).filter(h => h.owner && !whiteSet.has(h.owner.username));
     if (theirs.some(h => live(h, [ATTACK, RANGED_ATTACK, CLAIM]))) return null;
     const ours = Object.values(Game.creeps).filter(cr => cr.memory.destination === roomName);
-    if (!ours.some(cr => /^harasser/.test(cr.memory.priority || '') && cr.room && cr.room.name === roomName)) return null;
+    if (!Object.values(Game.creeps).some(cr => FIGHTER.test(cr.memory.priority || '') && cr.room && cr.room.name === roomName)) return null;
     if (ours.some(cr => /^farClaimer/.test(cr.memory.priority || ''))) return null;
     return { kind: 'reserver', body: parts, room: roomName, name: 'reserver',
-        memory: { priority: 'farClaimer', destination: roomName, homeRoom: home.name, deathWarn: parts.length * 5 } };
+        memory: { priority: 'farClaimer', destination: roomName, homeRoom: home.name, deathWarn: parts.length * 5, contest: 1 } };
+}
+
+// Their creeps in the room now (it is in sight). A STRONG home answers at once, gap or not: none of its
+// fighters is out for the room (checked next), and every one they send is energy they lose.
+function theirsInSight(roomName) {
+    const room = Game.rooms[roomName];
+    if (!room) return false;
+    const whiteSet = WHITE();
+    return room.find(FIND_HOSTILE_CREEPS).some(h => h.owner && !whiteSet.has(h.owner.username));
 }
 
 // Spawning hook (system.spawning): { kind, body, room, name, memory } for this home, or null.
@@ -196,8 +212,8 @@ function spawnOrder(homeName) {
     }
     for (const room of rooms) {
         const entry = all[room];
-        if (Game.time < (entry.n || 0)) continue;
-        if (Object.values(Game.creeps).some(c => /^harasser/.test(c.memory.priority || '') && c.memory.destination === room)) continue;
+        if (Game.time < (entry.n || 0) && !(STRONG[homeName] && theirsInSight(room))) continue;
+        if (Object.values(Game.creeps).some(c => FIGHTER.test(c.memory.priority || '') && c.memory.destination === room)) continue;
         if (!require('system.reachability').reachable(homeName, room)) continue;
         const parts = body(home.energyCapacityAvailable, homeName);
         if (!parts) continue;
@@ -211,6 +227,10 @@ function spawnOrder(homeName) {
 // HARASS_GAP, up to MAX_GAP_FACTOR times: a harasser every 4,500 ticks however often they lose. Never
 // stopped: their miners are never left to harvest in peace. Strikes decay after 30,000 quiet ticks.
 function harassGap(room) {
+    // A home with the stronger body (STRONG) wins its fights there: one every HARASS_GAP whatever the strikes, so
+    // one is nearly always on hand while they keep coming (a harasser lives 1,500 ticks).
+    const entry = lost()[room];
+    if (entry && STRONG[entry.h]) return HARASS_GAP;
     const st = Memory.remoteStatus && Memory.remoteStatus[room];
     const strikes = st ? st.strikes || 0 : 0;
     return HARASS_GAP * Math.min(MAX_GAP_FACTOR, Math.max(1, strikes));

@@ -32,7 +32,6 @@ const creep_farScout = require('creep.farScout');
 const creep_highwayPatrol = require('creep.highwayPatrol');
 const creep_harasser = require('creep.harasser');
 const creep_retireHauler = require('creep.retireHauler');
-const creep_reactorClaimer = require('creep.reactorClaimer');
 const roles = Object.create(null);
 function register(names, run) {
     for (const name of names) roles[name] = run;
@@ -195,12 +194,6 @@ register(['farScout'], (creep, isRoomAt5) => {
     return;
 });
 
-// Seasonal World: takes a sector-centre reactor (system.reactors).
-register(['reactorClaimer'], (creep, isRoomAt5) => {
-    creep_reactorClaimer.run(creep);
-    return;
-});
-
 register(['highwayPatrol', 'highwayPatrolNearDeath'], (creep, isRoomAt5) => {
     creep_highwayPatrol.run(creep);
     return;
@@ -243,7 +236,7 @@ function tier(names, value) {
 }
 const underAttack = creep => Memory.roomsUnderAttack && Memory.roomsUnderAttack.indexOf(creep.memory.homeRoom || creep.room.name) !== -1;
 tier(['farMule', 'farMuleNearDeath', 'farClaimer', 'farClaimerNearDeath', 'farMineralMiner',
-    'looter', 'helper', 'distantSupplier', 'farScout', 'reactorClaimer'], ECONOMY);
+    'looter', 'helper', 'distantSupplier', 'farScout'], ECONOMY);
 // Keeper-room miners carry HEAL and fight keepers: skipping their ticks gets them killed.
 tier(['farMiner', 'farMinerNearDeath'], creep => creep.memory.jobSpecific === 'SKMiner' || creep.getActiveBodyparts(HEAL) > 0 ? ESSENTIAL : ECONOMY);
 tier(['repair', 'repairNearDeath'], creep => underAttack(creep) ||
@@ -257,8 +250,11 @@ tier(['upSupplier', 'upSupplierNearDeath'], creep => {
     return controller && controller.my && controller.ticksToDowngrade < 20000 ? ESSENTIAL : OPTIONAL;
 });
 tier(['scraper', 'scraperNearDeath', 'salvager', 'salvagerNearDeath', 'highwayPatrol', 'highwayPatrolNearDeath'], OPTIONAL);
-// Raiders are optional while travelling or waiting, but never thinned mid-fight.
-tier(['harasser', 'harasserNearDeath'], creep => creep.room.find(FIND_HOSTILE_CREEPS).length ? ESSENTIAL : OPTIONAL);
+// Raiders are optional only while waiting where they were sent with nobody about: never thinned mid-fight or on
+// the way. On the way they used to be (no hostile in the room), and at shardX's shed level 2 (2 ticks in 4)
+// E19N44's harassers moved 2 ticks and stood 2, all the way out.
+tier(['harasser', 'harasserNearDeath'], creep => creep.room.find(FIND_HOSTILE_CREEPS).length ||
+    (creep.memory.destination && creep.room.name !== creep.memory.destination) ? ESSENTIAL : OPTIONAL);
 // The link raider times its border hops by the tick: never thinned.
 tier(['linkRaider'], ESSENTIAL);
 tier(['mineralMiner', 'mineralMinerNearDeath'], ECONOMY);
@@ -271,7 +267,23 @@ tier(['xNuisance'], OPTIONAL);
 function tierOf(creep) {
     const value = TIERS[creep.memory.priority];
     if (!value) return ESSENTIAL;
-    return typeof value === 'function' ? value(creep) : value;
+    const tierValue = typeof value === 'function' ? value(creep) : value;
+    return tierValue === ESSENTIAL || !inDanger(creep) ? tierValue : ESSENTIAL;
+}
+
+// A creep being chased runs every tick, whatever its tier: an armed hostile in its room or seen just across a
+// border (combat.tactics.threatsAround, once per room per tick), or it fled or hopped a border in the last few
+// ticks. A skipped tick is a tick standing still: at shed level 2 an economy creep skips 1 in 4, and remote
+// haulers kiting a chaser stopped for a tick and let it into range.
+const DANGER_RECENT = 5;
+let dangerTick = -1, dangerRooms = Object.create(null);
+function inDanger(creep) {
+    const m = creep.memory;
+    if ((m.fled !== undefined && Game.time - m.fled <= DANGER_RECENT) || m.hop) return true;
+    if (dangerTick !== Game.time) { dangerTick = Game.time; dangerRooms = Object.create(null); }
+    const name = creep.room.name;
+    if (dangerRooms[name] === undefined) dangerRooms[name] = require('combat.tactics').threatsAround(name).length > 0;
+    return dangerRooms[name];
 }
 
 module.exports = { roles, fallback, tierOf };

@@ -257,8 +257,9 @@ function spareIn(room, res) {
     }
     if (res === RESOURCE_BATTERY) {
         const b = require('system.batteries');
-        if (attacked(room) || b.modeOf(room.name) === 'crack') return 0;
-        return Math.max(0, b.stock(room) - BATTERY_KEEP);
+        if (attacked(room)) return 0;
+        // Above BATTERY_KEEP: the stockpile, plus what profitable rooms make for trade (system.batteries).
+        return Math.min(b.forSale(room), Math.max(0, b.stock(room) - BATTERY_KEEP));
     }
     return Infinity;
 }
