@@ -124,8 +124,16 @@ function expire() {
 // range 3 while it kites. Without the energy for that, 2 RANGED_ATTACK and their MOVE (400). Null below.
 // Parts are lost front to back: the HEAL goes last, behind the MOVEs, so it is the last part to go and
 // the harasser can still mend itself while it delays them (one was left kiting with its HEAL shot off).
-function body(energyCapacity) {
-    for (const [shoot, heal] of [[3, 1], [2, 0]]) {
+// Homes whose harassers must beat more: [RANGED_ATTACK, HEAL] a body (a MOVE each, HEAL last), the usual body
+// when the home can't afford it. E19N44 (2026-11-29): Kalgen keeps sending 5 RANGED_ATTACK + 5 HEAL guards
+// (50 damage, 60 healing, 2,000 hits each) into its contested remotes. 15 RANGED_ATTACK + 10 HEAL (6,000
+// energy, 150 damage, 120 healing, 5,000 hits) beats two of them: their 100 damage never gets through its
+// healing, and its 150 gets through their 120. The same body as the link raider (special.linkRaid).
+const STRONG = { E19N44: [15, 10] };
+function body(energyCapacity, homeName) {
+    const strong = homeName && STRONG[homeName];
+    const sizes = strong ? [strong, [3, 1], [2, 0]] : [[3, 1], [2, 0]];
+    for (const [shoot, heal] of sizes) {
         const out = [];
         for (let i = 0; i < shoot; i++) out.push(RANGED_ATTACK);
         for (let i = 0; i < shoot + heal; i++) out.push(MOVE);
@@ -191,7 +199,7 @@ function spawnOrder(homeName) {
         if (Game.time < (entry.n || 0)) continue;
         if (Object.values(Game.creeps).some(c => /^harasser/.test(c.memory.priority || '') && c.memory.destination === room)) continue;
         if (!require('system.reachability').reachable(homeName, room)) continue;
-        const parts = body(home.energyCapacityAvailable);
+        const parts = body(home.energyCapacityAvailable, homeName);
         if (!parts) continue;
         return { kind: 'harasser', body: parts, room, name: 'harasser', memory: { priority: 'harasser', destination: room, homeRoom: homeName, deathWarn: parts.length * 3 } };
     }
@@ -218,4 +226,4 @@ function spawned(room, kind) {
 }
 
 module.exports = { spawned, observe, contest, white, spawnOrder, body, reserverBody, reserverOrder, minerHome, expire,
-    harassGap, LOST_TTL, HARASS_GAP, MAX_GAP_FACTOR, CONTEST_TTL, RESERVER_GAP };
+    STRONG, harassGap, LOST_TTL, HARASS_GAP, MAX_GAP_FACTOR, CONTEST_TTL, RESERVER_GAP };

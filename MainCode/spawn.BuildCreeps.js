@@ -135,7 +135,7 @@ var spawn_BuildCreeps = {
             repairMax = controllerWalls.length ? 1 : 0;
         }
 
-        // Under attack: no upgrader unless the controller's timer is critical.
+        // Under attack at RCL8: no upgrader unless the controller's timer is critical (below RCL8 they keep going).
         if (require('system.maintenance').attackHold(thisRoom)) upgraderMax = 0;
 
         let defenderEnergyLim = 780;

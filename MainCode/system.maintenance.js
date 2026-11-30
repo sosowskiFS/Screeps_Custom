@@ -129,12 +129,15 @@ function upkeepDone(controller) {
 // cannot be activated below half less 5,000 (CONTROLLER_DOWNGRADE_SAFEMODE_THRESHOLD), so
 // upgrading resumes just above that to keep it available. shardX W1N9 kept upgrading through an
 // attack with 80 energy stored.
+// Only at RCL8: a room still climbing keeps upgrading through an attack, since holding wastes its
+// upgrade boost and stalls the climb (shardX E29N36 is camped nearly all the time).
 function controllerCritical(controller) {
     const max = typeof CONTROLLER_DOWNGRADE !== 'undefined' && CONTROLLER_DOWNGRADE[controller.level] || 200000;
     return controller.ticksToDowngrade < max / 2;
 }
 function attackHold(room) {
     if (!room || !room.controller || !room.controller.my) return false;
+    if (room.controller.level < 8) return false;
     if (!(Memory.roomsUnderAttack || []).includes(room.name)) return false;
     return !controllerCritical(room.controller);
 }

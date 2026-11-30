@@ -206,6 +206,9 @@ register(['highwayPatrol', 'highwayPatrolNearDeath'], (creep, isRoomAt5) => {
     return;
 });
 
+// One-off: the E17N43 link raider (special.linkRaid).
+register(['linkRaider'], creep => require('special.linkRaid').run(creep));
+
 register(['harasser', 'harasserNearDeath'], (creep, isRoomAt5) => {
     creep_harasser.run(creep); // thinned by the governor only while no hostiles are around
     return;
@@ -256,6 +259,8 @@ tier(['upSupplier', 'upSupplierNearDeath'], creep => {
 tier(['scraper', 'scraperNearDeath', 'salvager', 'salvagerNearDeath', 'highwayPatrol', 'highwayPatrolNearDeath'], OPTIONAL);
 // Raiders are optional while travelling or waiting, but never thinned mid-fight.
 tier(['harasser', 'harasserNearDeath'], creep => creep.room.find(FIND_HOSTILE_CREEPS).length ? ESSENTIAL : OPTIONAL);
+// The link raider times its border hops by the tick: never thinned.
+tier(['linkRaider'], ESSENTIAL);
 tier(['mineralMiner', 'mineralMinerNearDeath'], ECONOMY);
 // Decoys (system.bait) are many on shardX's small CPU: thinned first among the economy creeps.
 tier(['xBait'], ECONOMY);

@@ -128,6 +128,10 @@ function chooseCore(ctx) {
                     const outside = tile => neighbors(tile).filter(n => !inCore.has(n) && n !== m && free(n));
                     // Haulers need a way to the storage besides the miner's tile.
                     if (!outside(t).length) continue;
+                    // The miner walks to its tile (no spawn touches it): it needs a way in from outside
+                    // the core. shard1 E24N58's miner tile had terrain on three sides and the core on the
+                    // rest; one free neighbour was left, and the storage link went on it.
+                    if (!outside(m).length) continue;
                     // Spawn: a ring tile with a free tile outside the core for its creeps.
                     let spawn = ring.find(tile => tile !== t && typeAt[tile] === 'spawn' && outside(tile).length);
                     if (!spawn) {
@@ -242,7 +246,10 @@ function plan(ctx) {
             .sort((a, b) => dist[a] - dist[b])[0];
         const storageAccess = access(core.storage);
         const spawnExit = access(core.spawn);
-        for (const tile of [storageAccess, spawnExit]) {
+        // The miner's tile touches the core, so it is a BFS seed and its kept-clear path below is the
+        // tile alone: keep its way in clear here, or a structure may take it (E24N58: the storage link).
+        const minerAccess = access(core.miner);
+        for (const tile of [storageAccess, spawnExit, minerAccess]) {
             if (tile === undefined) continue;
             forced.add(tile);
             roads.add(tile);

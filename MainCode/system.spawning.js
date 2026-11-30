@@ -203,6 +203,15 @@ function processSpecialSpawnCommands(spawn, thisRoom, energyIndex, spawnRoleCach
         return;
     }
 
+    // One-off: the link raider for Kalgen's E17N43 (special.linkRaid; off there in one switch).
+    const linkRaid = require('special.linkRaid');
+    const lr = linkRaid.spawnOrder(roomName);
+    if (lr && !isSpawnBusy(spawn) && spawn.spawnCreep(lr.body, lr.name, { memory: lr.memory }) === OK) {
+        global.setSpawnBusy(spawn);
+        console.log('[linkRaid] ' + roomName + ': raider spawning');
+        return;
+    }
+
     // A harasser for a remote another player took from this room or holds where it would mine
     // (system.harass): one at a time, rarely; and the reserver that takes the room over once it can.
     const harass = require('system.harass');

@@ -86,13 +86,13 @@ test('off shardX nothing is traded, and simpleAllies\' segment 90 is emptied and
     assert.equal(trade.enabled(), true, 'Memory.settings.tabTrade forces it on');
 });
 
-test('shardX: the six allies are partners with ALLY_LIMIT, an ally who applied is promoted, and the book goes out on segment 99', () => {
+test('shardX: every listed ally are partners with ALLY_LIMIT, an ally who applied is promoted, and the book goes out on segment 99', () => {
     const { g, raw, trade } = setup({ E5N5: {}, E2N2: {} }, { segments: { 99: '' } });
     g.Memory.allySegmentRetired = 1;
     g.Memory.tabtrade = { partners: { kirk: { since: 1, status: 'new', limit: 0, sentV: 0, recvV: 0, sentU: 0, recvU: 0, net: 0, rep: 50, txs: [] } } };
     trade.run();
     const partners = g.Memory.tabtrade.partners;
-    assert.deepEqual(Object.keys(partners).sort(), ['0xDEADFEED', 'Bezoka', 'Digital', 'Screepburner', 'WoodenRobot', 'kirk']);
+    assert.deepEqual(Object.keys(partners).sort(), ['0xDEADFEED', 'Atanner', 'Bezoka', 'Digital', 'Screepburner', 'WoodenRobot', 'kirk']);
     for (const name in partners) {
         assert.equal(partners[name].status, 'active');
         assert.equal(partners[name].limit, trade.ALLY_LIMIT);
@@ -205,6 +205,49 @@ test('applies once to an ally whose book has a discovery endpoint and does not l
     assert.deepEqual(plain(sends).map(s => [s.from, s.res, s.qty, s.to]), [['E30N30', 'energy', 777, 'E31N31']]);
     g.Game.time = 225;
     assert.equal(trade.applyToAllies(), null, 'kirk lists us, Digital asks too much, Screepburner done for now');
+    const apps = trade.applications();
+    assert.equal(apps.kirk, 'listed');
+    assert.equal(apps.Screepburner, 'to apply, applied at 125');
+    assert.equal(apps.Digital, 'endpoint too costly');
+    assert.equal(apps.Bezoka, 'book unread');
+    g.Game.time = 125 + 5000;
+    assert.equal(trade.applyToAllies(), 'Screepburner', 'sent again while they still do not list us');
+});
+
+test('an endpoint asking for another resource is answered while it is cheap enough', () => {
+    const { sends, trade } = setup({ E10N10: { term: { H: 500 } } }, { time: 125 });
+    const t = trade.instance();
+    trade.ensurePartners(t);
+    t.ingest('Bezoka', book({ discovery: { room: 'E12N12', resource: 'H', qty: 1 } }));
+    t.ingest('WoodenRobot', book({ discovery: { room: 'E12N12', resource: 'H', qty: 2000 } }));   // 2.2M credits
+    assert.equal(trade.applyToAllies(), 'Bezoka');
+    assert.deepEqual(plain(sends).map(s => [s.res, s.qty, s.to]), [['H', 1, 'E12N12']]);
+    assert.equal(trade.applications().WoodenRobot, 'endpoint too costly');
+});
+
+test('applications to our endpoint are logged once: a stranger stays new, an ally is noted', () => {
+    const { g, trade } = setup({ E10N10: {}, E20N20: {} }, { time: 205 });
+    g.Memory.allySegmentRetired = 1;
+    const t = trade.instance();
+    trade.ensurePartners(t);
+    g.Memory.tabTradeApplications = { last: 199, log: [] };
+    const tx = (id, from, time, amount, to) => ({ transactionId: id, time, sender: { username: from }, recipient: { username: 'Montblanc' },
+        resourceType: 'energy', amount, from: 'E5N5', to, description: 'tabtrade apply ' + from });
+    g.Game.market.incomingTransactions = [
+        tx('a', 'Stranger', 203, 777, 'E10N10'),
+        tx('b', 'kirk', 202, 777, 'E10N10'),
+        tx('c', 'Other', 201, 500, 'E10N10'),    // not the endpoint's qty
+        tx('d', 'Other2', 201, 777, 'E20N20'),   // not the endpoint's room
+        tx('e', 'Old', 199, 777, 'E10N10'),      // already seen
+    ];
+    t.scan();
+    const found = trade.watchApplications(t);
+    assert.deepEqual(plain(found).map(e => [e.name, e.ally, e.status]), [['Stranger', false, 'new'], ['kirk', true, 'active']]);
+    assert.equal(g.Memory.tabTradeApplications.last, 204);
+    g.Game.time = 215;
+    assert.deepEqual(plain(trade.watchApplications(t)), [], 'each logged once');
+    assert.equal(g.Memory.tabTradeApplications.log.length, 2);
+    assert.match(trade.report(), /applications to us: Stranger \(E5N5, tick 203, new\), kirk/);
 });
 
 test('allies\' requests are digested against what we could send: fill, partial, too far, no surplus, we buy it, no credit', () => {

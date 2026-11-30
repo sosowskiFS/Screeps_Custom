@@ -66,6 +66,36 @@ test('core: Supply centre, storage + spawn + 6 towers ring, miner tile touching 
     assertReachable(walls, result);
 });
 
+test('core: the storage miner tile keeps its way in clear (shard1 E24N58: the storage link took its last free neighbour)', () => {
+    // The source at 44,22 can only be mined from 43,23. Terrain on its east, the core (existing storage and
+    // towers) on its west: 43,24 is the only way in.
+    const walls = terrain((x, y) => x >= 44 || (x === 43 && (y === 21 || y === 22)));
+    const ctx = { sources: [I(44, 22), I(10, 34)], controller: I(19, 10), mineral: I(10, 40) };
+    const core = { [I(42, 24)]: 'storage', [I(40, 22)]: 'spawn', [I(41, 22)]: 'tower', [I(42, 22)]: 'tower',
+        [I(40, 23)]: 'tower', [I(42, 23)]: 'tower', [I(40, 24)]: 'tower', [I(41, 24)]: 'tower' };
+    const result = plan(walls, ctx, core);
+    assert.equal(result.flags.storageMiner, I(43, 23));
+    const all = tilesOf(result);
+    const inCore = t => cheb(t, result.flags.Supply) <= 1;
+    const ways = neighbors(I(43, 23)).filter(n => !walls[n] && !inCore(n) && !all.has(n) && !ctx.sources.includes(n));
+    assert.deepEqual(plain(ways), [I(43, 24)]);
+    assert.ok(result.roads.includes(I(43, 24)) || result.paths.includes(I(43, 24)), 'kept clear');
+    assertReachable(walls, result, core);
+});
+
+test('core: no core whose miner tile has no way in from outside the core', () => {
+    // The only tile beside the source (44,22) is 43,23, and its only other neighbour is 42,24. A storage
+    // already on 42,24 (worth keeping) would wall the miner tile in, so the core goes elsewhere.
+    const walls = terrain((x, y) => x >= 44 || (x === 43 && (y === 21 || y === 22 || y === 24)) || (x === 42 && (y === 22 || y === 23)));
+    const ctx = { sources: [I(44, 22), I(10, 34)], controller: I(36, 30), mineral: I(10, 40) };
+    const typeAt = { [I(42, 24)]: 'storage', [ctx.sources[0]]: 'source', [ctx.sources[1]]: 'source', [ctx.controller]: 'controller', [ctx.mineral]: 'mineral' };
+    const core = P.chooseCore(Object.assign({ walls, typeAt }, ctx));
+    assert.ok(core);
+    assert.notEqual(core.miner, I(43, 23));
+    const inCore = t => cheb(t, core.center) <= 1;
+    assert.ok(neighbors(core.miner).some(n => !walls[n] && !typeAt[n] && !inCore(n)), 'a way in to the miner tile');
+});
+
 test('labs: all 10 in reaction range of the 2 inputs, and the lab worker reaches them from 2 road tiles', () => {
     const result = plan(terrain(() => false), OPEN);
     const labs = result.structures.lab;
@@ -1069,12 +1099,35 @@ test('a miner work tile walled in by the plan is found, with the extensions besi
     const found = builder.sealedWorkTiles(plan, () => false, fixed);
     assert.equal(found.length, 1);
     assert.equal(found[0].name, 'storageMiner');
-    assert.deepEqual(plain(found[0].freeable).sort((a, b) => a - b), [I(40, 45), I(41, 43), I(41, 44)]);
+    // The extensions first; the storage link (beside the storage) only after them.
+    assert.deepEqual(plain(found[0].freeable).slice(0, 3).sort((a, b) => a - b), [I(40, 45), I(41, 43), I(41, 44)]);
+    assert.deepEqual(plain(found[0].freeable).slice(3), [I(40, 43)]);
+    assert.deepEqual(plain(found[0].kinds), ['extension', 'extension', 'extension', 'link']);
     // One neighbour left free: fine. The Supply tile (walled in on purpose) is never checked.
     plan.structures.extension = [I(41, 43), I(40, 45)];
     assert.deepEqual(plain(builder.sealedWorkTiles(plan, () => false, fixed)), []);
 });
 
+
+test('a miner tile sealed by the storage link: the link makes way (shard1 E24N58 43,23)', () => {
+    const { harness, plain } = require('./harness');
+    const builder = harness().load('base.builder');
+    const I = (x, y) => x * 50 + y;
+    // Terrain at 43,22, 44,23 and 44,24, the source at 44,22, the core on 42,22-42,24, the storage link on 43,24.
+    const walls = new Set([I(43, 22), I(44, 23), I(44, 24), I(44, 25)]);
+    const plan = { flags: { Supply: I(41, 23), storageMiner: I(43, 23) }, structures: {
+        tower: [I(42, 22), I(42, 23)], storage: [I(42, 24)], link: [I(7, 32), I(17, 12), I(7, 33), I(43, 24)] } };
+    const found = builder.sealedWorkTiles(plan, t => walls.has(t), new Set([I(44, 22)]));
+    assert.equal(found.length, 1);
+    assert.deepEqual(plain(found[0].freeable), [I(43, 24)]);
+    assert.deepEqual(plain(found[0].kinds), ['link']);
+    // A source link beside an upgrade miner's tile is not moved: it would lose its role.
+    const far = { flags: { upgradeMiner: I(8, 33) }, structures: { storage: [I(42, 24)], link: [I(7, 32)] } };
+    const fenced = t => t !== I(7, 32) && Math.abs(((t / 50) | 0) - 8) <= 1 && Math.abs(t % 50 - 33) <= 1 && t !== I(8, 33);
+    const sealed = builder.sealedWorkTiles(far, fenced, new Set());
+    assert.equal(sealed.length, 1);
+    assert.deepEqual(plain(sealed[0].freeable), []);
+});
 
 test('open ground just behind the ring is in its depth (E39N34 13,11: in neither the ring nor the depth before)', () => {
     const { harness } = require('./harness');

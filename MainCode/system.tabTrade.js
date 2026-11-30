@@ -37,18 +37,22 @@
 // replace the first) and the market's deal ticks. Runs last in the tick.
 //
 // Memory.tabtrade: TabTrade's own state (orders, partners, ledgers, partners' books). Memory.tabTradeApplied
-// [ally] = tick we applied to them. Console: trade.partners(), trade.quotes('XKHO2'), tradeReport().
+// [ally] = tick we applied to them. Memory.tabTradeApplications: incoming applications (anyone sending exactly
+// our endpoint's qty to its room), each logged to the console once. Console: trade.partners(),
+// trade.quotes('XKHO2'), tradeReport().
 const TabTrade = require('tabtrade');
 
-const ALLIES = ['Bezoka', '0xDEADFEED', 'Digital', 'kirk', 'Screepburner', 'WoodenRobot'];
+const ALLIES = ['Bezoka', '0xDEADFEED', 'Digital', 'kirk', 'Screepburner', 'WoodenRobot', 'Atanner'];
 const SHARDS = new Set(['shardX']);
 const SEGMENT = 99;
 const OLD_SEGMENT = 90;            // simpleAllies'
 const ALLY_LIMIT = 50e6;           // credit an ally may owe us (shardX prices: T3 ~6,000, energy ~200, battery ~1,400)
 const TRUST_MAX = 500e6;
 const DISCOVERY_QTY = 777;
-const REAPPLY = 20000;
-const MAX_APPLY_QTY = 5000;        // an ally's discovery asking for more energy than this is not answered
+const REAPPLY = 5000;              // re-sent while their book still doesn't list us
+const MAX_APPLY_QTY = 5000;        // energy we always answer an ally's endpoint with, priced or not
+const APPLY_VALUE_MAX = 1.5e6;     // any endpoint worth more than this (qty x reference price) is not answered
+const APPLICATION_LOG = 50;        // incoming applications kept (Memory.tabTradeApplications.log)
 const REFRESH = 100;
 const FILL_EVERY = 10;
 const ASK_FACTOR = 0.9;
@@ -369,7 +373,7 @@ function exposure(name) {
 
 // The cheapest room to deliver `qty` of `res` to `to`, after what this run already took from each.
 // `limited`: energy and batteries only from what a room may give (spareIn).
-function source(res, qty, to, taken, limited = true) {
+function source(res, qty, to, taken, limited = true, min = MIN_FILL) {
     let best = null;
     for (const room of owned()) {
         const t = room.terminal;
@@ -377,7 +381,7 @@ function source(res, qty, to, taken, limited = true) {
         const took = taken[room.name] || { res: {}, energy: 0 };
         const cap = limited ? spareIn(room, res) : Infinity;
         const n = Math.min(qty, amount(t, res) - (took.res[res] || 0), cap - (took.res[res] || 0));
-        if (n < MIN_FILL) continue;
+        if (n < min) continue;
         const cost = require('runtime.world').transactionCost(n, room.name, to);
         const energy = amount(t, RESOURCE_ENERGY) - took.energy - (res === RESOURCE_ENERGY ? n : 0);
         if (energy - cost < TERMINAL_FLOOR) continue;
@@ -472,26 +476,77 @@ function demand(t) {
 }
 
 // ---------------------------------------------------------------- applying to allies
-// An ally whose book has a discovery endpoint and doesn't list us: send exactly what it asks, once per
-// REAPPLY ticks, one a tick, from the room it costs least.
+// TabTrade on the ally's side only recognises us once we've sent exactly their endpoint's qty of its
+// resource to its room (they then list us, as 'new' until they approve). Every ally whose book has an
+// endpoint and doesn't list us gets one, again every REAPPLY ticks until they do, one ally a call, from
+// the room it costs least. Endpoints worth more than APPLY_VALUE_MAX aren't answered (energy up to
+// MAX_APPLY_QTY always is).
+function applyCheck(name, me) {
+    const b = ((Memory.tabtrade || {}).book || {})[name];
+    if (!b) return { status: 'book unread' };
+    if (b.error) return { status: 'book unreadable', reason: b.error };
+    if (b.partners && b.partners[me]) return { status: 'listed' };
+    const d = b.discovery;
+    if (!d || !d.room || !d.resource || !(d.qty > 0)) return { status: 'no endpoint' };
+    const value = d.qty * (price(d.resource) || Infinity);
+    if (!(d.resource === RESOURCE_ENERGY && d.qty <= MAX_APPLY_QTY) && !(value <= APPLY_VALUE_MAX)) return { status: 'endpoint too costly', d };
+    return { status: 'to apply', d };
+}
 function applyToAllies() {
-    const s = Memory.tabtrade || {};
     const me = username();
     const applied = Memory.tabTradeApplied || (Memory.tabTradeApplied = {});
     for (const name of ALLIES) {
-        const b = (s.book || {})[name];
-        if (!b || b.error || !b.discovery || (b.partners && b.partners[me])) continue;
+        const c = applyCheck(name, me);
+        if (c.status !== 'to apply') continue;
         if (applied[name] && Game.time - applied[name] < REAPPLY) continue;
-        const d = b.discovery;
-        if (d.resource !== RESOURCE_ENERGY || d.qty > MAX_APPLY_QTY) continue;
-        const from = source(RESOURCE_ENERGY, d.qty, d.room, {}, false);
+        const d = c.d;
+        const from = source(d.resource, d.qty, d.room, {}, false, 1);
         if (!from || from.qty !== d.qty) continue;
-        if (send(from.room, RESOURCE_ENERGY, d.qty, d.room, 'tabtrade apply ' + me) === OK) {
+        if (send(from.room, d.resource, d.qty, d.room, 'tabtrade apply ' + me) === OK) {
             applied[name] = Game.time;
+            console.log('[tabtrade] applied to ' + name + ': ' + d.qty + ' ' + d.resource + ' to ' + d.room + ' from ' + from.room.name);
             return name;
         }
     }
     return null;
+}
+// Where our application to each ally stands (tradeReport()).
+function applications() {
+    const me = username(), applied = Memory.tabTradeApplied || {}, out = {};
+    for (const name of ALLIES) {
+        const c = applyCheck(name, me);
+        out[name] = c.status + (c.status !== 'listed' && applied[name] ? ', applied at ' + applied[name] : '') + (c.reason ? ' (' + c.reason + ')' : '');
+    }
+    return out;
+}
+
+// ---------------------------------------------------------------- applications to us
+// Anyone sending exactly our endpoint's qty of its resource to its room has applied (TabTrade lists a
+// stranger as 'new', with applicantLimit credit; an ally is a partner already and is simply logged). Each
+// is logged to the console once and kept in Memory.tabTradeApplications.log, newest last.
+function watchApplications(t) {
+    const d = discovery();
+    const mem = Memory.tabTradeApplications || (Memory.tabTradeApplications = { last: Game.time - 1, log: [] });
+    const last = mem.last;
+    mem.last = Game.time - 1;   // incomingTransactions holds what completed before this tick
+    if (!d) return [];
+    const me = username(), found = [];
+    for (const tx of Game.market.incomingTransactions || []) {
+        if (tx.time <= last) break;   // newest first
+        const from = tx.sender && tx.sender.username;
+        if (tx.order || !from || from === me) continue;
+        if (tx.amount !== d.qty || tx.to !== d.room || tx.resourceType !== d.resource) continue;
+        const p = t.partners()[from];
+        const entry = { name: from, tick: tx.time, room: tx.from, ally: ALLIES.includes(from), status: p ? p.status : 'not added' };
+        found.push(entry);
+        mem.log.push(entry);
+        console.log('[tabtrade] application from ' + from + ' (' + tx.from + ', tick ' + tx.time + '): ' +
+            (entry.ally ? 'an ally, already a partner' : entry.status === 'new'
+                ? "listed as 'new' with no credit; trade.addPartner('" + from + "', 50e6) to accept, trade.setPartner('" + from + "', {status: 'blocked'}) to refuse"
+                : 'status ' + entry.status));
+    }
+    if (mem.log.length > APPLICATION_LOG) mem.log.splice(0, mem.log.length - APPLICATION_LOG);
+    return found;
 }
 
 // ---------------------------------------------------------------- tick
@@ -509,6 +564,7 @@ function run() {
         if (Game.time % REFRESH === 25) applyToAllies();   // off the market's deal ticks (send refuses % 50)
         if (Game.time % DEMAND_EVERY === 75) demand(t);
         t.run();
+        if (Game.time % FILL_EVERY === 5) watchApplications(t);   // after TabTrade's scan has booked them
     } catch (err) {
         console.log('tabTrade: ' + (err && err.stack || err));
     }
@@ -536,6 +592,12 @@ function report() {
     lines.push('  our bids: ' + (Object.keys(o.buy).map(r => r + '@' + o.buy[r].bid + ' ' + JSON.stringify(o.buy[r].rooms)).join(', ') || 'none'));
     lines.push('  our asks: ' + (Object.keys(o.sell).map(r => r + '@' + o.sell[r].ask + ' x' + (o.sell[r].qty || '-')).join(', ') || 'none'));
     lines.push('  queued deliveries: ' + (s.actions || []).length);
+    const apps = applications();
+    lines.push('  our applications: ' + Object.keys(apps).map(n => n + ' ' + apps[n]).join('; '));
+    const d = discovery();
+    lines.push('  our endpoint: ' + (d ? d.qty + ' ' + d.resource + ' to ' + d.room : 'none'));
+    const log = (Memory.tabTradeApplications && Memory.tabTradeApplications.log) || [];
+    lines.push('  applications to us: ' + (log.slice(-10).map(e => e.name + ' (' + e.room + ', tick ' + e.tick + ', ' + (e.ally ? 'ally' : e.status) + ')').join(', ') || 'none'));
     return lines.join('\n');
 }
 // Console: tradeDemand() — allies' open requests and what we can do about each (Memory.tabTradeDemand).
@@ -557,5 +619,5 @@ function reset() {
     offerCache = { t: -Infinity, left: {} };
 }
 
-module.exports = { demand, demandReport, evaluate, spareIn, run, enabled, offers, boostBids, energyBids, refreshOrders, fillBids, applyToAllies, retireOldSegment,
+module.exports = { demand, demandReport, evaluate, spareIn, run, enabled, offers, boostBids, energyBids, refreshOrders, fillBids, applyToAllies, applications, watchApplications, retireOldSegment,
     ensurePartners, instance, exposure, consoleApi, report, reset, ALLIES, SHARDS, SEGMENT, ALLY_LIMIT, ASK_FACTOR, BID_FACTOR };

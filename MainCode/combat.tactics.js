@@ -141,6 +141,13 @@ function unsafeToEnter(roomName) {
     return intel.isDangerous(roomName);
 }
 
+// Another player's room with towers (by the remote intel): never a way out.
+function towerRoom(roomName) {
+    const intel = Memory.remoteIntel && Memory.remoteIntel[roomName];
+    if (!intel || !intel.o || !intel.tw || intel.o === 'Montblanc') return false;
+    return !(Memory.whiteList || []).includes(intel.o);
+}
+
 // ---------------------------------------------------------------- kiting (combat.kite)
 // The room as the kite planner sees it, per tick: terrain costs (a road 1, plain 2, swamp 10, a wall 0),
 // where our creeps and hostiles can stand (our ramparts stop hostiles, theirs us), the tiles creeps
@@ -181,11 +188,17 @@ function kiteRoom(room) {
         if (g.memory && (g.memory.guardSquad || g.memory.priority === 'roomGuard' || g.memory.priority === 'defender')) haven(g.pos, 1);
     }
     const firstBlocked = new Set(runtimeCache.find(room, FIND_CREEPS).map(o => o.pos.x * 50 + o.pos.y));
+    // Exits into rooms with nothing dangerous: no armed hostile seen there, and not another player's room with
+    // towers (unsafeToEnter does not see towers in a room out of sight). A border tile into any other room is
+    // no tile to stand on: left on it, a creep is carried over the border at the end of the tick. A raider
+    // kiting a guard in E18N43 could have fled into Kalgen's six towers in E17N43 that way.
     const exits = new Set();
     const describe = Game.map.describeExits ? Game.map.describeExits(room.name) || {} : {};
     for (let i = 0; i < 50; i++) for (const [x, y] of [[i, 0], [i, 49], [0, i], [49, i]]) {
         const k = x * 50 + y, next = describe[EXIT_DIR(x, y)];
-        if (walk[k] && next && !unsafeToEnter(next)) exits.add(k);
+        if (!walk[k] || !next) continue;
+        if (!unsafeToEnter(next) && !towerRoom(next)) exits.add(k);
+        else walk[k] = 0;
     }
     const threats = threatsAround(room.name).map(({ t, x, y }) => {
         const { weight, move } = moveStats(t);

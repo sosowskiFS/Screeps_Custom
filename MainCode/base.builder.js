@@ -802,7 +802,7 @@ function replacementTile(room, plan, kind) {
 const RELOCATABLE = new Set(['powerSpawn', 'factory', 'terminal', 'nuker', 'observer', 'extension', 'spawn']);
 const RELOCATE_RANGE = 8;
 
-function relocate(room, plan, kind, from, live, before, occupied, range = RELOCATE_RANGE) {
+function relocate(room, plan, kind, from, live, before, occupied, range = RELOCATE_RANGE, accept = () => true) {
     // The core's tiles are its point: a tower or the first spawn elsewhere is out of the supplier's reach.
     // A tile refused for now (a stray terminal still needs it for access) waits for that to move.
     if (kind === 'tower' || (kind === 'spawn' && from === plan.structures.spawn[0])) return undefined;
@@ -817,7 +817,7 @@ function relocate(room, plan, kind, from, live, before, occupied, range = RELOCA
     for (let x = Math.max(2, ax - range); x <= Math.min(47, ax + range); x++) {
         for (let y = Math.max(2, ay - range); y <= Math.min(47, ay + range); y++) {
             const t = x * 50 + y;
-            if (!live.walkable[t] || occupied.has(t) || reserved.has(t) || behindWall(room, plan, t, type)) continue;
+            if (!live.walkable[t] || occupied.has(t) || reserved.has(t) || !accept(t) || behindWall(room, plan, t, type)) continue;
             // Nearest by walking, not by range (a tile behind a terrain wall is near by range).
             tiles.push([terrainWalk(room, anchor)[t], t]);
         }
@@ -845,8 +845,12 @@ function relocate(room, plan, kind, from, live, before, occupied, range = RELOCA
 // terminal, three extensions and its source round it, and no miner could get there. Checked every build
 // pass: a sealed tile gets one extension beside it (one that opens onto walkable ground itself) moved
 // elsewhere (relocate), and the freed tile kept clear as a planned path (the migration takes the old
-// extension down first, and nothing is planned there again). The Supply tile is meant to be walled in:
-// its supplier is spawned onto it.
+// extension down first, and nothing is planned there again). With no such extension, the storage link
+// (a planned link within 3 of the storage) moves instead, to a free tile within 3 of the storage and
+// more than 4 from the controller, so it still reads as the storage link: shard1 E24N58's miner tile
+// 43,23 had terrain on three sides, the core on four, and the storage link on the last one; its source
+// can only be mined from that tile and stood idle while the miner queued outside. The Supply tile is
+// meant to be walled in: its supplier is spawned onto it.
 const WORK_FLAGS = ['storageMiner', 'upgradeMiner'];
 // Pure: the sealed miner work tiles of a plan, each with the extensions beside it that could make way
 // (an extension whose tile opens onto walkable ground). wall(t), fixed: Set of source/mineral/controller tiles.
@@ -866,11 +870,17 @@ function sealedWorkTiles(plan, wall, fixed) {
         return out;
     };
     const open = t => !wall(t) && !kindAt.has(t) && !fixed.has(t) && !parked.has(t);
+    const storage = ((plan.structures || {}).storage || [])[0];
+    const cheb = (a, b) => Math.max(Math.abs(((a / 50) | 0) - ((b / 50) | 0)), Math.abs(a % 50 - b % 50));
+    // Extensions first (cheap, no role); the storage link only when no extension can make way.
+    const movable = n => kindAt.get(n) === 'extension' ? 1 : kindAt.get(n) === 'link' && storage !== undefined && cheb(n, storage) <= 3 ? 2 : 0;
     const out = [];
     for (const name of WORK_FLAGS) {
         const tile = (plan.flags || {})[name];
         if (tile === undefined || around(tile).some(open)) continue;
-        out.push({ name, tile, freeable: around(tile).filter(n => kindAt.get(n) === 'extension' && around(n).some(m => m !== tile && open(m))) });
+        const freeable = around(tile).filter(n => movable(n) && around(n).some(m => m !== tile && open(m)));
+        freeable.sort((a, b) => movable(a) - movable(b));
+        out.push({ name, tile, freeable, kinds: freeable.map(n => kindAt.get(n)) });
     }
     return out;
 }
@@ -881,12 +891,12 @@ function openWorkTiles(room, plan) {
     for (const o of runtimeCache.find(room, FIND_SOURCES).concat(runtimeCache.find(room, FIND_MINERALS))) fixed.add(tileOf(o.pos));
     if (room.controller) fixed.add(tileOf(room.controller.pos));
     let changed = false;
-    for (const { name, freeable } of sealedWorkTiles(plan, t => terrain.get((t / 50) | 0, t % 50) & TERRAIN_MASK_WALL, fixed)) {
+    for (const { name, freeable, kinds } of sealedWorkTiles(plan, t => terrain.get((t / 50) | 0, t % 50) & TERRAIN_MASK_WALL, fixed)) {
         if (!freeable.length) {
-            if (Game.time % 1000 === 0) console.log('[base] ' + room.name + ': the ' + name + ' tile is walled in and no extension beside it can make way');
+            if (Game.time % 1000 === 0) console.log('[base] ' + room.name + ': the ' + name + ' tile is walled in and nothing beside it can make way');
             continue;
         }
-        const from = freeable[0];
+        const from = freeable[0], kind = kinds[0];
         const live = liveState(room);
         const before = connectivity.status(live.walkable, live.req);
         const occupied = new Set();
@@ -895,7 +905,11 @@ function openWorkTiles(room, plan) {
         }
         for (const site of runtimeCache.find(room, FIND_MY_CONSTRUCTION_SITES)) occupied.add(tileOf(site.pos));
         occupied.add(from);
-        if (relocate(room, plan, 'extension', from, live, before, occupied) === undefined) continue;
+        // The storage link stays a storage link (system.industry: within 3 of the storage, not the controller's).
+        const moved = kind === 'link'
+            ? relocate(room, plan, 'link', from, live, before, occupied, 3, t => !room.controller || room.controller.pos.getRangeTo((t / 50) | 0, t % 50) > 4)
+            : relocate(room, plan, 'extension', from, live, before, occupied);
+        if (moved === undefined) continue;
         const stored = Memory.basePlan[room.name];
         plan.paths = plan.paths.concat(from);
         stored.p = pack(plan.paths);

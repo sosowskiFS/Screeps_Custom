@@ -1,3 +1,4 @@
+const linkRaid = require('special.linkRaid');
 const runtimeCache = require('runtime.cache');
 // system.observers — Screeps tick subsystem.
 const { getEnergyIndex } = require('spawn.state');
@@ -23,6 +24,9 @@ function handleRoomOperations(thisRoom) {
     const observedRoomName = observationPointer[2];
     const observedRoom = Game.rooms[observedRoomName];
 
+    // One-off: E19N44 watches the two links on Kalgen's E17N43 border (special.linkRaid; off there in one switch).
+    linkRaid.look(roomName);
+
     // Handle observer operations - only process if we have vision of the observed room
     if (Memory.postObserveTick && observedRoom) {
         handleObservedRoomOperations(thisRoom, observedRoom, roomName, observedRoomName);
@@ -44,7 +48,7 @@ function handleRoomOperations(thisRoom) {
     if (Game.time % 20 === 0 && observationPointer && Memory.observerList[roomName] && Memory.observerList[roomName].length > 0) {
         // A disabled remote due its safety check takes priority over the normal sweep.
         // ...then a claimed room nobody has looked at for a while (system.badRooms).
-        operateObserver(roomName, remoteMining.observeRequest(roomName) || badRooms.observeRequest(roomName) ||
+        operateObserver(roomName, linkRaid.observeRequest(roomName) || remoteMining.observeRequest(roomName) || badRooms.observeRequest(roomName) ||
             expansion.observeRequest(roomName) || observedRoomName);
     }
 

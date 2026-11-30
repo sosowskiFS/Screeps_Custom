@@ -9,22 +9,30 @@ function base() {
     return { h, g };
 }
 
-test('under attack, no energy into the controller unless its timer is under half (safe mode stays available)', () => {
+test('under attack at RCL8, no energy into the controller unless its timer is under half (safe mode stays available)', () => {
     const { h, g } = base();
     const m = h.load('system.maintenance');
-    const room = { name: 'W1N9', controller: { my: true, level: 7, ticksToDowngrade: 140000 } };
+    const room = { name: 'W1N9', controller: { my: true, level: 8, ticksToDowngrade: 190000 } };
     assert.equal(m.attackHold(room), false, 'not under attack');
     g.Memory.roomsUnderAttack = ['W1N9'];
     assert.equal(m.attackHold(room), true);
-    room.controller.ticksToDowngrade = 74000;
+    room.controller.ticksToDowngrade = 99000;
     assert.equal(m.attackHold(room), false, 'critical: upgrade to keep safe mode');
+});
+
+test('below RCL8 a room keeps upgrading under attack', () => {
+    const { h, g } = base();
+    const m = h.load('system.maintenance');
+    g.Memory.roomsUnderAttack = ['W1N9'];
+    const room = { name: 'W1N9', controller: { my: true, level: 7, ticksToDowngrade: 140000 } };
+    assert.equal(m.attackHold(room), false);
 });
 
 test('a held upgrader does nothing (no withdraw, no upgrade)', () => {
     const { h, g } = base();
     g.Memory.roomsUnderAttack = ['W1N9'];
     const calls = [];
-    const room = { name: 'W1N9', controller: { my: true, level: 7, ticksToDowngrade: 140000 } };
+    const room = { name: 'W1N9', controller: { my: true, level: 8, ticksToDowngrade: 190000 } };
     const creep = { room, ticksToLive: 1000, memory: { priority: 'upgrader', deathWarn: 0, homeRoom: 'W1N9' },
         store: { energy: 50 }, getActiveBodyparts: () => 10,
         upgradeController: () => calls.push('upgrade'), withdraw: () => calls.push('withdraw'), travelTo: () => calls.push('move') };

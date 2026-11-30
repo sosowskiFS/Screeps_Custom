@@ -419,3 +419,19 @@ test('after a border hop it waits longer when it cannot see the room it left, an
     Object.assign(creep, { heals: false, hits: 100 });
     assert.equal(waits(), false);
 });
+
+test('E19N44 harassers beat two of Kalgen\'s 5 RANGED_ATTACK + 5 HEAL guards; other homes keep the cheap body', () => {
+    const { g, harass } = setup();
+    const strong = plain(harass.body(12900, 'E19N44'));
+    const count = t => strong.filter(p => p === t).length;
+    assert.deepEqual([count('ranged_attack'), count('heal'), count('move'), strong.length], [15, 10, 25, 50]);
+    assert.equal(strong[49], 'heal', 'HEAL last');
+    const intel = require('./harness').harness().load('combat.intel');
+    const us = { dps: 150, heal: 120, ehp: 5000 }, two = { dps: 100, heal: 120, ehp: 4000 };
+    assert.equal(intel.verdictFor(us, two), 'win');
+    assert.equal(plain(harass.body(12900, 'H')).length, 8, 'another home: 3 RANGED_ATTACK + HEAL');
+    assert.equal(plain(harass.body(5000, 'E19N44')).length, 8, 'E19N44 short of 6,000: the usual body');
+    harass.contest('R2', 'E19N44', 'Kalgen', g.Game.time);
+    g.Game.rooms.E19N44 = { name: 'E19N44', controller: { my: true }, energyCapacityAvailable: 12900 };
+    assert.equal(harass.spawnOrder('E19N44').body.length, 50);
+});

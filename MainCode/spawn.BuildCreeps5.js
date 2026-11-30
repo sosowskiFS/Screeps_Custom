@@ -146,7 +146,7 @@ var spawn_BuildCreeps5 = {
         const lowCpu = this.lowCpuStaffing(thisRoom, { upgraderMax, upgraderConfig, upSupplierMax, minerMax, repairMax, salvagerMax, muleMax, distributorMax, pNeedDist,
             surplusUpgrade: !!(flow && flow.rcl8Upgrader) });
         ({ upgraderMax, upgraderConfig, upSupplierMax, minerMax, repairMax, salvagerMax, muleMax, distributorMax } = lowCpu);
-        // Under attack: no upgrader (upkeep included) unless the controller's timer is critical.
+        // Under attack at RCL8: no upgrader (upkeep included) unless the controller's timer is critical.
         if (maintenance.attackHold(thisRoom)) upgraderMax = 0;
         // No more upgrader WORK than the links can keep fed (capUpgraders).
         ({ upgraderMax, upgraderConfig } = this.capUpgraders(thisRoom, upgraderMax, upgraderConfig));

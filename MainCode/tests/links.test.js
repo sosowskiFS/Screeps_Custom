@@ -106,17 +106,21 @@ test('the upgrade link dry and an upgrader beside it out of energy: the supplier
     g.Game.time++;
     assert.equal(sup.energyTarget(creep, up, null), null);
     up.store.energy = 20;
-    // Under attack upgraders hold on purpose.
+    // Under attack below RCL8 upgraders keep going; at RCL8 they hold on purpose.
     g.Memory.roomsUnderAttack = ['R'];
     room.controller.ticksToDowngrade = 140000;
-    g.CONTROLLER_DOWNGRADE = { 7: 150000 };
+    g.CONTROLLER_DOWNGRADE = { 7: 150000, 8: 200000 };
+    g.Game.time++;
+    assert.equal(sup.energyTarget(creep, up, null), up, 'RCL7: keeps upgrading under attack');
+    room.controller.level = 8;
+    room.controller.ticksToDowngrade = 190000;
     g.Game.time++;
     assert.equal(sup.energyTarget(creep, up, null), null);
 });
 
 
 // shardX: big upgraders idle by a dry upgrade link, the storage full.
-function feedCase({ upEnergy = 50, hubEnergy = 800, stored = 500000, upgraderAt = [31, 31], attacked = false } = {}) {
+function feedCase({ upEnergy = 50, hubEnergy = 800, stored = 500000, upgraderAt = [31, 31], attacked = false, level = 7 } = {}) {
     const { h, g } = base();
     const up = link('up', 30, 30, upEnergy), hub = link('hub', 10, 10, hubEnergy);
     const sent = [];
@@ -124,10 +128,10 @@ function feedCase({ upEnergy = 50, hubEnergy = 800, stored = 500000, upgraderAt 
     g.Memory.linkRoles = { R: { up: 'up', store: 'hub', senders: [] } };
     g.Game.getObjectById = id => ({ up, hub })[id];
     const creeps = upgraderAt ? [{ memory: { priority: 'upgrader' }, pos: near(upgraderAt[0], upgraderAt[1]) }] : [];
-    const room = { name: 'R', controller: { my: true, level: 7, ticksToDowngrade: 200000 }, storage: { store: { energy: stored } },
+    const room = { name: 'R', controller: { my: true, level, ticksToDowngrade: 200000 }, storage: { store: { energy: stored } },
         find: type => (type === g.FIND_MY_CREEPS ? creeps : []) };
     g.Memory.roomsUnderAttack = attacked ? ['R'] : [];
-    g.CONTROLLER_DOWNGRADE = { 7: 150000 };
+    g.CONTROLLER_DOWNGRADE = { 7: 150000, 8: 200000 };
     return { h, g, room, up, hub, sent, links: h.load('system.links') };
 }
 
@@ -146,8 +150,12 @@ test('the storage link feeds a low upgrade link while an upgrader stands by it',
     c = feedCase({ hubEnergy: 400, upEnergy: 150 });
     c.links.runLinks(c.room);
     assert.deepEqual(c.sent, [], '650 of room: 400 is not enough');
-    // No upgrader in place, the link not low, the storage short, or under attack: no feed.
-    for (const opts of [{ upgraderAt: null }, { upgraderAt: [40, 40] }, { upEnergy: 300 }, { stored: 5000 }, { attacked: true }]) {
+    // Under attack below RCL8 it still feeds.
+    c = feedCase({ attacked: true });
+    c.links.runLinks(c.room);
+    assert.deepEqual(c.sent, [['hub', 'up', 750]], 'RCL7 under attack');
+    // No upgrader in place, the link not low, the storage short, or under attack at RCL8: no feed.
+    for (const opts of [{ upgraderAt: null }, { upgraderAt: [40, 40] }, { upEnergy: 300 }, { stored: 5000 }, { attacked: true, level: 8 }]) {
         c = feedCase(opts);
         c.links.runLinks(c.room);
         assert.deepEqual(c.sent, [], JSON.stringify(opts));
