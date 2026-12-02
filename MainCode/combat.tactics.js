@@ -96,7 +96,14 @@ function armedThreats(room) {
 // border used to stop right behind it, and was shot again as soon as its attacker followed.
 // Returns { t, x, y } (x, y may lie outside 0..49).
 const ACROSS = { 1: [0, -49], 3: [49, 0], 5: [0, 49], 7: [-49, 0] };
+// Once per room per tick (read-only for callers): every path search through a room with hostiles
+// asks again for each room it opens (markDanger), as do escape() and the governor's danger check.
 function threatsAround(roomName) {
+    const tick = runtimeCache.current();
+    const cache = tick.threatsAround || (tick.threatsAround = Object.create(null));
+    return cache[roomName] || (cache[roomName] = threatsAroundNow(roomName));
+}
+function threatsAroundNow(roomName) {
     const list = armedThreats(Game.rooms[roomName]).map(t => ({ t, x: t.pos.x, y: t.pos.y }));
     const exits = (Game.map.describeExits && Game.map.describeExits(roomName)) || {};
     for (const dir in exits) {
@@ -636,6 +643,8 @@ function regroup(creep) {
 // Run one tick of combat. Returns false when the room holds no hostiles (caller continues
 // its normal routine). opts.transit: the creep is passing through; only fight what is near.
 // opts.focus: the target to run down instead of the room's shared focus (a harasser finishing a fighter off).
+// opts.commit: the caller has played the fight out (combat.intel.simulate) and wins it: the room's totals
+// don't call a retreat or a hold, only its own retreat line (LOW_HEALTH, or about to die) does.
 function fight(creep, opts = {}) {
     const room = creep.room;
     const roomIntel = intel.roomIntel(room);
@@ -648,8 +657,9 @@ function fight(creep, opts = {}) {
     const incoming = incomingDamage(creep, threats);
     const dying = creep.hits < creep.hitsMax * LOW_HEALTH || incoming >= creep.hits;
     let mode = 'engage';
-    if (threats.length) {
-        if (roomIntel.verdict === 'lose' || dying) mode = 'retreat';
+    if (dying) mode = 'retreat';
+    else if (threats.length && !opts.commit) {
+        if (roomIntel.verdict === 'lose') mode = 'retreat';
         else if (roomIntel.verdict === 'even') mode = 'hold';
     }
     if (roomIntel.verdict === 'lose') intel.markOutmatched(room.name);
@@ -1034,13 +1044,38 @@ function guardRepairs(creep) {
 // While armed hostiles are in the creep's room, every travelTo this tick keeps out of their reach
 // (markDanger) and is planned afresh, as they move: a cached path planned before they came led back
 // into them. Workers then go around attackers instead of only running from them.
+//
+// Planned afresh only when the hostiles moved (or came, or went): the room's threats and where they
+// stand (threatSignature) differ from the creep's last tick, or it wasn't routing round them last
+// tick. Campers standing still keep the path planned round them. Every tick used to be a new search
+// for every creep in a held room: shardX's remote haulers and decoys, 1.6 CPU a search, 15 CPU a tick
+// (2026-12-01 profile). Heap: creep name -> { sig, t }.
+const routeSigs = Object.create(null);
+function threatSignature(roomName) {
+    const tick = runtimeCache.current();
+    const cache = tick.threatSig || (tick.threatSig = Object.create(null));
+    if (cache[roomName] === undefined) {
+        cache[roomName] = roomName + ';' + threatsAround(roomName).map(v => v.t.id + ':' + v.x + ',' + v.y).join('|');
+    }
+    return cache[roomName];
+}
+function replanNeeded(creep) {
+    const sig = threatSignature(creep.room.name);
+    const last = routeSigs[creep.name];
+    routeSigs[creep.name] = { sig, t: Game.time };
+    if (Game.time % 100 === 0) {
+        for (const name in routeSigs) if (Game.time - routeSigs[name].t > 100) delete routeSigs[name];
+    }
+    return !last || last.sig !== sig || Game.time - last.t > 1;
+}
 function routeAround(creep) {
     if (creep._routeAround) return;
     const travelTo = creep.travelTo;
     if (typeof travelTo !== 'function') return;
     creep._routeAround = true;
+    const replan = replanNeeded(creep);
     creep.travelTo = (target, options = {}) => travelTo.call(creep, target, Object.assign({}, options, {
-        repath: 1,
+        repath: replan ? 1 : options.repath,
         roomCallback: (name, matrix) => avoidReach(name, options.roomCallback ? options.roomCallback(name, matrix) || matrix : matrix),
     }));
 }

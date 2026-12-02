@@ -108,6 +108,86 @@ function verdictFor(us, them) {
     return 'even';
 }
 
+// ---------------------------------------------------------------- fight simulation
+// verdictFor weighs totals: full damage and healing until the last hit point. But damage takes a creep's parts
+// front to back (a creep with h hits has its last ceil(h / 100) parts working), so a kiter with RANGED_ATTACK
+// in front (combat.bodies.order) loses firepower with every hit, and the healing on one target is only that of
+// the healers near it. simulate() plays the fight tick by tick: our side's damage on their first creep (the
+// focus) against the healing that reaches it, then the next; all their damage (DECISIVE times over, the
+// margin) on our first creep, healed by all of ours, until it falls to `floor` of its hits (it pulls out: a
+// harasser's or guard's retreat line) and the next takes over. shardX E18N44: a 22 RANGED_ATTACK guard took
+// one of Kalgen's two guardians down to 600 hits, the totals turned 'even' as its front parts went, and it
+// backed off and let it heal, again and again.
+//
+// simFighter(src): src is a creep (live body and hits), { body: [types] } (a full-health plan), or a blob
+// { dps, heal, ehp } (recorded totals; never weakens as it is hit).
+// simulate(us, them, opts): opts.floor (fraction of hits at which one of ours leaves), opts.goal ('all', or
+// 'focus': stop once their first creep dies), opts.extraDps (towers on us), opts.arrive[i] / opts.near[i] (the
+// tick their i-th creep is beside the focus and heals it in full / within 3 and heals it at range, a third),
+// opts.margin (their damage is taken this many times over; DECISIVE by default). Returns { win, ticks }.
+const SIM_TICKS = 200;
+function partOutput(part) {
+    if (part.type === RANGED_ATTACK) return [10 * boostOf(part, 'rangedAttack'), 0];
+    if (part.type === ATTACK) return [30 * boostOf(part, 'attack'), 0];
+    if (part.type === HEAL) return [0, 12 * boostOf(part, 'heal')];
+    return [0, 0];
+}
+function simFighter(src) {
+    if (!src.body) {
+        const ehp = Math.max(0, src.ehp || 0);
+        return { dpsAt: [0, src.dps || 0], healAt: [0, src.heal || 0], unit: Math.max(1, ehp), hits: ehp, max: ehp, armour: 1 };
+    }
+    const parts = src.body.map(p => typeof p === 'string' ? { type: p, hits: 100 } : p);
+    const n = parts.length;
+    const dpsAt = [0], healAt = [0];
+    for (let k = 1; k <= n; k++) {
+        const [dps, heal] = partOutput(parts[n - k]);
+        dpsAt.push(dpsAt[k - 1] + dps);
+        healAt.push(healAt[k - 1] + heal);
+    }
+    const hits = src.hits !== undefined ? src.hits : parts.reduce((s, p) => s + (p.hits === undefined ? 100 : p.hits), 0);
+    // Boosted TOUGH: each hit point takes more damage to remove.
+    const ehp = src.id && src.hits !== undefined ? assess(src).ehp : hits;
+    return { dpsAt, healAt, unit: 100, hits, max: n * 100, armour: hits > 0 ? Math.max(1, ehp / hits) : 1 };
+}
+function working(f) {
+    return f.hits <= 0 ? 0 : Math.min(f.dpsAt.length - 1, Math.ceil(f.hits / f.unit));
+}
+function simulate(us, them, opts = {}) {
+    const floor = opts.floor || 0, goal = opts.goal || 'all', extra = opts.extraDps || 0;
+    const arrive = opts.arrive || [], near = opts.near || arrive, margin = opts.margin || DECISIVE;
+    const ours = us.map(f => Object.assign({}, f)), foes = them.map(f => Object.assign({}, f));
+    let oi = 0, fi = 0;
+    if (!foes.length) return { win: true, ticks: 0 };
+    for (let t = 0; t < SIM_TICKS; t++) {
+        while (oi < ours.length && ours[oi].hits <= ours[oi].max * floor) oi++;
+        if (oi >= ours.length) return { win: false, ticks: t };
+        let ourDps = 0, ourHeal = 0;
+        for (let i = oi; i < ours.length; i++) {
+            const k = working(ours[i]);
+            ourDps += ours[i].dpsAt[k];
+            ourHeal += ours[i].healAt[k];
+        }
+        let theirDps = extra, healOnFocus = 0;
+        for (let j = fi; j < foes.length; j++) {
+            const k = working(foes[j]);
+            theirDps += foes[j].dpsAt[k];
+            if (j === fi || fi > 0 || t >= (arrive[j] || 0)) healOnFocus += foes[j].healAt[k];
+            else if (t >= (near[j] || 0)) healOnFocus += foes[j].healAt[k] / 3;
+        }
+        const focus = foes[fi], me = ours[oi];
+        // Nothing gets through the healing on a whole focus, and nothing of ours will add to it: never.
+        if (focus.hits >= focus.max && ourDps / focus.armour <= healOnFocus) return { win: false, ticks: t };
+        focus.hits = Math.min(focus.max, focus.hits - ourDps / focus.armour + healOnFocus);
+        me.hits = Math.min(me.max, me.hits - theirDps * margin + ourHeal);
+        if (focus.hits <= 0) {
+            fi++;
+            if (goal === 'focus' || fi >= foes.length) return { win: me.hits > me.max * floor, ticks: t + 1 };
+        }
+    }
+    return { win: false, ticks: SIM_TICKS };
+}
+
 const QUIET = Object.freeze({ hostiles: [], threats: [], friends: [], them: { dps: 0, heal: 0, ehp: 0, count: 0 },
     us: { dps: 0, heal: 0, ehp: 0, count: 0 }, verdict: 'none', players: false });
 
@@ -379,6 +459,6 @@ function focusTarget(room) {
 
 module.exports = {
     COMBAT_ROLES, MASS_FACTOR,
-    assess, roomIntel, verdictFor, focusTarget, bestOf, onRampart, killTime, supportHealing, onExit, wallThreat, barriersUnderFire, barrierBreachedAt, WALL_FIRST,
+    assess, roomIntel, verdictFor, simFighter, simulate, focusTarget, bestOf, onRampart, killTime, supportHealing, onExit, wallThreat, barriersUnderFire, barrierBreachedAt, WALL_FIRST,
     isDangerous, markOutmatched, isOutmatched, remoteThreat,
 };

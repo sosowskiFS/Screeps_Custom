@@ -29,7 +29,7 @@ const DRAW_TICKS = 10000;               // stored energy above the reserve is sp
 const RECOVER_TICKS = 3000;             // and stored energy below it is rebuilt over this long
 const REPAIR_MAX = 3;
 const REPAIR_MAX_RCL8 = 2;              // shard2 is short of CPU: a surplus never raises more than this
-const REPAIR_MAX_SURPLUS = 6;           // ...unless the shard has CPU to spare (cpuSpare): shard1 E19N59 overflowed
+const REPAIR_MAX_SURPLUS = 3;           // ...unless the shard has CPU to spare (cpuSpare): shard1 E19N59 overflowed
 const RCL8_UPGRADE = 15;                // energy a tick an RCL8 controller takes at most (one 15-WORK upgrader)
 const CPU_SPARE = 0.8;                  // shard CPU average under this share of the limit, nothing shed
 const LOSS_SHARE = 0.2;                 // more than this share of income unaccounted: a hauler short
@@ -243,12 +243,19 @@ function staffing(room, units, current = {}) {
     // Repairers: what is left, up to REPAIR_MAX, unless the spawner says ramparts are capped
     // (units.repairCapped: 25M/50M flags, 290M). At RCL8 the whole budget (upgrading is upkeep), at
     // most REPAIR_MAX_RCL8 there.
+    // Fewer, bigger (units.repairSizes, the WORK counts the room can build, largest first): a creep costs
+    // one intent a tick whatever its size, so the largest body the budget pays for at least one of
+    // (out.repairWork, what the spawner builds), then as many of it as fit. Small bodies only when
+    // nothing larger fits. 2026-12-01: shard1 kept 21 repairers for 7 rooms, shard2 53.
     if (units.repair && !require('system.shardX').hardened(room)) {
         const cap = level >= 8 ? (cpuSpare() ? REPAIR_MAX_SURPLUS : REPAIR_MAX_RCL8) : REPAIR_MAX;
-        repair = units.repairCapped ? 0 : Math.min(cap, Math.floor(left / cost(units.repair)));
+        const sizes = units.repairSizes && units.repairSizes.length ? units.repairSizes : [units.repair];
+        const work = sizes.find(s => Math.floor(left / cost(s)) >= 1) || sizes[sizes.length - 1];
+        if (units.repairSizes && units.repairSizes.length) out.repairWork = work;
+        repair = units.repairCapped ? 0 : Math.min(cap, Math.floor(left / cost(work)));
         // Short of CPU (the governor shedding): the budget may cut repairers, never add any.
         if (require('runtime.cpuGovernor').shedLevel() > 0) repair = Math.min(repair, current.repairMax || 0);
-        left -= repair * cost(units.repair);
+        left -= repair * cost(work);
     }
     out.repairMax = repair;
     // What none of the counts above could use (less than one more of anything): the upgrade

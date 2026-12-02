@@ -119,14 +119,16 @@ test('three-spawn room runs management once, shares budgets and survives interru
             g.Memory.CurrentRoomEnergy[index] -= 100;
             g.setSpawnBusy(spawn);
         } },
-        'tower.Operate': { run(tower) { calls.push(['tower', tower.id]); } },
+        // Repairs due every tick: the room is quiet, so its tower runs only on repair ticks (system.defense).
+        'tower.Operate': { run(tower) { calls.push(['tower', tower.id]); }, repairDelay: () => 1, noteEnergy() {} },
     });
     g = h.context;
     const room = { name: 'A', energyAvailable: 500, energyCapacityAvailable: 500,
         controller: { my: true, level: 4, owner: { username: 'Montblanc' } },
-        find: () => [] };
+        find: type => (type === g.FIND_MY_STRUCTURES ? [tower] : []) };
+    const tower = { id: 'tower', room, structureType: g.STRUCTURE_TOWER };
     for (const id of ['one', 'two', 'three']) g.Game.spawns[id] = { id, name: id, room, isActive: () => true };
-    g.Game.structures.tower = { id: 'tower', room, structureType: g.STRUCTURE_TOWER };
+    g.Game.structures.tower = tower;
     g.Game.rooms.A = room;
     g.Game.getObjectById = id => g.Game.spawns[id] || null;
     g.Game.map.getRoomTerrain = () => ({ get: () => 0 });   // every owned room is base-planned now
@@ -143,4 +145,25 @@ test('three-spawn room runs management once, shares budgets and survives interru
     assert.equal(h.load('runtime.cache').current().spawnRoles, undefined);
     assert.equal(h.load('runtime.heapMemory').get('structureScanTick').A, 30, 'valid empty structure lists do not rebuild every tick');
     assert.deepEqual(plain(g.Memory.CurrentRoomEnergy), []);
+});
+test('unit/room profile: nothing stored while off, bounded sums while on', () => {
+    const h = harness();
+    const main = h.load('main');
+    h.context.Game.time = 1;
+    main.loop();
+    assert.ok(!('profile' in h.context.Memory));
+    h.context.Memory.settings = Object.assign(h.context.Memory.settings || {}, { profile: true });
+    for (const time of [2, 3, 10]) {
+        h.context.Game.time = time;
+        main.loop();
+    }
+    const p = h.context.Memory.profile;
+    assert.equal(p.ticks, 3);
+    assert.equal(p.since, 2);
+    const profile = h.load('runtime.profile');
+    profile.measure('x', () => 1);
+    assert.deepEqual(plain(h.context.Memory.profile.fns.x).length, 3);
+    h.context.Memory.settings.profile = false;
+    assert.equal(profile.measure('y', () => 7), 7);
+    assert.ok(!('y' in h.context.Memory.profile.fns));
 });

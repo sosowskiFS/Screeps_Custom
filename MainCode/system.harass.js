@@ -91,6 +91,12 @@ function observe(room) {
     const all = lost();
     const c = room.controller;
     const whiteSet = WHITE();
+    if (c && c.my) {
+        // Ours now: a shardX decoy held by their armed creeps is guarded (observeDecoy); any other room of
+        // ours is a home, nothing to harass.
+        if (!observeDecoy(room) && all[room.name]) delete all[room.name];
+        return;
+    }
     if (c && c.owner && !c.my) {
         delete all[room.name];   // claimed: their towers, not a remote any more
         return;
@@ -116,6 +122,66 @@ function observe(room) {
         delete entry.res;
         freed(room);   // their reservation is gone (their creeps may linger): ours to reserve and mine
     }
+}
+
+// ---------------------------------------------------------------- decoys held by their creeps
+// A shardX decoy of ours (system.bait) with armed creeps of another player in it (not whitelisted): recorded
+// as Memory.remoteLost[room] = { h, by, decoy: 1, th: { d, h, e } their force (damage, healing, effective HP),
+// t } for the nearest home, which keeps guards there (spawnOrder: as many as the remote guard sizing,
+// spawn.BuildFarCreeps.guardPlanFor, says beat them, and none if nothing it affords wins), gap or not, until
+// they are gone; then forgotten, its strikes with it. A decoy is no remote to harass (nobody reserves or mines
+// it), so it used to be forgotten, and its strikes kept it out of the remote guards' rooms: Kalgen parked a
+// 5 RANGED_ATTACK + 5 HEAL guard in E18N44, a decoy E19N44 had cleared, and nothing went to clear it while
+// the decoy worked up to its tower. True for a decoy (handled).
+const DECOY_RANGE = 3;          // homes this far (linear) look after a decoy
+function decoyHome(roomName) {
+    const known = minerHome(roomName);
+    if (known) return known;
+    const bait = require('system.bait');
+    let best, bestRange = Infinity;
+    for (const name in Game.rooms) {
+        const r = Game.rooms[name];
+        if (!r.controller || !r.controller.my || !r.storage || bait.isBait(name)) continue;
+        const range = Game.map.getRoomLinearDistance(name, roomName);
+        if (range <= DECOY_RANGE && range < bestRange) { best = name; bestRange = range; }
+    }
+    return best;
+}
+function observeDecoy(room) {
+    if (!require('system.bait').isBait(room.name)) return false;
+    const all = lost();
+    const whiteSet = WHITE();
+    const fighters = room.find(FIND_HOSTILE_CREEPS).filter(h => h.owner && !whiteSet.has(h.owner.username) &&
+        h.owner.username !== 'Source Keeper' && live(h, [ATTACK, RANGED_ATTACK, HEAL]));
+    const armed = fighters.filter(h => live(h, [ATTACK, RANGED_ATTACK]));
+    if (!armed.length) {
+        if (all[room.name] && all[room.name].decoy) {
+            delete all[room.name];
+            freed(room);
+        }
+        return true;
+    }
+    const home = (all[room.name] && all[room.name].h) || decoyHome(room.name);
+    if (!home) return true;
+    const intel = require('combat.intel');
+    const th = { d: 0, h: 0, e: 0 };
+    for (const f of fighters) {
+        const s = intel.assess(f);
+        th.d += s.dps; th.h += s.heal; th.e += s.ehp;
+    }
+    const entry = all[room.name] || (all[room.name] = { h: home, n: 0, decoy: 1 });
+    entry.decoy = 1;
+    entry.by = armed[0].owner.username;
+    entry.t = Game.time;
+    entry.th = th;
+    delete entry.res;
+    return true;
+}
+
+// Guards for a held decoy: { body, count } that beat their force, or null.
+function decoyGuards(home, entry) {
+    if (!entry.th) return null;
+    return require('spawn.BuildFarCreeps').guardPlanFor(entry.th, home.energyCapacityAvailable);
 }
 
 function expire() {
@@ -212,6 +278,17 @@ function spawnOrder(homeName) {
     }
     for (const room of rooms) {
         const entry = all[room];
+        if (!entry.decoy) continue;
+        if (!require('system.reachability').reachable(homeName, room)) continue;
+        const plan = decoyGuards(home, entry);
+        if (!plan) continue;   // nothing it affords wins: don't feed them
+        const out = Object.values(Game.creeps).filter(c => FIGHTER.test(c.memory.priority || '') && c.memory.destination === room).length;
+        if (out >= plan.count) continue;
+        return { kind: 'guard', body: plan.body, room, name: 'harasser', memory: { priority: 'harasser', destination: room, homeRoom: homeName, deathWarn: plan.body.length * 3 } };
+    }
+    for (const room of rooms) {
+        const entry = all[room];
+        if (entry.decoy) continue;
         if (Game.time < (entry.n || 0) && !(STRONG[homeName] && theirsInSight(room))) continue;
         if (Object.values(Game.creeps).some(c => FIGHTER.test(c.memory.priority || '') && c.memory.destination === room)) continue;
         if (!require('system.reachability').reachable(homeName, room)) continue;
@@ -245,5 +322,5 @@ function spawned(room, kind) {
     else entry.n = Game.time + harassGap(room);
 }
 
-module.exports = { spawned, observe, contest, white, spawnOrder, body, reserverBody, reserverOrder, minerHome, expire,
+module.exports = { observeDecoy, decoyHome, decoyGuards, DECOY_RANGE, spawned, observe, contest, white, spawnOrder, body, reserverBody, reserverOrder, minerHome, expire,
     STRONG, harassGap, LOST_TTL, HARASS_GAP, MAX_GAP_FACTOR, CONTEST_TTL, RESERVER_GAP };

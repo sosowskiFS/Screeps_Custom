@@ -2,6 +2,7 @@ const { roles, fallback, tierOf } = require('creep.registry');
 const governor = require('runtime.cpuGovernor');
 const creep_baseOp = require('creep.baseOp');
 const roomCpu = require('runtime.roomCpu');
+const profile = require('runtime.profile');
 const { depositBeforeDeath } = require('creep.logistics');
 
 // Home logistics roles that can die carrying a full load (energy, minerals, power).
@@ -27,6 +28,7 @@ function handleCreepOperations() {
     const roomsAt5 = new Set(Memory.RoomsAt5 || []);
     // Each creep's CPU is charged to its home room (remote creeps count toward their base).
     const cpu = roomCpu.timer();
+    const prof = profile.on();   // per-role CPU (runtime.profile), only while profiling
     for (const name in Game.creeps) {
         const creep = Game.creeps[name];
         // Over budget, the governor thins optional (then economy) creeps on a staggered share of
@@ -36,6 +38,7 @@ function handleCreepOperations() {
             // (system.expansion subtracts them when deciding whether a new room fits).
             const home = HARASSER_ROLES.has(creep.memory.priority) ? HARASSER_KEY : (creep.memory.homeRoom || creep.room.name);
             const run = roles[creep.memory.priority] || fallback;
+            const start = prof ? Game.cpu.getUsed() : 0;
             try {
                 // Bound for shardX: walk to the corner and through its portal first (system.shardX).
                 if (creep.memory.guardSquad) {
@@ -48,6 +51,7 @@ function handleCreepOperations() {
             } catch (error) {
                 report('creep', name, creep.memory.priority, error);
             }
+            if (prof) profile.role(creep.memory.guardSquad ? 'guardQuad' : creep.memory.priority, Game.cpu.getUsed() - start);
             cpu.lap(home);
         }
     }
@@ -55,12 +59,14 @@ function handleCreepOperations() {
         const creep = Game.powerCreeps[name];
         if (creep.shard !== Game.shard.name) continue;
         const home = creep.memory.homeRoom || (creep.room && creep.room.name);
+        const start = prof ? Game.cpu.getUsed() : 0;
         try {
             if (creep.memory.priority === 'baseOp') creep_baseOp.run(creep);
             else creep.memory.priority = 'baseOp';
         } catch (error) {
             report('powerCreep', name, creep.memory.priority, error);
         }
+        if (prof) profile.role('powerCreep:baseOp', Game.cpu.getUsed() - start);
         cpu.lap(home);
     }
 }

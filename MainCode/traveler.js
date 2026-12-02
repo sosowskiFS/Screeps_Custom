@@ -64,6 +64,14 @@ class Traveler {
                             options.returnData.nextPos = destination;
                             options.returnData.path = direction.toString();
                         }
+                        // Someone of ours on the tile itself: swap them off (pushBlocker; never a parked worker), or
+                        // ask the operator, which is never found as a creep, to move (it answers "x;y" said beside it).
+                        // A step short, this used to walk into them every tick: E19N44's new storage miner stood
+                        // beside its tile for 100+ ticks while a repairer worked from it.
+                        if (!Traveler.pushBlocker(creep, direction) && typeof LOOK_POWER_CREEPS !== 'undefined' &&
+                            destination.lookFor && destination.lookFor(LOOK_POWER_CREEPS).some(p => p.my)) {
+                            creep.say(destination.x + ";" + destination.y);
+                        }
                         Traveler.markMoved(creep);
                         return creep.move(direction);
                     }
@@ -155,6 +163,11 @@ class Traveler {
                     ret = this.findTravelPath(creep.pos, destination, options, doFlee);
                 }
                 let cpuUsed = Game.cpu.getUsed() - cpu;
+                const profile = require('runtime.profile');
+                if (profile.on()) {
+                    profile.record('travel.pathfind', cpuUsed);
+                    profile.record('path:' + ((creep.memory && creep.memory.priority) || 'unknown'), cpuUsed);
+                }
                 state.cpu = _.round(cpuUsed + state.cpu);
                 if (state.cpu > REPORT_CPU_THRESHOLD) {
                     // see note at end of file for more info on this

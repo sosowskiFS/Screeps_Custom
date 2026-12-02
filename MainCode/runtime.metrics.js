@@ -10,6 +10,8 @@ function updateCPUAverages() {
     Memory.CPUAverages.TotalCPU.CPU = Memory.CPUAverages.TotalCPU.CPU + ((totalCPU - Memory.CPUAverages.TotalCPU.CPU) / Memory.CPUAverages.TotalCPU.ticks);
     // Per-room averages (creeps by home room + that room's structures).
     roomCpu.updateAverages();
+    // Unit/room-function profile (runtime.profile): only while Memory.settings.profile is on.
+    require('runtime.profile').endTick(roomCpu.usage());
     // Same reading feeds the CPU governor's moving average and shed level.
     governor.update(totalCPU);
 }

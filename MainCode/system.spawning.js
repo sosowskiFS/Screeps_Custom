@@ -8,6 +8,7 @@ const spawn_BuildInstruction = require('spawn.BuildInstruction');
 const spawn_BuildFarCreeps = require('spawn.BuildFarCreeps');
 const remoteMining = require('system.remoteMining');
 const roomCpu = require('runtime.roomCpu');
+const profile = require('runtime.profile');
 const governor = require('runtime.cpuGovernor');
 const maintenance = require('system.maintenance');
 const reachability = require('system.reachability');
@@ -62,7 +63,7 @@ function processSpawn(spawn, spawnRoleCache, roomSpawnCache) {
             Memory.RoomsRun.push(thisRoom.name);
         }
 
-        processSpawnLogic(spawn, thisRoom, spawnRoleCache);
+        profile.measure('room.spawnLogic', () => processSpawnLogic(spawn, thisRoom, spawnRoleCache));
 
         // Only mark room as no spawn needed if NO spawns in the room are spawning or busy
         const roomSpawns = roomSpawnCache[thisRoom.name] || [];

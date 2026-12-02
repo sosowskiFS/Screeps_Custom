@@ -138,7 +138,12 @@ function findNewTarget(creep, creepEnergy, repairRange) {
                                 range: repairRange
                             });
                         } else if (repairResult == OK) {
-                            if (Game.time % 5 == 0 && !nudgeBlockingUnits(creep, true)) {
+                            // Repairing from beside the storage or terminal: on to a free tile still in reach of it
+                            // (room.chokepoints.clearTile). One sat on E19N44's storage miner's tile for 100+ ticks.
+                            const reach = repairRange || 1;
+                            if (require('room.chokepoints').clearTile(creep, (x, y) => Math.max(Math.abs(x - thisStructure.pos.x), Math.abs(y - thisStructure.pos.y)) <= reach)) {
+                                // moving off
+                            } else if (Game.time % 5 == 0 && !nudgeBlockingUnits(creep, true)) {
                                 creep.travelTo(thisStructure, {
                                     maxRooms: 1,
                                     range: repairRange

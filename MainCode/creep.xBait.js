@@ -34,6 +34,20 @@ const TIMER_OK = 0.5;            // ...up to this share
 const WALL_IDLE = 25;            // controller walls all fine: look again after this long (only an attack hurts them)
 const BASE_IDLE = 100;           // nothing of the plan to place: look again after this long (decoyNext's path checks are costly)
 const SITE_RETRY = 20;           // a site that could not be placed
+// Idle decoys (2026-12-01 profile: 38 decoys, 0.65 CPU each, a quarter of shardX). Nothing to wall, bait,
+// fill or build: no looking again for IDLE_RECHECK ticks, straight to upgrading. While that holds and the
+// controller's timer is healthy (not timerLow), it works one tick in IDLE_DUTY and rests in between:
+// half the upgrading, half the intents. Armed hostiles in the room end the rest at once.
+const IDLE_RECHECK = 10;
+const IDLE_DUTY = 2;
+
+// A site placed this tick only shows next tick: noted (creep._placed) so the creep doesn't count
+// itself idle (IDLE_RECHECK) the tick it found work.
+function place(creep, x, y, type) {
+    const result = creep.room.createConstructionSite(x, y, type);
+    if (result === OK) creep._placed = true;
+    return result;
+}
 
 function give(creep, until) {
     bait.noteBlock(creep.memory.destination, until);
@@ -125,7 +139,7 @@ function walls(creep) {
         const open = room.find(FIND_MY_CONSTRUCTION_SITES, { filter: { structureType: STRUCTURE_WALL } }).length > 0;
         if (!open && require('base.builder').decoySiteRoom()) {
             const p = wallSpots(room).find(s => !taken.has(s.x * 50 + s.y));
-            if (p) room.createConstructionSite(p.x, p.y, STRUCTURE_WALL);
+            if (p) place(creep, p.x, p.y, STRUCTURE_WALL);
         }
     }
     const site = room.find(FIND_MY_CONSTRUCTION_SITES, { filter: { structureType: STRUCTURE_WALL } })[0];
@@ -175,7 +189,7 @@ function tower(creep) {
     if (!site) {
         const spot = spotFor(room, 'tower');
         if (!spot) return false;
-        room.createConstructionSite(spot.x, spot.y, STRUCTURE_TOWER);
+        place(creep, spot.x, spot.y, STRUCTURE_TOWER);
         return false;
     }
     if (creep.build(site) === ERR_NOT_IN_RANGE) creep.travelTo(site, { range: 3 });
@@ -196,7 +210,7 @@ function spawnBait(creep) {
     }
     if (room.find(FIND_MY_SPAWNS).length || (mark.spawnAt !== undefined && Game.time < mark.spawnAt + SPAWN_RETRY)) return false;
     const spot = spotFor(room, 'spawn');
-    if (spot && room.createConstructionSite(spot.x, spot.y, STRUCTURE_SPAWN) === OK) mark.spawnAt = Game.time;
+    if (spot && place(creep, spot.x, spot.y, STRUCTURE_SPAWN) === OK) mark.spawnAt = Game.time;
     return false;
 }
 
@@ -244,14 +258,25 @@ function buildBase(creep) {
     if (!builder.decoySiteRoom()) return false;
     const next = builder.decoyNext(room);
     if (!next) creep.memory.baseIdle = Game.time + BASE_IDLE;
-    else if (room.createConstructionSite(next.x, next.y, next.type) !== OK) creep.memory.baseIdle = Game.time + SITE_RETRY;
+    else if (place(creep, next.x, next.y, next.type) !== OK) creep.memory.baseIdle = Game.time + SITE_RETRY;
     return false;
+}
+
+function idle(creep) {
+    return Game.time < (creep.memory.idle || 0);
+}
+
+// Resting this tick (see IDLE_DUTY). Staggered by name so the decoys don't all rest on the same ticks.
+function resting(creep) {
+    if (!idle(creep) || combat.armedThreats(creep.room).length || timerLow(creep)) return false;
+    return (Game.time + creep.name.length) % IDLE_DUTY !== 0;
 }
 
 function work(creep) {
     const c = creep.room.controller;
     if (creep.memory.full && !creep.store[RESOURCE_ENERGY]) creep.memory.full = false;
     if (!creep.memory.full && !creep.store.getFreeCapacity(RESOURCE_ENERGY)) creep.memory.full = true;
+    if (resting(creep)) return;
     if (!creep.memory.full) return harvest(creep);
     // Occupied (armed hostiles in the room): building is wasted, they break sites and new walls as
     // they go up. Towers filled to the top first, then the controller (its timer low, the controller
@@ -261,12 +286,13 @@ function work(creep) {
         if (creep.upgradeController(c) === ERR_NOT_IN_RANGE) creep.travelTo(c, { range: 3 });
         return;
     }
-    if (!timerLow(creep)) {
+    if (!timerLow(creep) && !idle(creep)) {
         if (walls(creep)) return;
         if (spawnBait(creep)) return;
         if (tower(creep)) return;
         if (fillSpawning(creep)) return;
         if (buildBase(creep)) return;
+        if (!creep._placed) creep.memory.idle = Game.time + IDLE_RECHECK;   // nothing to do but upgrade
     }
     if (creep.upgradeController(c) === ERR_NOT_IN_RANGE) creep.travelTo(c, { range: 3 });
 }
@@ -353,4 +379,4 @@ function run(creep) {
     } else if (result !== ERR_TIRED) give(creep, Game.time + BLOCK_RETRY);
 }
 
-module.exports = { run, towerSpot, wallSpots, WALL_HITS, SPAWN_BAIT };
+module.exports = { run, towerSpot, wallSpots, WALL_HITS, SPAWN_BAIT, IDLE_RECHECK, IDLE_DUTY };

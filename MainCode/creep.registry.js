@@ -258,8 +258,13 @@ tier(['harasser', 'harasserNearDeath'], creep => creep.room.find(FIND_HOSTILE_CR
 // The link raider times its border hops by the tick: never thinned.
 tier(['linkRaider'], ESSENTIAL);
 tier(['mineralMiner', 'mineralMinerNearDeath'], ECONOMY);
-// Decoys (system.bait) are many on shardX's small CPU: thinned first among the economy creeps.
-tier(['xBait'], ECONOMY);
+// Decoys (system.bait) are many on shardX's small CPU: thinned first among the economy creeps. Settled in
+// its own claimed room (not digging), a decoy is optional: thinned from shed 1. Under threat inDanger
+// lifts it to essential, as for every creep.
+tier(['xBait'], creep => {
+    const c = creep.room.controller;
+    return creep.room.name === creep.memory.destination && c && c.my && !creep.memory.dig ? OPTIONAL : ECONOMY;
+});
 tier(['xNuisance'], OPTIONAL);
 // Everything else (miners, upgraders, mules, distributors, suppliers, defenders, guards, claimers,
 // assault/power/ranger roles, young-room workers) is essential.

@@ -53,3 +53,27 @@ test('a worker that worked from a choke steps to a free tile in range of its tar
     assert.equal(chokes.stepOff(builder, chokes.inRangeOf({ pos: { x: 15, y: 17 } }, 0)), false);
     assert.deepEqual(moves, []);
 });
+
+test('a creep waiting beside the storage or terminal goes to the nearest free tile beside neither (shardX E19N44)', () => {
+    const trips = [];
+    // The operator idles at 12,12 beside the storage (12,11); the terminal is at 13,11.
+    const op = { name: 'op', my: true, pos: { x: 12, y: 12 }, memory: {}, travelTo: (p, o) => { trips.push([p.x, p.y, o.range]); return 0; } };
+    const { g, room, chokes } = corridorRoom({ creeps: [op] });
+    g.RoomPosition = function (x, y, r) { this.x = x; this.y = y; this.roomName = r; };
+    room.storage = { my: true, pos: { x: 12, y: 11 } };
+    room.terminal = { my: true, pos: { x: 13, y: 11 } };
+    assert.equal(chokes.serviceTile(room, 14, 12), true, 'beside the terminal');
+    assert.equal(chokes.serviceTile(room, 15, 12), false);
+    assert.equal(chokes.clearTile(op), true);
+    const [x, y, range] = trips[0];
+    assert.equal(range, 0);
+    assert.equal(chokes.serviceTile(room, x, y), false, 'to a tile beside neither: ' + x + ',' + y);
+    assert.ok(Math.max(Math.abs(x - 12), Math.abs(y - 12)) <= 2, 'close by');
+    // Not on one: stays. A fit nothing meets: stays.
+    trips.length = 0;
+    op.pos = { x: 18, y: 13 };
+    assert.equal(chokes.clearTile(op), false);
+    op.pos = { x: 12, y: 12 };
+    assert.equal(chokes.clearTile(op, () => false), false);
+    assert.deepEqual(trips, []);
+});

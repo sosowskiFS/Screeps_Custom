@@ -5,6 +5,7 @@ const maintenance = require('system.maintenance');
 const labPlanner = require('system.labs');
 const essentials = require('spawn.essentials');
 const mineralBudget = require('system.mineralBudget');
+const MINERAL_ROOM = 1000;            // free room in the mineral container below which no mineral miner is spawned (mineralContainerFull)
 const UP_SUPPLIER_CARRY = 8;           // 400 carried: half an upgrade link
 const ATTACK_REPAIRERS = 3;            // repairers at least, under attack by a player (wallRepairDue)
 const ATTACK_REPAIR_ENERGY = 20000;     // ...with this much in storage: below it the towers get the energy
@@ -62,7 +63,8 @@ var spawn_BuildCreeps5 = {
             }
         }
 
-        if (strExtractor && strExtractor.length > 0 && thisRoom.terminal && strMineral && strMineral.length > 0 && mineralType && (!thisRoom.terminal.store[mineralType] || thisRoom.terminal.store[mineralType] <= 10000)) {
+        if (strExtractor && strExtractor.length > 0 && thisRoom.terminal && strMineral && strMineral.length > 0 && mineralType && (!thisRoom.terminal.store[mineralType] || thisRoom.terminal.store[mineralType] <= 10000) &&
+            !this.mineralContainerFull(Game.getObjectById(strMineral[0]))) {
             readyForMineral = true;
         }
 
@@ -131,10 +133,14 @@ var spawn_BuildCreeps5 = {
         // Stores falling under the reserve: spenders spawn small (system.energyFlow.lean).
         const lean = require('system.energyFlow').lean(thisRoom);
         const flow = require('system.energyFlow').staffing(thisRoom,
-            { upgrade: 12, rcl8Upgrade: true, repair: this.repairWork(thisRoom), repairCapped }, { upgraderMax, repairMax });
+            { upgrade: 12, rcl8Upgrade: true, repair: this.repairWork(thisRoom), repairSizes: this.repairSizes(thisRoom), repairCapped },
+            { upgraderMax, repairMax });
+        // The repairer body the budget picked (fewer, bigger), else the storage tiers (repairWork).
+        let repairWork = null;
         if (flow) {
             if (flow.upgraderModules !== undefined) upgraderMax = flow.upgraderModules;
             repairMax = flow.repairMax;
+            if (flow.repairWork) repairWork = flow.repairWork;
         }
 
         //Returns [upgraderMax, upgraderConfig]
@@ -563,7 +569,9 @@ var spawn_BuildCreeps5 = {
                 } else if (prioritizedRole == 'repair') {
                     global.setSpawnBusy(spawn);
                     let repairConfig = [WORK, WORK, WORK, WORK, CARRY, CARRY, CARRY, CARRY, MOVE, MOVE, MOVE, MOVE];
-                    if (thisRoom.storage && thisRoom.storage.store[RESOURCE_ENERGY] >= 450000 && thisRoom.energyCapacityAvailable >= 3300) {
+                    if (repairWork) {
+                        repairConfig = this.repairBody(repairWork);
+                    } else if (thisRoom.storage && thisRoom.storage.store[RESOURCE_ENERGY] >= 450000 && thisRoom.energyCapacityAvailable >= 3300) {
                         // Full 50 parts: 16 WORK / 17 CARRY / 17 MOVE. Three of these match four of the
                         // old 42-part (12 WORK) body, so the top tier needs one creep fewer.
                         repairConfig = [];
@@ -982,6 +990,24 @@ Object.assign(spawn_BuildCreeps5, {
         return dropped >= 500;
     },
 
+    // Repairer bodies by WORK count (the storage tiers below use the same four).
+    repairBody: function(work) {
+        const body = [];
+        const add = (part, n) => { for (let i = 0; i < n; i++) body.push(part); };
+        if (work >= 16) { add(WORK, 16); add(CARRY, 17); add(MOVE, 17); }
+        else if (work >= 12) { add(WORK, 12); add(CARRY, 15); add(MOVE, 15); }
+        else if (work >= 9) { add(WORK, 9); add(CARRY, 9); add(MOVE, 9); }
+        else { add(WORK, 4); add(CARRY, 4); add(MOVE, 4); }
+        return body;
+    },
+
+    // WORK counts of the repairer bodies this room's energy capacity can build, largest first: the
+    // energy budget picks one (system.energyFlow.staffing, fewer and bigger).
+    repairSizes: function(room) {
+        const cap = room.energyCapacityAvailable || 0;
+        return [[16, 3300], [12, 2700], [9, 1800], [4, 800]].filter(([, cost]) => cap >= cost).map(([work]) => work);
+    },
+
     // WORK parts of the repairer this room would spawn now (the repair body below).
     repairWork: function(room) {
         const energy = room.storage ? room.storage.store[RESOURCE_ENERGY] || 0 : 0;
@@ -1081,6 +1107,16 @@ Object.assign(spawn_BuildCreeps5, {
             Memory.roomConfigs[roomName] = this.calculateRoomConfiguration(roomName, storage, terminal, controller, energyCapacity);
         }
         return Memory.roomConfigs[roomName];
+    },
+
+    // The container beside the mineral with under MINERAL_ROOM free: a mineral miner would only stand on it
+    // waiting (creep.mineralMiner), its energy spent for nothing, until a labWorker hauls it out. Rooms kept
+    // spawning them onto a full container (shardX E19N44, 2,000 O in it).
+    mineralContainerFull: function(mineral) {
+        if (!mineral || !mineral.pos) return false;
+        const container = require('runtime.cache').find(mineral.room, FIND_STRUCTURES, { filter: { structureType: STRUCTURE_CONTAINER } })
+            .find(c => c.pos.inRangeTo(mineral.pos, 1));
+        return !!container && container.store.getFreeCapacity() < MINERAL_ROOM;
     },
 
     // Calculate room configuration based on room state

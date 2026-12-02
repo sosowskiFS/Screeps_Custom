@@ -39,30 +39,7 @@ var tower_Operate = {
 
         const showTowerDamageText = !!Game.flags[thisRoom.name + "TowerDebug"];
 
-        var checkDelay;
-        if (thisRoom.storage) {
-            if (thisRoom.storage.store[RESOURCE_ENERGY] >= 425000) {
-                checkDelay = 10;
-            } else if (thisRoom.storage.store[RESOURCE_ENERGY] >= 225000) {
-                checkDelay = 20;
-            } else if (thisRoom.storage.store[RESOURCE_ENERGY] < 100000) {
-                checkDelay = 50;
-            } else if (thisRoom.storage.store[RESOURCE_ENERGY] < 225000) {
-                checkDelay = 35;
-            }
-        } else {
-            checkDelay = 250;
-        }
-        // A room still developing (below RCL8) repairs more often when its economy has room for it:
-        // towers may spend REPAIR_BUDGET_SHARE of its spare energy a tick (system.energyFlow.budget;
-        // a quarter without a storage, where building needs it), each repair 10 energy. Never slower
-        // than the storage tiers above, never more than once a tick.
-        if (thisRoom.controller && thisRoom.controller.level < 8) {
-            checkDelay = Math.min(checkDelay, budgetRepairDelay(thisRoom, roomIntel));
-        }
-        if (maintenance.inMaintenance(thisRoom.name)) {
-            checkDelay = 100; // ramparts are already above the nuke threshold; roads decay slowly
-        }
+        const checkDelay = repairDelay(thisRoom, roomIntel);
 
         let UnderAttackPos = Memory.roomsUnderAttack.indexOf(thisRoom.name);
         if (UnderAttackPos >= 0 && tower.energy > 0) {
@@ -496,12 +473,7 @@ var tower_Operate = {
             }
         }
 
-        if (tower.energy <= tower.energyCapacity - 150 && Memory.towerNeedEnergy[thisRoom.name].indexOf(tower.id) == -1) {
-            Memory.towerNeedEnergy[thisRoom.name].push(tower.id);
-        } else if (tower.energy > tower.energyCapacity - 150 && Memory.towerNeedEnergy[thisRoom.name].indexOf(tower.id) > -1) {
-            var thisTowerIndex = Memory.towerNeedEnergy[thisRoom.name].indexOf(tower.id)
-            Memory.towerNeedEnergy[thisRoom.name].splice(thisTowerIndex, 1);
-        }
+        noteEnergy(tower);
         //Enable to see tower coverage
         //thisRoom.visual.rect(thisTower.pos.x - 15, thisTower.pos.y - 15, 30, 30, {fill: '#ff0019', opacity: 0.2});
         //wew
@@ -620,6 +592,52 @@ function fireRepair(tower, room) {
 const REPAIR_BUDGET_SHARE = 0.5;
 const REPAIR_BUDGET_SHARE_YOUNG = 0.25;
 const REPAIR_DELAY_MAX = 250;
+// Ticks between tower repairs in a room (towers repair when Game.time % delay is 0). Computed once
+// per room per tick: every tower used to work it out again, budget and all.
+const delayCache = { t: -1, rooms: Object.create(null) };
+function repairDelay(thisRoom, roomIntel) {
+    if (delayCache.t !== Game.time) { delayCache.t = Game.time; delayCache.rooms = Object.create(null); }
+    if (delayCache.rooms[thisRoom.name] !== undefined) return delayCache.rooms[thisRoom.name];
+    var checkDelay;
+    if (thisRoom.storage) {
+        if (thisRoom.storage.store[RESOURCE_ENERGY] >= 425000) {
+            checkDelay = 10;
+        } else if (thisRoom.storage.store[RESOURCE_ENERGY] >= 225000) {
+            checkDelay = 20;
+        } else if (thisRoom.storage.store[RESOURCE_ENERGY] < 100000) {
+            checkDelay = 50;
+        } else if (thisRoom.storage.store[RESOURCE_ENERGY] < 225000) {
+            checkDelay = 35;
+        }
+    } else {
+        checkDelay = 250;
+    }
+    // A room still developing (below RCL8) repairs more often when its economy has room for it:
+    // towers may spend REPAIR_BUDGET_SHARE of its spare energy a tick (system.energyFlow.budget;
+    // a quarter without a storage, where building needs it), each repair 10 energy. Never slower
+    // than the storage tiers above, never more than once a tick.
+    if (thisRoom.controller && thisRoom.controller.level < 8) {
+        checkDelay = Math.min(checkDelay, budgetRepairDelay(thisRoom, roomIntel));
+    }
+    if (maintenance.inMaintenance(thisRoom.name)) {
+        checkDelay = 100; // ramparts are already above the nuke threshold; roads decay slowly
+    }
+    return (delayCache.rooms[thisRoom.name] = checkDelay);
+}
+
+// Keeps Memory.towerNeedEnergy (what suppliers fill) in step with the tower's energy.
+function noteEnergy(tower) {
+    const name = tower.room.name;
+    if (!Memory.towerNeedEnergy[name]) Memory.towerNeedEnergy[name] = [];
+    const list = Memory.towerNeedEnergy[name];
+    const at = list.indexOf(tower.id);
+    if (tower.energy <= tower.energyCapacity - 150) {
+        if (at === -1) list.push(tower.id);
+    } else if (at > -1) {
+        list.splice(at, 1);
+    }
+}
+
 function budgetRepairDelay(room, roomIntel) {
     const budget = require('system.energyFlow').budget(room);
     if (budget === null || !(budget > 0)) return REPAIR_DELAY_MAX;
@@ -744,6 +762,8 @@ tower_Operate.isDrainBait = isDrainBait; // exposed for tests
 tower_Operate.killNow = killNow;
 tower_Operate.mendTarget = mendTarget;
 tower_Operate.budgetRepairDelay = budgetRepairDelay;
+tower_Operate.repairDelay = repairDelay;
+tower_Operate.noteEnergy = noteEnergy;
 tower_Operate.worthRepair = worthRepair;
 tower_Operate.repairEfficiency = repairEfficiency;
 tower_Operate.oneShotTarget = oneShotTarget;

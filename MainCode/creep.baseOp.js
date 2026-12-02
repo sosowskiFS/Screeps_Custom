@@ -387,7 +387,10 @@ function handlePowerFillJob(creep) {
 function handleBusyWork(creep) {
     if (depositOps(creep)) return;   // ops above OPS_CARRY go into the storage when it is there
     if (creep.memory.busyIdleUntil && Game.time < creep.memory.busyIdleUntil) {
-        return; // nothing needed energy a moment ago
+        // Nothing needed energy a moment ago: wait off the storage's and terminal's tiles (room.chokepoints.clearTile).
+        // It idled on E19N44's last free storage tile, and a power creep is never swapped out of the way.
+        require('room.chokepoints').clearTile(creep);
+        return;
     }
     if (!creep.store[RESOURCE_ENERGY]) {
         withdrawEnergyForJob(creep);
@@ -400,6 +403,7 @@ function handleBusyWork(creep) {
     // Nothing to fill: top up for future jobs, or rest a few ticks if already topped up.
     if (!withdrawEnergyForJob(creep)) {
         creep.memory.busyIdleUntil = Game.time + BUSY_IDLE;
+        require('room.chokepoints').clearTile(creep);
     }
 }
 

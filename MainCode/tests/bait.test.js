@@ -143,8 +143,9 @@ test('the bait creep upgrades below RCL3; at RCL3 it places, builds and fills on
     // Not planned yet: the tower waits for the plan's tile.
     role.run(c3);
     assert.equal(r3.sites.length, 0, 'no plan yet: no tower site');
-    // No base fits the room: the creep picks its own tile.
+    // No base fits the room: the creep picks its own tile (once its idle hold, IDLE_RECHECK, is over).
     g.Memory.basePlan = { W2N22: { v: 1, fail: g.Game.time } };
+    delete c3.memory.idle;
     role.run(c3);
     assert.equal(r3.sites.length, 1, 'a tower site placed');
     assert.equal(r3.sites[0].structureType, g.STRUCTURE_TOWER);
@@ -425,6 +426,7 @@ test('a decoy\'s spawn bait and first tower go on the plan\'s tiles', () => {
     assert.equal(s.sites.length, 0, 'not planned yet: the spawn bait waits for the plan');
     s.builder.planRoom(s.room);
     const plan = s.builder.planOf('D');
+    delete s.creep.memory.idle;   // nothing to do went idle (IDLE_RECHECK): looks again once that is over
     s.role.run(s.creep);
     const spawnSite = s.sites.find(x => x.structureType === s.g.STRUCTURE_SPAWN);
     assert.ok(spawnSite, 'spawn bait placed');
@@ -870,4 +872,26 @@ test('CPU: isActive only where the room holds more than its level allows; nothin
     c.g.Game.time += 100;
     c.role.run(c.creep);
     assert.equal(looks, 2);
+});
+
+test('an idle decoy skips its checks for a while and, its controller timer healthy, works one tick in two', () => {
+    const { g, role } = creepSetup();
+    const r = room(g, 2);
+    g.Game.rooms.W2N22 = r;
+    const c = creep(g, r, 100);
+    role.run(c);
+    assert.equal(c.calls[c.calls.length - 1], 'upgrade');
+    assert.equal(c.memory.idle, g.Game.time + role.IDLE_RECHECK, 'nothing to do: idle hold');
+    let worked = 0;
+    for (let i = 1; i <= 4; i++) {
+        g.Game.time += 1;
+        const before = c.calls.length;
+        role.run(c);
+        if (c.calls.length > before) worked++;
+    }
+    assert.equal(worked, 2, 'one tick in IDLE_DUTY');
+    g.Game.time += role.IDLE_RECHECK;
+    const before = c.calls.length;
+    role.run(c);
+    assert.ok(c.calls.length > before, 'hold over: works and looks again');
 });

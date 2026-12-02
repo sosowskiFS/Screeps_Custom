@@ -73,3 +73,20 @@ test('links: the one beside the storage is the storage link even with the contro
     assert.equal(list[3], 'besideStorage', 'storage link: the one beside the storage');
     assert.ok(list.includes('srcB3') && list.includes('far'), 'nothing dropped');
 });
+
+test('no mineral miner is spawned onto a mineral container short of room (shardX E19N44: 2,000 O in it)', () => {
+    const h = harness(), g = h.context;
+    h.load('runtime.memory').ensureInitialized();
+    let free = 0;
+    const container = { structureType: g.STRUCTURE_CONTAINER, pos: { inRangeTo: () => true }, store: { getFreeCapacity: () => free } };
+    h.load('runtime.cache').find = () => [container];
+    const build = h.load('spawn.BuildCreeps5');
+    const mineral = { pos: {}, room: {} };
+    assert.equal(build.mineralContainerFull(mineral), true, 'full');
+    free = 900;
+    assert.equal(build.mineralContainerFull(mineral), true, 'under 1,000 free');
+    free = 1500;
+    assert.equal(build.mineralContainerFull(mineral), false);
+    h.load('runtime.cache').find = () => [];
+    assert.equal(build.mineralContainerFull(mineral), false, 'no container yet: the miner builds one');
+});

@@ -104,23 +104,33 @@ var spawn_BuildCreeps = {
 
         // Before links (this spawner): three roles. Harvesters mine, distributors carry, and workers
         // (the 'builder' role) build, else upgrade, and upgrade first when the downgrade timer runs
-        // low (creep.workV2). And one dedicated upgrader, always (reaching RCL8 matters most); no
-        // more: five upgraders took the energy while one small builder worked through the sites
-        // (shardSeason W24N8 at RCL3, 9,000 energy on the ground).
-        upgraderMax = 1;
+        // low (creep.workV2). And one dedicated upgrader, always (reaching RCL8 matters most); more
+        // only from what the workers leave (youngUpgraders): five upgraders once took the energy
+        // while one small builder worked through the sites (shardSeason W24N8 at RCL3, 9,000 energy
+        // on the ground).
         builderMax = workerMax(thisRoom, strSources);
         // Helpers from a sponsor (creep.helper) build and upgrade here: each one present stands in
         // for a worker (the room keeps one of its own).
         const helpers = RoomCreeps.filter(c => c && c.memory && c.memory.priority === 'helper' && c.memory.destination === roomName).length;
         if (helpers) builderMax = Math.max(1, builderMax - helpers);
+        upgraderMax = youngUpgraders(thisRoom, builderMax, runtimeCache.find(thisRoom, FIND_CONSTRUCTION_SITES).length > 0);
         // A second distributor while the one there is under half the size this room affords (made
         // when the spawn held little, it stayed that small).
         const distributors = RoomCreeps.filter(c => c && c.memory && c.memory.priority === 'distributor' && typeof c.getActiveBodyparts === 'function');
         const wantCarry = getDistributorConfig(thisRoom.energyCapacityAvailable).filter(p => p === CARRY).length;
         if (distributors.length === 1 && distributors[0].getActiveBodyparts(CARRY) * 2 < wantCarry) distributorMax = 2;
-        // Income lost on the ground (system.energyFlow: over a fifth unaccounted): one more, at most 3.
+        // Income lost on the ground (system.energyFlow: over a fifth unaccounted): one more, at most 3,
+        // but only while every distributor here is kept busy (creep.distributor's idle share). Before
+        // the storage the unaccounted energy is mostly full source containers and a stray harvester's
+        // spill, which no distributor can carry anywhere with the spawn and extensions full: the rule
+        // kept three of them waiting by the spawn, loaded (shardSeason E18S22).
         const flowNow = require('system.energyFlow').staffing(thisRoom, {});
-        if (flowNow && flowNow.extraDistributor) distributorMax = Math.min(3, Math.max(distributorMax, distributors.length + 1));
+        if (flowNow && flowNow.extraDistributor && distributors.length && distributors.every(distributorBusy)) {
+            distributorMax = Math.min(3, Math.max(distributorMax, distributors.length + 1));
+        }
+        // More than wanted, one of them idle: the oldest idle one is recycled (creep.distributor),
+        // one at a time.
+        if (!bootstrap && !thisRoom.storage) retireIdleDistributor(distributors, distributorMax);
 
         if (bootstrap) {
             // Distributors and upgraders take energy only from containers and storage: none yet.
@@ -208,13 +218,13 @@ var spawn_BuildCreeps = {
                 creepSourceID = harvestSource;
                 if (bootstrap) bestWorker = getBootstrapConfig(budget);
                 else if (calculateConfigCost(fullMiner) <= budget) bestWorker = fullMiner;
-                else if (waitForMiner) return;   // saving up for a full one
+                else if (waitForMiner) { holdEnergy(roomName); return; }   // saving up for a full one
                 else bestWorker = getMinerConfig(budget, ownCreeps, harvesterCount);
             } else if (distributorCount < distributorMax && thisRoom.energyCapacityAvailable >= 150) {
                 prioritizedRole = 'distributor';
                 // The first one now (whatever the spawn holds); a replacement at full size.
                 bestWorker = getDistributorConfig(distributorCount ? thisRoom.energyCapacityAvailable : budget, ownCreeps, harvesterCount);
-                if (distributorCount && calculateConfigCost(bestWorker) > budget) return;
+                if (distributorCount && calculateConfigCost(bestWorker) > budget) { holdEnergy(roomName); return; }
             } else if (weak && calculateConfigCost(fullMiner) <= budget) {
                 weak.creep.suicide();
                 prioritizedRole = 'harvester';
@@ -250,7 +260,7 @@ var spawn_BuildCreeps = {
 
             bestWorker = fitBody(bestWorker, budget);
             // A harvester without CARRY drops everything it mines: wait instead.
-            if (prioritizedRole === 'harvester' && !bootstrap && !bestWorker.includes(CARRY)) return;
+            if (prioritizedRole === 'harvester' && !bootstrap && !bestWorker.includes(CARRY)) { holdEnergy(roomName); return; }
             let configCost = calculateConfigCost(bestWorker);
 
             if (bestWorker.length && configCost <= Memory.CurrentRoomEnergy[energyIndex]) {
@@ -262,7 +272,7 @@ var spawn_BuildCreeps = {
 							fromSpawn: spawn.id,
 							sourceLocation: creepSourceID,
 							homeRoom: thisRoom.name,
-							deathWarn: _.size(bestWorker) * 6,
+							deathWarn: replaceWarn(bestWorker, estimateTravel(bestWorker, spawn.pos, postOf(thisRoom, prioritizedRole, creepSourceID))),
 							structureTarget: undefined
 						},
 						directions: supplierDirection
@@ -274,18 +284,35 @@ var spawn_BuildCreeps = {
 							fromSpawn: spawn.id,
 							sourceLocation: creepSourceID,
 							homeRoom: thisRoom.name,
-							deathWarn: _.size(bestWorker) * 6,
+							deathWarn: replaceWarn(bestWorker, estimateTravel(bestWorker, spawn.pos, postOf(thisRoom, prioritizedRole, creepSourceID))),
 							structureTarget: undefined
 						},
 						directions: buildDirections
 					});
 				}
-                
+            } else if (prioritizedRole === 'harvester' || prioritizedRole === 'distributor') {
+                holdEnergy(roomName);   // the miner or distributor waits for the energy: nobody else takes it
             }
             global.setSpawnBusy(spawn);
         }
     }
 };
+
+// ---------------------------------------------------------------- energy hold
+// The spawner waiting for energy for a harvester or distributor (saving for a full miner, or one it
+// can't afford yet): builders, upgraders and repairers in a room without a storage take nothing
+// meanwhile (creep.workV2.findEnergy), so the distributor can fill the spawn and extensions. They
+// drained every container while the spawn saved for a 600-energy miner, and the room sat with one
+// 2-WORK harvester, empty extensions and no miner at its second source (shardSeason E18S22 at RCL3).
+// Heap only, renewed every tick the spawner waits; it lapses HOLD_TICKS after the last one.
+const HOLD_TICKS = 2;
+const holds = Object.create(null);
+function holdEnergy(roomName) {
+    holds[roomName] = Game.time;
+}
+function energyHeld(roomName) {
+    return holds[roomName] !== undefined && Game.time - holds[roomName] <= HOLD_TICKS;
+}
 
 // Drop parts from the end until the body costs at most `energy` (empty when nothing useful fits).
 // Defenders wanted (defense.staffing): enough full-size defenders, with the towers, to beat the
@@ -424,8 +451,16 @@ function harvestSlots(source) {
     return (slotCache[source.id] = n);
 }
 
-// The source that most needs another harvester: below 5 WORK with a free tile left (fewest WORK
-// first), or undefined. A creep ordered this tick (no body yet) counts as a full harvester.
+// WORK a source with a container is mined to before it gets no more harvesters. Only the one on
+// the container harvests into it; a second stands beside it and its overflow used to drop on the
+// floor. At RCL2 (550 capacity) a full harvester is 4 WORK, and the 5-WORK rule gave each source a
+// second 4-WORK one (shardSeason E18S22: three harvesters, energy on the ground). 4 of 5 is enough:
+// a second harvester only while the first is 3 WORK or less (the 300-450 energy bodies).
+const CONTAINER_SOURCE_WORK = SOURCE_WORK - 1;
+
+// The source that most needs another harvester: below 5 WORK (4 with a container) with a free
+// tile left (fewest WORK first), or undefined. A creep ordered this tick (no body yet) counts as a
+// full harvester. One near death does not count: its replacement is ordered in time (deathWarn).
 function sourceShortOfWork(room, sourceIds, roomCreeps) {
     let best, bestWork = Infinity;
     for (const id of sourceIds) {
@@ -433,7 +468,8 @@ function sourceShortOfWork(room, sourceIds, roomCreeps) {
         if (!source) continue;
         const assigned = roomCreeps.filter(c => c && c.memory && c.memory.priority === 'harvester' && c.memory.sourceLocation === id);
         const work = assigned.reduce((n, c) => n + (c.pending || typeof c.getActiveBodyparts !== 'function' ? SOURCE_WORK : c.getActiveBodyparts(WORK)), 0);
-        if (work >= SOURCE_WORK || assigned.length >= harvestSlots(source)) continue;
+        const enough = sourceContainer(room, source) ? CONTAINER_SOURCE_WORK : SOURCE_WORK;
+        if (work >= enough || assigned.length >= harvestSlots(source)) continue;
         if (work < bestWork) { best = id; bestWork = work; }
     }
     return best;
@@ -479,13 +515,119 @@ function workerMax(room, sourceIds) {
     // 1.5 per WORK a tick (5 building, 1 upgrading).
     const upgradeWork = getWorkerConfig(room.energyCapacityAvailable, 'upgrader').filter(p => p === WORK).length;
     const flow = require('system.energyFlow').staffing(room, { worker: work * 1.5, reserved: upgradeWork * require('system.energyFlow').DUTY });
+    // Before the storage, with sites to build: the stock in containers and on the floor too
+    // (stockDraw; with no sites it goes to upgraders instead, youngUpgraders).
+    if (flow && !room.storage && runtimeCache.find(room, FIND_CONSTRUCTION_SITES).length) {
+        return Math.min(WORKER_CAP, flow.workers + Math.floor(stockDraw(room) / (work * 1.5 * require('system.energyFlow').DUTY)));
+    }
     if (flow) return flow.workers;
     const base = Math.max(1, Math.ceil(WORK_PER_SOURCE * Math.max(1, sourceIds.length) / work));
     return Math.min(WORKER_CAP, base + Math.min(3, Math.floor(waitingEnergy(room) / WAITING_PER_WORKER)));
 }
 
+// Upgraders before the storage: the first always, then one more for each upgrader's worth of
+// energy the workers leave. Energy to spend = income less spawning (system.energyFlow.budget) plus
+// a draw on what sits in containers and on the floor (stockEnergy) above STOCK_BUFFER_REFILLS
+// refills of the spawn and extensions, spread over STOCK_DRAW_TICKS. The workers (workerMax, from
+// income) come first; with no sites they only upgrade, at 1 a WORK instead of the 1.5 they were
+// counted at. At most UPGRADER_CAP. A room with a storage keeps the one.
+// shardSeason E18S22 (RCL2, 2026-12-01): income 14.8 a tick, 5.4 of it unspent, both source
+// containers full at 2,000 and piles on the floor, with one upgrader and three idle-site workers.
+// Without income data (the first 300 ticks) only the stock adds upgraders.
+const STOCK_DRAW_TICKS = 750;     // half an upgrader's life: the rest of it runs on income
+const STOCK_BUFFER_REFILLS = 2;   // left in the containers for the distributor
+function stockEnergy(room) {
+    const containers = runtimeCache.find(room, FIND_STRUCTURES, { filter: { structureType: STRUCTURE_CONTAINER } });
+    const dropped = runtimeCache.find(room, FIND_DROPPED_RESOURCES).filter(r => r.resourceType === RESOURCE_ENERGY);
+    return containers.reduce((n, c) => n + ((c.store && c.store[RESOURCE_ENERGY]) || 0), 0) + dropped.reduce((n, r) => n + r.amount, 0);
+}
+// Energy a tick drawn from that stock.
+function stockDraw(room) {
+    return Math.max(0, stockEnergy(room) - STOCK_BUFFER_REFILLS * room.energyCapacityAvailable) / STOCK_DRAW_TICKS;
+}
+function youngUpgraders(room, workers, building) {
+    if (room.storage) return 1;
+    const flow = require('system.energyFlow');
+    const cap = room.energyCapacityAvailable;
+    const works = role => Math.max(1, getWorkerConfig(cap, role).filter(p => p === WORK).length);
+    const upUse = works('upgrader') * flow.DUTY;
+    const workerUse = works('worker') * (building ? 1.5 : 1) * flow.DUTY;
+    const draw = stockDraw(room);
+    const income = flow.budget(room);
+    const spend = (income === null ? upUse + workers * workerUse : income) + draw;
+    const left = spend - upUse - workers * workerUse;
+    return Math.max(1, Math.min(UPGRADER_CAP, 1 + Math.floor(left / upUse)));
+}
+
 function getDistributorMax(room) {
     return 1;
+}
+
+// Distributor idle share (creep.distributor.trackIdle: a rolling share of ticks it waited loaded
+// with the spawn and extensions full; 1 for a new one until it has shown otherwise).
+const IDLE_SHARE = 0.5;
+function distributorBusy(creep) {
+    const idle = creep.memory.idle;
+    return typeof idle === 'number' && idle < IDLE_SHARE;
+}
+function retireIdleDistributor(distributors, max) {
+    if (distributors.length <= max || distributors.some(c => c.memory.recycle)) return undefined;
+    const idle = distributors.filter(c => typeof c.memory.idle === 'number' && c.memory.idle >= IDLE_SHARE);
+    if (!idle.length) return undefined;
+    const oldest = idle.reduce((a, b) => ((b.ticksToLive || 0) < (a.ticksToLive || 0) ? b : a));
+    oldest.memory.recycle = true;
+    return oldest;
+}
+
+// ---------------------------------------------------------------- replacement timing
+// A creep's replacement is ordered when its ticksToLive reaches deathWarn (it then turns
+// <role>NearDeath and stops counting): the replacement's spawn time, its walk to the post, and
+// REPLACE_MARGIN for a spawn busy with something else. It was body size x 6 whatever the walk:
+// twice the spawn time near the spawn (an idle overlap), too little for a far source (E18S22's
+// 1-MOVE harvester takes ~44 ticks to its source, its warning was 36).
+const REPLACE_MARGIN = 15;
+const MAX_TRAVEL = 300;           // a longer "walk" from the spawn is an old creep, not a measurement
+const spawnTime = () => (typeof CREEP_SPAWN_TIME !== 'undefined' ? CREEP_SPAWN_TIME : 3);
+const lifeTime = () => (typeof CREEP_LIFE_TIME !== 'undefined' ? CREEP_LIFE_TIME : 1500);
+const partType = p => (p && p.type) || p;
+
+// Ticks per tile on plains (young rooms have no roads): fatigue 2 per WORK/ATTACK/... part and per
+// loaded CARRY, less 2 per MOVE each tick.
+function ticksPerTile(body, loaded) {
+    const types = body.map(partType);
+    const move = types.filter(t => t === MOVE).length;
+    const heavy = types.filter(t => t !== MOVE && (t !== CARRY || loaded)).length;
+    if (!move) return 50;
+    return Math.max(1, Math.ceil(heavy / move));
+}
+function range(a, b) {
+    if (!a || !b || typeof a.x !== 'number' || typeof b.x !== 'number') return 0;
+    return Math.max(Math.abs(a.x - b.x), Math.abs(a.y - b.y));
+}
+// An estimate of the walk from a spawn to a post (straight line; the measured walk replaces it).
+function estimateTravel(body, from, to) {
+    return range(from, to) * ticksPerTile(body, false);
+}
+function replaceWarn(body, travel) {
+    return body.length * spawnTime() + Math.max(0, travel || 0) + REPLACE_MARGIN;
+}
+// At its post for the first time: deathWarn from the walk it just took (its age). A creep from
+// before this was measured (older than MAX_TRAVEL) gets the estimate from the nearest spawn.
+function noteArrival(creep, spawnPos) {
+    if (!creep || !creep.memory || creep.memory.travel !== undefined || !creep.body) return;
+    const age = lifeTime() - creep.ticksToLive;
+    const travel = age >= 0 && age <= MAX_TRAVEL ? age : estimateTravel(creep.body, spawnPos, creep.pos);
+    creep.memory.travel = travel;
+    creep.memory.deathWarn = replaceWarn(creep.body, travel);
+}
+// Where a young-room role works, for the spawn-time estimate.
+function postOf(room, role, sourceId) {
+    if (role === 'harvester' && sourceId) {
+        const source = Game.getObjectById(sourceId);
+        return source && source.pos;
+    }
+    if (role === 'upgrader' || role === 'builder' || role === 'repair') return room.controller && room.controller.pos;
+    return undefined;
 }
 
 // Young rooms have no roads (they come with the terminal, room.stage), so bodies are built for
@@ -614,4 +756,13 @@ spawn_BuildCreeps.fitBody = fitBody;
 spawn_BuildCreeps.youngDefendersWanted = youngDefendersWanted;
 spawn_BuildCreeps.workerMax = workerMax;
 spawn_BuildCreeps.waitingEnergy = waitingEnergy;
+spawn_BuildCreeps.replaceWarn = replaceWarn;
+spawn_BuildCreeps.estimateTravel = estimateTravel;
+spawn_BuildCreeps.noteArrival = noteArrival;
+spawn_BuildCreeps.retireIdleDistributor = retireIdleDistributor;
+spawn_BuildCreeps.IDLE_SHARE = IDLE_SHARE;
+spawn_BuildCreeps.youngUpgraders = youngUpgraders;
+spawn_BuildCreeps.stockEnergy = stockEnergy;
+spawn_BuildCreeps.energyHeld = energyHeld;
+spawn_BuildCreeps.holdEnergy = holdEnergy;
 module.exports = spawn_BuildCreeps;

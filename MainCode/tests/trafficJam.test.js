@@ -121,3 +121,34 @@ test('a far miner counts as parked only at its remote: at home it can be pushed 
     g.Game.time++;
     assert.equal(Traveler.pushBlocker({ pos: {} }, 1), false, 'at its remote source: parked');
 });
+
+// shardX E19N44: the new storage miner, a step from its tile (33,35), walked into the repairer working from it every
+// tick for 100+ ticks: one step short, Traveler moved straight on and never swapped anyone.
+function stepShort(onTile) {
+    const h = harness(), g = h.context;
+    h.load('runtime.memory').ensureInitialized();
+    const { Traveler } = h.load('traveler');
+    const said = [], moves = [];
+    g.RoomPosition = function (x, y, roomName) { this.x = x; this.y = y; this.roomName = roomName; };
+    const dest = new g.RoomPosition(33, 35, 'R');
+    dest.lookFor = type => (type === g.LOOK_CREEPS ? onTile.filter(c => !c.power) : onTile.filter(c => c.power));
+    Traveler.positionAtDirection = () => dest;
+    const creep = { name: 'm', my: true, fatigue: 0, memory: {}, pos: { x: 32, y: 34, roomName: 'R', getRangeTo: () => 1, getDirectionTo: () => 4 },
+        move: d => { moves.push(d); return g.OK; }, say: t => said.push(t) };
+    return { result: Traveler.travelTo(creep, dest, {}), said, moves };
+}
+
+test('one step short of its tile it swaps our creep off it, or asks the operator to move', () => {
+    let blockerMoved = 0;
+    const repairer = { name: 'r', my: true, fatigue: 0, memory: { priority: 'repair' }, pos: { getDirectionTo: () => 8 }, move: () => { blockerMoved++; return 0; } };
+    let c = stepShort([repairer]);
+    assert.equal(blockerMoved, 1, 'the repairer is swapped off');
+    assert.deepEqual(c.moves, [4]);
+    assert.deepEqual(c.said, []);
+    c = stepShort([{ power: true, my: true }]);
+    assert.deepEqual(c.said, ['33;35'], 'the operator hears it (creep.baseOp: "x;y" said beside it)');
+    // A parked worker on it (a supplier at its spot) is not pushed.
+    blockerMoved = 0;
+    stepShort([{ name: 's', my: true, fatigue: 0, memory: { priority: 'supplier', atSpot: true }, room: {}, pos: { getDirectionTo: () => 8 }, move: () => { blockerMoved++; return 0; } }]);
+    assert.equal(blockerMoved, 0);
+});

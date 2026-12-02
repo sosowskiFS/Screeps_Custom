@@ -170,10 +170,51 @@ function stepOff(creep, fits) {
     return true;
 }
 
+// ---------------------------------------------------------------- the storage's and terminal's tiles
+// The tiles beside our storage and terminal are where everything fills up and empties: a creep that only waits
+// or works nearby (the operator between jobs, the idle distributor, a repairer at its wall) must not stand on
+// one. shardX E19N44's storage has three free tiles: the storage miner's, the tower supplier's and one more.
+// The operator idled on that one, a repairer took the storage miner's tile, the distributor waited beside the
+// terminal, and for 100+ ticks the new storage miner, the labWorker and the repairers could reach neither
+// (the labWorker stopped hauling, and the mineral container filled up).
+function serviceTile(room, x, y) {
+    for (const s of [room.storage, room.terminal]) {
+        if (s && s.my !== false && s.pos && Math.max(Math.abs(s.pos.x - x), Math.abs(s.pos.y - y)) <= 1) return true;
+    }
+    return false;
+}
+
+// On a service tile (or a choke): go to the nearest free tile within CLEAR_RANGE that is neither and still fits
+// its work (fits(x, y)), off the roads first. Returns true when it is moving off.
+const CLEAR_RANGE = 4;
+function clearTile(creep, fits = () => true) {
+    const room = creep && creep.room;
+    if (!room || !creep.pos || creep.fatigue > 0 || creep.spawning) return false;
+    const entry = entryOf(room);
+    if (!entry) return false;
+    const here = creep.pos.x * 50 + creep.pos.y;
+    if (!serviceTile(room, creep.pos.x, creep.pos.y) && !entry.cut[here]) return false;
+    let best = null;
+    for (let r = 1; r <= CLEAR_RANGE && !best; r++) {
+        for (let dx = -r; dx <= r; dx++) for (let dy = -r; dy <= r; dy++) {
+            if (Math.max(Math.abs(dx), Math.abs(dy)) !== r) continue;
+            const x = creep.pos.x + dx, y = creep.pos.y + dy;
+            if (x < 1 || y < 1 || x > 48 || y > 48) continue;
+            const t = x * 50 + y;
+            if (!entry.walkable[t] || entry.cut[t] || serviceTile(room, x, y) || !fits(x, y)) continue;
+            if (room.lookForAt(LOOK_CREEPS, x, y).length || (typeof LOOK_POWER_CREEPS !== 'undefined' && room.lookForAt(LOOK_POWER_CREEPS, x, y).length)) continue;
+            if (!best || entry.road[t] < best.road) best = { x, y, road: entry.road[t] };
+        }
+    }
+    if (!best) return false;
+    creep.travelTo(new RoomPosition(best.x, best.y, room.name), { maxRooms: 1, range: 0, ignoreRoads: true });
+    return true;
+}
+
 // fits for a range-r job on target (a RoomObject or position).
 function inRangeOf(target, range) {
     const p = target && (target.pos || target);
     return (x, y) => !!p && Math.max(Math.abs(x - p.x), Math.abs(y - p.y)) <= range;
 }
 
-module.exports = { isChoke, chokes, cutTiles, grids, stepOff, inRangeOf };
+module.exports = { isChoke, chokes, cutTiles, grids, stepOff, inRangeOf, serviceTile, clearTile };

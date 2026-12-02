@@ -47,12 +47,42 @@ function servicePowerSpawn(creep) {
     return false;
 }
 
+// Rooms without a storage (the young spawner, spawn.BuildCreeps): the rolling share of ticks this
+// distributor waited loaded with the spawns and extensions full, i.e. nothing to do. A new one
+// starts at 1 (idle until shown otherwise; ~35 busy ticks bring it under a half). The spawner adds
+// an extra distributor only while every one is busy, and recycles an idle one beyond its count.
+const IDLE_ALPHA = 0.02;
+function trackIdle(creep) {
+    const room = creep.room;
+    if (!room || room.storage) {
+        if (creep.memory.idle !== undefined) delete creep.memory.idle;
+        return;
+    }
+    const idle = room.energyAvailable >= room.energyCapacityAvailable && creep.store.getUsedCapacity(RESOURCE_ENERGY) > 0 ? 1 : 0;
+    const prev = typeof creep.memory.idle === 'number' ? creep.memory.idle : 1;
+    creep.memory.idle = Math.round((prev + (idle - prev) * IDLE_ALPHA) * 1000) / 1000;
+}
+
+// Marked for recycling (spawn.BuildCreeps.retireIdleDistributor): it delivers what it carries as
+// usual (no topping up), then is recycled at its spawn. Returns true when it acted this tick.
+function recycle(creep) {
+    if (!creep.memory.recycle || creep.store.getUsedCapacity() > 0) return false;
+    const spawn = Game.getObjectById(creep.memory.fromSpawn) || creep.pos.findClosestByRange(FIND_MY_SPAWNS);
+    if (!spawn) return false;
+    if (spawn.recycleCreep(creep) === ERR_NOT_IN_RANGE) creep.travelTo(spawn, { range: 1, maxRooms: 1 });
+    return true;
+}
+
 module.exports = {
     servicePowerSpawn,
+    trackIdle,
+    recycle,
     run: function(creep) {
         if (creep.ticksToLive <= creep.memory.deathWarn && creep.memory.priority != 'distributorNearDeath') {
             creep.memory.priority = 'distributorNearDeath';
         }
+        trackIdle(creep);
+        if (recycle(creep)) return;
         // The boost lab's XKHO2 and energy in a room short of a full lab set (system.defenseBoost).
         if (creep.memory.previousPriority != 'labWorker' && require('system.defenseBoost').loadLab(creep)) return;
         // A lab worker on loan, needed back for boosting: put the load away and go back at once.
@@ -238,7 +268,7 @@ module.exports = {
             }
             var upLink = require('system.links').upgradeLink(creep.room);
             transferEnergy(creep, upLink);
-        } else if (_.sum(creep.carry) < creep.carryCapacity) {
+        } else if (_.sum(creep.carry) < creep.carryCapacity && !creep.memory.recycle) {
             if (creep.memory.previousPriority == 'labWorker' && !creep.memory.hasDistributed) {
                 creep.memory.hasDistributed = true;
             }
@@ -259,8 +289,9 @@ module.exports = {
                     // Wait nearby, not on the tiles next to the spawn: other idle creeps (the mule)
                     // want those too, and two creeps swapping over one tile never settle.
                     creep.travelTo(homeSpawn, { range: IDLE_RANGE });
-                } else {
-                    //Make sure you're not in the way
+                } else if (!require('room.chokepoints').clearTile(creep, (x, y) => Math.max(Math.abs(x - homeSpawn.pos.x), Math.abs(y - homeSpawn.pos.y)) <= IDLE_RANGE)) {
+                    // Off the storage's and terminal's tiles (clearTile: it waited beside E19N44's terminal). Then
+                    // make sure you're not in the way
                     let talkingCreeps = creep.pos.findInRange(FIND_MY_CREEPS, 1, {
                         filter: (thisCreep) => (creep.id != thisCreep.id && thisCreep.saying)
                     })

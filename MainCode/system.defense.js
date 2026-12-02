@@ -28,12 +28,42 @@ function armedHostile(creep) {
     return (creep.body || []).some(p => p.hits > 0 && (p.type === ATTACK || p.type === RANGED_ATTACK || p.type === WORK));
 }
 
+// Towers by owned room, from the per-tick structure cache. It used to filter every structure of the
+// account (Game.structures) every tick to find them.
+function ownedTowers() {
+    const towers = [];
+    for (const name in Game.rooms) {
+        const room = Game.rooms[name];
+        if (!room.controller || !room.controller.my) continue;
+        const found = runtimeCache.find(room, FIND_MY_STRUCTURES, { filter: { structureType: STRUCTURE_TOWER } });
+        for (const t of found) towers.push(t);
+    }
+    return towers;
+}
+
+// A room with nothing for its towers this tick: no hostile creep or power creep (allies aside), not on
+// the attack or salvager lists, nothing of ours hurt, and not the nuke check's tick. Its towers act only
+// on their repair ticks (tower.Operate.repairDelay), and its defense pass (processTowerRoom) is skipped
+// in between: on shard2 that was ~150 towers and 25 room passes a tick, ~10 CPU, nearly all of it in
+// rooms with nothing to do. The energy list suppliers read is still kept up every tick.
+function quietRoom(room) {
+    if (Game.time % 500 === 0) return false;
+    if ((Memory.roomsUnderAttack || []).includes(room.name) || (Memory.roomsPrepSalvager || []).includes(room.name)) return false;
+    const white = Memory.whiteList || [];
+    const foe = c => !white.includes(c.owner && c.owner.username);
+    if (runtimeCache.find(room, FIND_HOSTILE_CREEPS).some(foe) || runtimeCache.find(room, FIND_HOSTILE_POWER_CREEPS).some(foe)) return false;
+    if (runtimeCache.find(room, FIND_MY_CREEPS).some(c => c.hits < c.hitsMax)) return false;
+    if (typeof FIND_MY_POWER_CREEPS !== 'undefined' && runtimeCache.find(room, FIND_MY_POWER_CREEPS).some(c => c.hits < c.hitsMax)) return false;
+    return true;
+}
+
 function handleTowersAndRooms() {
     pruneAttackLists();
-    var towers = _.filter(Game.structures, (structure) => structure.structureType == STRUCTURE_TOWER);
+    var towers = ownedTowers();
     if (towers.length) {
         var roomIntel = {};
         const quiet = {};
+        const idle = {};
         // Tower targeting, healing, repair and room threat handling are charged to the tower's room.
         const cpu = roomCpu.timer();
         for (var y = 0; y < towers.length; y++) {
@@ -41,10 +71,18 @@ function handleTowersAndRooms() {
                 const roomName = towers[y].room.name;
                 if (quiet[roomName] === undefined) quiet[roomName] = quietDecoy(towers[y].room);
                 if (quiet[roomName]) continue;
-                if (!roomIntel[roomName]) {
-                    roomIntel[roomName] = processTowerRoom(towers[y]);
+                if (idle[roomName] === undefined) {
+                    idle[roomName] = quietRoom(towers[y].room) && Game.time % tower_Operate.repairDelay(towers[y].room, null) !== 0;
                 }
-                tower_Operate.run(towers[y], Memory.attackDuration, y, roomIntel[roomName]);
+                if (idle[roomName]) {
+                    tower_Operate.noteEnergy(towers[y]);
+                    cpu.lap(roomName);
+                    continue;
+                }
+                if (!roomIntel[roomName]) {
+                    roomIntel[roomName] = require('runtime.profile').measure('room.towerIntel', () => processTowerRoom(towers[y]));
+                }
+                require('runtime.profile').measure('room.towers', () => tower_Operate.run(towers[y], Memory.attackDuration, y, roomIntel[roomName]));
                 cpu.lap(roomName);
             }
         }

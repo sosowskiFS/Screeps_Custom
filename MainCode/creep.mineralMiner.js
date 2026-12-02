@@ -1,4 +1,5 @@
 const speech = require('creep.speech');
+const FULL_WAIT = 10;
 // Harvest state and replacement timing remain compatible with existing creeps.
 module.exports = {
     run: function(creep) {
@@ -27,7 +28,9 @@ module.exports = {
             creep.memory.onPoint = false;
         }
         if (container && container.store.getFreeCapacity() < 40) {
+            // Full: look again in FULL_WAIT ticks rather than every tick (CPU), until a labWorker empties it.
             speech.say(creep, "✖️", false);
+            creep.memory.nextMine = Game.time + FULL_WAIT;
             return;
         }
         // Stand on the container so harvested minerals drop straight into it.

@@ -121,7 +121,7 @@ test('the wrapped creep actions count only what succeeds, for the creep\'s home 
 
 // shard1 E19N59: RCL8, 1.07M stored, +112.7 a tick to spend, two repairers and no upgrader; the
 // storage overflowed.
-test('RCL8 with energy to spare and CPU to spare: one 15-a-tick upgrader, then up to 6 repairers; no CPU to spare: 2, no upgrader', () => {
+test('RCL8 with energy to spare and CPU to spare: one 15-a-tick upgrader, then up to 3 repairers; no CPU to spare: 2, no upgrader', () => {
     const { g, room, flow } = setup();
     const r = room('E19N59', { controller: { my: true, level: 8, ticksToDowngrade: 190000 } });
     g.Memory.energyFlow = { E19N59: { n: 29794, in: 51.3, up: 0, bu: 0, re: 28.5, sp: 14.5, nb: 1.66, bank: 1075368 } };
@@ -130,7 +130,7 @@ test('RCL8 with energy to spare and CPU to spare: one 15-a-tick upgrader, then u
     let s = flow.staffing(r, { rcl8Upgrade: true, repair: 20 });
     assert.ok(Math.abs(s.budget - 112.7) < 0.1, 'budget ' + s.budget);
     assert.equal(s.rcl8Upgrader, true);
-    assert.equal(s.repairMax, 6, '112.7 - 12 for the upgrader pays six 20-WORK repairers (16 each)');
+    assert.equal(s.repairMax, 3, '112.7 - 12 for the upgrader pays six 20-WORK repairers (16 each): capped at 3 (REPAIR_MAX_SURPLUS)');
     // shard2-like: shedding work.
     g.Memory.cpuGov = { ema: 137, shed: 3 };
     g.Game.cpu.limit = 145;
@@ -189,4 +189,22 @@ test('staffing: a hardened room with its walls held (capped) staffs no repairers
     assert.ok(open.repairMax > 0);
     assert.equal(held.repairMax, 0);
     assert.ok(held.upgraderModules > open.upgraderModules, held.upgraderModules + ' vs ' + open.upgraderModules);
+});
+
+test('repairers: the largest body the budget pays for at least one of, then as many as fit', () => {
+    const { g, room, flow } = setup();
+    const r = room('E19N59', { controller: { my: true, level: 7, ticksToDowngrade: 190000 } });
+    g.Game.cpu.limit = 40;
+    g.Memory.cpuGov = { ema: 38, shed: 0 };
+    // With a storage at its reserve (RCL7: 50k), the budget is what the room spends (here: repairs).
+    const at = spend => { g.Memory.energyFlow = { E19N59: { n: 29794, in: spend, up: 0, bu: 0, re: spend, sp: 0, nb: 0, bank: 50000 } }; };
+    at(40);
+    const big = flow.staffing(r, { repair: 4, repairSizes: [16, 12, 9, 4] });
+    assert.equal(big.repairWork, 16, 'budget for a 16-WORK repairer: that body');
+    assert.ok(big.repairMax >= 1);
+    at(4);
+    const small = flow.staffing(r, { repair: 4, repairSizes: [16, 12, 9, 4] });
+    assert.equal(small.repairWork, 4, 'nothing larger fits: the smallest');
+    const legacy = flow.staffing(r, { repair: 4 });
+    assert.equal(legacy.repairWork, undefined, 'no sizes given: the spawner keeps its own body');
 });

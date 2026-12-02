@@ -42,7 +42,7 @@ var creep_harasser = {
         if (target) {
             // A fighter it takes on is finished off (memory.duel), even with its weapons shot off.
             if (fighterBody(target)) creep.memory.duel = target.id;
-            combat.fight(creep, { focus: target });
+            combat.fight(creep, { focus: target, commit: true });
             return;
         }
         delete creep.memory.duel;
@@ -120,26 +120,36 @@ function duelTarget(creep) {
     return null;
 }
 
+// Whether it wins is played out tick by tick (combat.intel.simulate): its focus first, against the healing that
+// reaches it (healers further off join as they walk up: at range a third, beside it in full), every armed
+// hostile's damage on it meanwhile, its front parts (RANGED_ATTACK) going as it is hit, our other fighters here
+// alongside. It fights while it can kill the focus before falling to LOW_HEALTH (that line is the margin: it is
+// weighed again every tick), then the next focus is weighed afresh. The
+// room's totals (verdictFor) turned 'even' as its front parts went and it backed off from a guardian at 600
+// hits, which healed up (shardX E18N44, two of Kalgen's guardians).
 function overpowers(creep, intel) {
-    if (intel.verdict !== 'win') return null;
     const duel = duelTarget(creep);
     const armed = intel.threats.filter(t => combatIntel.assess(t).dps > 0);
     if (!armed.length && !duel) return null;
     if (creep.hits < creep.hitsMax * LOW_HEALTH || combat.incomingDamage(creep, intel.threats) >= creep.hits) return null;
-    const them = { dps: intel.them.dps, heal: intel.them.heal, ehp: intel.them.ehp };
+    const focus = duel || (armed.length ? combatIntel.focusTarget(creep.room) : null);
+    if (!focus || !focus.body) return null;
+    // Their side: everyone armed here and those just over the border within CHASE_SEEN, the focus first.
+    const foes = [{ t: focus, x: focus.pos.x, y: focus.pos.y }];
+    for (const t of intel.threats) if (t !== focus) foes.push({ t, x: t.pos.x, y: t.pos.y });
     for (const v of combat.threatsAround(creep.room.name)) {
         if (v.t.room === creep.room || (v.t.pos && v.t.pos.roomName === creep.room.name)) continue;   // counted already
         if (Math.max(Math.abs(v.x - creep.pos.x), Math.abs(v.y - creep.pos.y)) > CHASE_SEEN) continue;
-        const stats = combatIntel.assess(v.t);
-        them.dps += stats.dps;
-        them.heal += stats.heal;
-        them.ehp += stats.ehp;
+        foes.push(v);
     }
-    if (combatIntel.verdictFor(intel.us, them) !== 'win') return null;
-    if (duel && combatIntel.killTime(duel, intel) < Infinity) return duel;
-    if (!armed.length) return null;
-    const focus = combatIntel.focusTarget(creep.room);
-    return focus && combatIntel.killTime(focus, intel) < Infinity ? focus : null;
+    const gap = v => Math.max(Math.abs(v.x - focus.pos.x), Math.abs(v.y - focus.pos.y));
+    const arrive = foes.map(v => Math.max(0, gap(v) - 1)), near = foes.map(v => Math.max(0, gap(v) - 3));
+    let towers = intel.them.dps;
+    for (const t of intel.threats) towers -= combatIntel.assess(t).dps;
+    const ours = [creep].concat(intel.friends.filter(f => f !== creep && f.body)).map(combatIntel.simFighter);
+    const sim = combatIntel.simulate(ours, foes.map(v => combatIntel.simFighter(v.t)),
+        { floor: LOW_HEALTH, goal: 'focus', arrive, near, margin: 1, extraDps: Math.max(0, towers) });
+    return sim.win ? focus : null;
 }
 
 // What keeps their remote going, in order: reservers (working CLAIM parts) hold the reservation, miners

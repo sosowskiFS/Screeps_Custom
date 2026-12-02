@@ -63,6 +63,8 @@ var creep_workV2 = {
                             creep.travelTo(mineTarget);
                         } else {
                             creep.memory.onPoint = true;
+                            // First time at the source: its replacement is timed to the walk it took.
+                            if (creep.memory.travel === undefined) noteArrival(creep);
                         }
                     }
                 } else {
@@ -88,7 +90,13 @@ var creep_workV2 = {
                             creep.repair(thisUnit);
                         }
                         if (creep.pos.x != thisUnit.pos.x || creep.pos.y != thisUnit.pos.y) {
-                            creep.travelTo(thisUnit);
+                            // Another harvester on the container (its replacement arriving early, or
+                            // a second one at a small source): mine beside it and hand the load over
+                            // instead of pushing at the tile with the overflow dropping to the floor.
+                            const holder = creep.pos.inRangeTo(thisUnit, 1) && thisUnit.pos.lookFor(LOOK_CREEPS).some(c => c.id !== creep.id);
+                            if (!holder) creep.travelTo(thisUnit);
+                            else if (creep.store.getFreeCapacity(RESOURCE_ENERGY) < creep.getActiveBodyparts(WORK) * 2 &&
+                                thisUnit.store.getFreeCapacity(RESOURCE_ENERGY) > 0) creep.transfer(thisUnit, RESOURCE_ENERGY);
                         } else {
                             creep.memory.onContainer = true;
                         }
@@ -332,6 +340,10 @@ var creep_workV2 = {
                 if (creep.ticksToLive <= creep.memory.deathWarn && creep.memory.priority != 'distributorNearDeath') {
                     creep.memory.priority = 'distributorNearDeath';
                 }
+                // Idle share and recycling of a spare one (creep.distributor; read by spawn.BuildCreeps).
+                // Young rooms run their distributors here, not in creep.distributor.
+                require('creep.distributor').trackIdle(creep);
+                if (require('creep.distributor').recycle(creep)) break;
                 // The boost lab's XKHO2 and energy (system.defenseBoost).
                 if (require('system.defenseBoost').loadLab(creep)) break;
 
@@ -374,6 +386,11 @@ var creep_workV2 = {
                     var savedTarget = Game.getObjectById(creep.memory.structureTarget);
                     var getNewStructure = false;
                     var headedBack = false;
+                    // A tower picked earlier waits while the spawn or an extension needs energy.
+                    if (savedTarget && savedTarget.structureType == STRUCTURE_TOWER && !youngTowerFill(creep.room)) {
+                        savedTarget = null;
+                        creep.memory.structureTarget = undefined;
+                    }
                     if (savedTarget && savedTarget.energy < savedTarget.energyCapacity) {
                         const transferResult = creep.transfer(savedTarget, RESOURCE_ENERGY);
                         if (transferResult == ERR_NOT_IN_RANGE) {
@@ -389,41 +406,15 @@ var creep_workV2 = {
                     }
                     if (!creep.memory.structureTarget && !headedBack) {
                         var target = undefined;
-                        if (getNewStructure) {
-                            if (!creep.room.storage) {
-                                target = creep.pos.findClosestByPath(FIND_STRUCTURES, {
-                                    filter: (structure) => {
-                                        return (structure.structureType == STRUCTURE_EXTENSION ||
-                                            structure.structureType == STRUCTURE_SPAWN || structure.structureType == STRUCTURE_TOWER) && structure.energy < structure.energyCapacity && structure.id != savedTarget.id;
-                                    }
-                                });
-                            } else {
-                                target = creep.pos.findClosestByPath(FIND_STRUCTURES, {
-                                    filter: (structure) => {
-                                        return (structure.structureType == STRUCTURE_EXTENSION ||
-                                            structure.structureType == STRUCTURE_SPAWN) && structure.energy < structure.energyCapacity && structure.id != savedTarget.id;
-                                    }
-                                });
-                            }
-
-                        } else {
-                            if (!creep.room.storage) {
-                                target = creep.pos.findClosestByPath(FIND_STRUCTURES, {
-                                    filter: (structure) => {
-                                        return (structure.structureType == STRUCTURE_EXTENSION ||
-                                            structure.structureType == STRUCTURE_SPAWN || structure.structureType == STRUCTURE_TOWER) && structure.energy < structure.energyCapacity;
-                                    }
-                                });
-                            } else {
-                                target = creep.pos.findClosestByPath(FIND_STRUCTURES, {
-                                    filter: (structure) => {
-                                        return (structure.structureType == STRUCTURE_EXTENSION ||
-                                            structure.structureType == STRUCTURE_SPAWN) && structure.energy < structure.energyCapacity;
-                                    }
-                                });
-                            }
-
-                        }
+                        // Spawns and extensions first; towers (rooms without a storage) only once
+                        // those are full, or under attack (youngTowerFill).
+                        const skip = getNewStructure ? savedTarget.id : undefined;
+                        const towers = youngTowerFill(creep.room);
+                        target = creep.pos.findClosestByPath(FIND_STRUCTURES, {
+                            filter: (structure) => (structure.structureType == STRUCTURE_EXTENSION || structure.structureType == STRUCTURE_SPAWN ||
+                                (towers && structure.structureType == STRUCTURE_TOWER)) &&
+                                structure.energy < structure.energyCapacity && structure.id != skip
+                        });
                         if (!target) {
                             //Find closest by path will not return anything if path is blocked
                             if (getNewStructure) {
@@ -537,6 +528,8 @@ function findNewRepairTarget(creep, creepEnergy) {
     if (creepEnergy <= 0) {
 
         creep.memory.structureTarget = undefined;
+        // The spawn and extensions first (spawnFirst): its saved container too.
+        if (spawnFirst(creep)) return;
         //Get from storage
         if (creep.memory.storageTarget) {
             let thisTarget = Game.getObjectById(creep.memory.storageTarget);
@@ -677,6 +670,7 @@ function stockStorage(creep) {
 
 function findEnergy(creep, energyMin) {
     const room = creep.room;
+    if (spawnFirst(creep)) return null;
     // The upgrade miner's overflow link first (creep.logistics).
     const overflow = require('creep.logistics').overflowSource(creep);
     if (overflow) return overflow;
@@ -694,6 +688,8 @@ function findEnergy(creep, energyMin) {
 }
 // Take energy from what findEnergy returned (pickup or withdraw), walking there if needed.
 function takeEnergy(creep, target) {
+    // A saved pile or container skips findEnergy: the spawn and extensions first here too.
+    if (spawnFirst(creep)) return ERR_BUSY;
     const result = target.resourceType ? creep.pickup(target) : creep.withdraw(target, RESOURCE_ENERGY);
     if (result === OK) creep.memory.tookFrom = target.id;
     // Range 1 given: workTracking sends a worker only to range 3 of a structure, and workers stood
@@ -703,6 +699,7 @@ function takeEnergy(creep, target) {
 }
 
 function findContainerWithEnergy(thisCreep, energyMin) {
+    if (spawnFirst(thisCreep)) return undefined;
     if (thisCreep.memory.energySearchAt && Game.time < thisCreep.memory.energySearchAt) {
         return undefined;
     }
@@ -719,6 +716,23 @@ function findContainerWithEnergy(thisCreep, energyMin) {
     }
     thisCreep.memory.energySearchAt = Game.time + 5;
     return undefined;
+}
+
+// Young-room distributor: may it fill the towers? Only in a room without a storage (with one, the
+// supplier feeds them), and only with the spawns and extensions full or the room under attack. It
+// used to fill whichever was closest, and E18S22's tower beside the spawn took the energy for road
+// and container repairs while the spawn waited for a miner (RCL3).
+function youngTowerFill(room) {
+    if (room.storage) return false;
+    return room.energyAvailable >= room.energyCapacityAvailable || (Memory.roomsUnderAttack || []).indexOf(room.name) !== -1;
+}
+
+// Builders, upgraders and repairers in a room without a storage take nothing while the spawner waits
+// for energy for a harvester or distributor (spawn.BuildCreeps.energyHeld): the spawn and extensions first.
+const SPENDERS = new Set(['builder', 'builderNearDeath', 'upgrader', 'upgraderNearDeath', 'repair', 'repairNearDeath']);
+function spawnFirst(creep) {
+    const room = creep.room;
+    return !!(room && !room.storage && SPENDERS.has(creep.memory.priority) && require('spawn.BuildCreeps').energyHeld(room.name));
 }
 
 const WORKING_ROLES = new Set(['builder', 'builderNearDeath', 'upgrader', 'upgraderNearDeath']);
@@ -786,6 +800,14 @@ function offSite(creep, planned) {
     delete creep.memory.storageUnit;
     delete creep.memory.onContainer;
     return true;
+}
+
+// deathWarn from the walk to the source (spawn.BuildCreeps.noteArrival); an older creep's walk is
+// estimated from its spawn, else the room's first.
+function noteArrival(creep) {
+    const spawn = (creep.memory.fromSpawn && Game.getObjectById(creep.memory.fromSpawn)) ||
+        runtimeCache.find(creep.room, FIND_MY_SPAWNS)[0];
+    require('spawn.BuildCreeps').noteArrival(creep, spawn && spawn.pos);
 }
 
 module.exports = creep_workV2;

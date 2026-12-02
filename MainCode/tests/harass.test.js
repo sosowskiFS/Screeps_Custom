@@ -79,6 +79,7 @@ test('the harasser shoots what is in reach every tick, kites what could hit it, 
     let hostiles = [];
     intel.roomIntel = () => ({ hostiles, threats: hostiles });
     intel.assess = c => ({ dps: c.armed ? 100 : 0 });
+    intel.focusTarget = () => null;   // never takes these guards on (overpowers: no focus)
     const at = (x, y) => ({ x, y });
     const range = (a, b) => Math.max(Math.abs(a.x - b.x), Math.abs(a.y - b.y));
     const creep = { name: 'hz', room: { name: 'R1', controller: { pos: at(30, 30) } }, ticksToLive: 1000, hits: 100, hitsMax: 100,
@@ -476,4 +477,44 @@ test('a home with the strong body keeps a harasser on each contested room, and a
     g.Memory.remoteStatus.R3 = { strikes: 10 };
     harass.spawned('R3', 'harasser');
     assert.equal(g.Memory.remoteLost.R3.n - g.Game.time, 3 * harass.HARASS_GAP);
+});
+
+test('a decoy of ours held by their armed guard gets guards sized to beat it, gap or not, until it is clear', () => {
+    const { h, g, harass } = setup();
+    g.FIND_HOSTILE_CREEPS = 'hostiles';
+    g.Game.shard.name = 'shardX';
+    g.Memory.bait = { rooms: { D: { t: 'E19N44' } } };
+    g.Memory.remotePlan = {};
+    g.Game.map.getRoomLinearDistance = (a, b) => (a === 'E19N44' && b === 'D' ? 1 : 5);
+    g.Game.rooms.E19N44 = { name: 'E19N44', controller: { my: true }, storage: {}, energyCapacityAvailable: 12900 };
+    const part = (type, n) => Array.from({ length: n }, () => ({ type, hits: 100 }));
+    // Kalgen's guard: 5 RANGED_ATTACK, 5 HEAL, 10 MOVE.
+    let hostiles = [{ owner: { username: 'Kalgen' }, hits: 2000, hitsMax: 2000, body: [...part('move', 10), ...part('ranged_attack', 5), ...part('heal', 5)] }];
+    const decoy = { name: 'D', controller: { my: true }, find: () => hostiles };
+    h.load('spawn.BuildFarCreeps').guardPlanFor = th => ({ body: ['guard-for-' + th.d + '/' + th.h], count: 1 });
+    harass.observe(decoy);
+    const entry = g.Memory.remoteLost.D;
+    assert.deepEqual([entry.h, entry.by, entry.decoy, entry.th.d, entry.th.h], ['E19N44', 'Kalgen', 1, 50, 60]);
+    g.Game.creeps = {};
+    const order = harass.spawnOrder('E19N44');
+    assert.equal(order.kind, 'guard');
+    assert.deepEqual(order.body, ['guard-for-50/60'], 'sized to their force');
+    assert.equal(order.memory.destination, 'D');
+    g.Game.creeps = { gd: { memory: { priority: 'harasser', destination: 'D' }, room: { name: 'E19N44' } } };
+    assert.equal(harass.spawnOrder('E19N44'), null, 'enough on the way');
+    // Nothing affordable wins: none sent.
+    g.Game.creeps = {};
+    h.load('spawn.BuildFarCreeps').guardPlanFor = () => null;
+    assert.equal(harass.spawnOrder('E19N44'), null);
+    // Gone: forgotten, strikes too.
+    g.Memory.remoteStatus = { D: { strikes: 10 } };
+    hostiles = [];
+    harass.observe(decoy);
+    assert.equal(g.Memory.remoteLost.D, undefined);
+    assert.equal(g.Memory.remoteStatus.D, undefined);
+    // A room of ours that is no decoy: nothing.
+    g.Memory.bait.rooms = {};
+    hostiles = [{ owner: { username: 'Kalgen' }, body: part('ranged_attack', 1) }];
+    harass.observe(decoy);
+    assert.equal(g.Memory.remoteLost.D, undefined);
 });

@@ -24,6 +24,37 @@ const MINERAL_COLOUR = {
     H: '#d9d9d9', O: '#d9d9d9', U: '#4dc3e8', L: '#3ad48f', K: '#9d82ff', Z: '#f3cf8a', X: '#ff7f7f', G: '#ffffff',
 };
 const LOW_ENERGY = 40000;
+
+// Dashboards are drawn afresh every REDRAW_EVERY ticks and replayed in between (RoomVisual/MapVisual
+// export and import): drawing the panels took ~0.1 CPU a room a tick (2.7 on shard2), replaying a
+// recorded string next to nothing. Values on them (tick, bucket, ages) can lag that many ticks.
+// Heap only: a global reset just redraws. Room keys of lost rooms go with REDRAW_FORGET.
+const REDRAW_EVERY = 10;
+const REDRAW_FORGET = 1000;
+const drawn = Object.create(null);   // key -> { t, parts: [string per visual] }
+function canRecord(v) {
+    return v && typeof v.export === 'function' && typeof v.import === 'function';
+}
+function cachedDraw(key, visuals, draw) {
+    visuals = visuals.filter(Boolean);
+    if (!visuals.every(canRecord)) return draw();
+    const hit = drawn[key];
+    if (hit && Game.time - hit.t < REDRAW_EVERY && hit.parts.length === visuals.length) {
+        visuals.forEach((v, i) => { if (hit.parts[i]) v.import(hit.parts[i]); });
+        return;
+    }
+    const before = visuals.map(v => String(v.export() || ''));
+    draw();
+    // Visuals only grow during a tick, so what this draw added is the tail past `before`.
+    const parts = visuals.map((v, i) => String(v.export() || '').slice(before[i].length));
+    // The first visual always gets panels: nothing recorded means export doesn't see them (the global
+    // visual on some servers), so that key keeps drawing every tick rather than replaying nothing.
+    if (parts[0]) drawn[key] = { t: Game.time, parts };
+    else delete drawn[key];
+    if (Game.time % REDRAW_FORGET === 0) {
+        for (const k in drawn) if (Game.time - drawn[k].t > REDRAW_FORGET) delete drawn[k];
+    }
+}
 const ROW = 0.78;
 
 // ---------------------------------------------------------------- drawing helpers
@@ -123,6 +154,10 @@ function displayRoomInfo(thisRoom) {
     }
     if (!visualsEnabled()) return;
     const vis = new RoomVisual(thisRoom.name);
+    cachedDraw('r:' + thisRoom.name, [vis, Game.map && Game.map.visual], () => drawRoomInfo(thisRoom, vis, storage, energy));
+}
+
+function drawRoomInfo(thisRoom, vis, storage, energy) {
     const c = thisRoom.controller;
     const attacked = (Memory.roomsUnderAttack || []).includes(thisRoom.name);
     const chips = [];
@@ -318,8 +353,12 @@ function labRoomCount() {
 
 function DisplayBoostTotals() {
     if (!visualsEnabled()) return;
-    displayMapIntel();
     const vis = new RoomVisual();
+    cachedDraw('empire', [vis, Game.map && Game.map.visual], () => drawEmpirePanels(vis));
+}
+
+function drawEmpirePanels(vis) {
+    displayMapIntel();
     const totals = Memory.mineralTotals || {};
     const labRooms = Math.max(1, labRoomCount());
     let targets = {};

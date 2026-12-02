@@ -82,4 +82,4 @@ function reset() {
     delete Memory.roomCPU;
 }
 
-module.exports = { enabled, charge, timer, updateAverages, average, reset, WINDOW };
+module.exports = { enabled, charge, timer, updateAverages, average, reset, usage, WINDOW };

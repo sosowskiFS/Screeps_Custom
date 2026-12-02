@@ -126,8 +126,10 @@ var spawn_BuildFarCreeps = {
                     { index: 8, flag: "FarMining9", condition: !Flag25 }
                 ];
 
+                // Remote mining switched off on this shard (runtime.config.remoteMiningEnabled): flags too.
+                const flagsOn = require('runtime.config').remoteMiningEnabled();
                 for (let config of miningConfigs) {
-                    if (config.condition && Game.flags[thisRoom.name + config.flag] && !remoteMining.isDisabled(Game.flags[thisRoom.name + config.flag].pos.roomName) &&
+                    if (flagsOn && config.condition && Game.flags[thisRoom.name + config.flag] && !remoteMining.isDisabled(Game.flags[thisRoom.name + config.flag].pos.roomName) &&
                         remoteMining.reachable(thisRoom.name, Game.flags[thisRoom.name + config.flag].pos.roomName)) {
                         const miners = (miningOps.farMining[config.index] && miningOps.farMining[config.index].miners) || [];
                         const mules = (miningOps.farMining[config.index] && miningOps.farMining[config.index].mules) || [];
@@ -415,21 +417,44 @@ function getMuleBuild(energyCap, thisRoom, trip) {
 // estimate (combat.intel.verdictFor) says beats the recorded force, alone or as a pair. Returns
 // { body, count } or null when even two max-size guards would lose (send nothing, don't feed).
 // Kiters can disengage, which a melee guard against players cannot.
+// "Beats" is played out (combat.intel.simulate): the force as one blob that never weakens, our guards losing
+// their front RANGED_ATTACK as they are hit and pulling out at GUARD_FLOOR of their hits. The totals alone
+// (verdictFor) sent one 22 RANGED_ATTACK guard against two of Kalgen's 5 RANGED_ATTACK + 5 HEAL guardians
+// (shardX E18N44): a win on paper, but its damage faded below their healing as its front parts went.
+// Plans are kept on the heap by force and energy (the search plays out a few hundred fights).
+const GUARD_FLOOR = 0.35;
+const plans = new Map();
 function guardPlanFor(threat, energyCap) {
-    const them = { dps: threat.d, heal: threat.h, ehp: threat.e };
+    const key = threat.d + '/' + threat.h + '/' + threat.e + '/' + energyCap;
+    if (plans.has(key)) return plans.get(key);
+    if (plans.size > 100) plans.clear();
+    const plan = searchPlan(threat, energyCap);
+    plans.set(key, plan);
+    return plan;
+}
+// A fight that drags on lets them walk off and heal, and holds our guard there: the plan must win within
+// GUARD_TICKS (cheapest such), else the quickest win there is.
+const GUARD_TICKS = 50;
+function searchPlan(threat, energyCap) {
+    const them = [combatIntel.simFighter({ dps: threat.d, heal: threat.h, ehp: threat.e })];
+    let slow = null;
     for (const count of [1, 2]) {
         let best = null;
         for (let ranged = 1; ranged <= 25; ranged++) {
             for (let heal = 0; ranged + heal <= 25; heal++) {
                 const cost = ranged * (BODYPART_COST[RANGED_ATTACK] + BODYPART_COST[MOVE]) + heal * (BODYPART_COST[HEAL] + BODYPART_COST[MOVE]);
                 if (cost > energyCap || (best && cost >= best.cost)) continue;
-                const us = { dps: count * ranged * 10, heal: count * heal * 12, ehp: count * (ranged + heal) * 2 * 100 };
-                if (combatIntel.verdictFor(us, them) === 'win') best = { cost, ranged, heal };
+                const one = combatIntel.simFighter({ body: kiterBody(ranged, heal) });
+                const us = Array.from({ length: count }, () => one);
+                const sim = combatIntel.simulate(us, them, { floor: GUARD_FLOOR });
+                if (!sim.win) continue;
+                if (sim.ticks <= GUARD_TICKS) best = { cost, ranged, heal };
+                else if (!slow || sim.ticks < slow.ticks) slow = { ticks: sim.ticks, ranged, heal, count };
             }
         }
         if (best) return { body: kiterBody(best.ranged, best.heal), count };
     }
-    return null;
+    return slow ? { body: kiterBody(slow.ranged, slow.heal), count: slow.count } : null;
 }
 
 function guardBodyFor(threat, energyCap) {

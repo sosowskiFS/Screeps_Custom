@@ -7,6 +7,7 @@ const { displayRoomInfo } = require('system.visuals');
 const { leastHits } = require('util.common');
 const market_buyers = require('market.FindBuyers');
 const maintenance = require('system.maintenance');
+const profile = require('runtime.profile');
 
 // Walls held (pre-RCL8): once the weakest of a room's ramparts and walls has WALL_HOLD hits, nothing
 // more goes into them while it isn't under attack. The repair target leaves them out (so towers,
@@ -39,11 +40,11 @@ function updateWallHold(room) {
 
 function processRoomManagement(thisRoom) {
     // Enter/leave low-CPU maintenance mode (finished RCL8 rooms with a healthy stockpile).
-    maintenance.update(thisRoom);
-    displayRoomInfo(thisRoom);
-    manageRoomStructures(thisRoom);
+    profile.measure('room.maintenance', () => maintenance.update(thisRoom));
+    profile.measure('room.visuals', () => displayRoomInfo(thisRoom));
+    profile.measure('room.structures', () => manageRoomStructures(thisRoom));
     handleRoomFlags(thisRoom);
-    handleRoomOperations(thisRoom);
+    profile.measure('room.observers', () => handleRoomOperations(thisRoom));
 }
 
 // RCL5+ on link miners: the containers the early harvesters built at the sources are destroyed once
@@ -129,7 +130,7 @@ function manageRoomStructures(thisRoom) {
 
     // Review market data, sell to buy orders, and catalog mineral stockpiles
     if (Game.time % 50 == 0 && thisRoom.terminal && !isRetiring) {
-        market_buyers.run(thisRoom, thisRoom.terminal, Memory.mineralList[thisRoom.name]);
+        profile.measure('room.terminalMarket', () => market_buyers.run(thisRoom, thisRoom.terminal, Memory.mineralList[thisRoom.name]));
 
         if (thisRoom.terminal.store.getFreeCapacity() < 5000) {
             Memory.LastNotification = Game.time.toString() + ' : ' + thisRoom.name + " terminal is overloaded!"
@@ -139,23 +140,23 @@ function manageRoomStructures(thisRoom) {
 
     // Update structure lists every 50 ticks or if lists are empty
     if (Game.time % 50 == 0 || needsStructureRefresh) {
-        updateRoomStructureLists(thisRoom);
+        profile.measure('room.structureScan', () => updateRoomStructureLists(thisRoom));
     }
 
     // Manage links
-    manageLinkOperations(thisRoom);
+    profile.measure('room.links', () => manageLinkOperations(thisRoom));
 
     // Manage labs
-    manageLabOperations(thisRoom);
+    profile.measure('room.labs', () => manageLabOperations(thisRoom));
 
     // Manage power spawn
-    managePowerSpawnOperations(thisRoom);
+    profile.measure('room.powerSpawn', () => managePowerSpawnOperations(thisRoom));
 
     // Manage factory
-    manageFactoryOperations(thisRoom);
+    profile.measure('room.factory', () => manageFactoryOperations(thisRoom));
 
     // Manage nuker
-    manageNukerOperations(thisRoom);
+    profile.measure('room.nuker', () => manageNukerOperations(thisRoom));
 
     if (Game.time % WALL_CHECK === 0) updateWallHold(thisRoom);
     const held = wallsHeld(thisRoom);

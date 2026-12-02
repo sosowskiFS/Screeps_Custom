@@ -57,10 +57,12 @@ const BASE_BACKOFF = 1500;         // first strike: about one creep lifetime
 const MAX_BACKOFF = 50000;
 const STRIKE_DECAY = 30000;        // quiet this long: strikes reset
 const MAX_STRIKES = 4;             // planner drops the room until strikes decay
-const DECOY_QUIET = 500;           // a decoy of ours with no attack for this long is mined again
+const DECOY_QUIET = 500;
+const DECOY_LOOK = 10;             // ticks between looks at decoys for armed visitors (system.harass)           // a decoy of ours with no attack for this long is mined again
 
 function enabled(homeName) {
     if (Memory.settings && Memory.settings.autoRemote === false) return false;
+    if (!require('runtime.config').remoteMiningEnabled()) return false;
     if (require('system.retire').retiring(homeName)) return false;
     return !Game.flags[homeName + 'NoAutoRemote'];
 }
@@ -574,11 +576,22 @@ function run() {
     if (Game.time % 1000 === 0) expireStrikes();
     if (Game.time % APPLY_INTERVAL === 0) clearQuietAttacks();
 
+    const seen = new Set();
     for (const roomName of interestRooms()) {
         const room = Game.rooms[roomName];
         if (!room) continue;
+        seen.add(roomName);
         inspectRoom(room);
         require('system.harass').observe(room);   // taken by another player: harassed (system.harass)
+    }
+    // shardX decoys of ours not mined as remotes (struck out, or too far): their armed visitors are guarded
+    // against too (system.harass.observeDecoy). Every DECOY_LOOK ticks.
+    if (Game.time % DECOY_LOOK === 0 && Memory.bait && Memory.bait.rooms) {
+        const harass = require('system.harass');
+        for (const roomName in Memory.bait.rooms) {
+            const room = Game.rooms[roomName];
+            if (room && !seen.has(roomName)) harass.observeDecoy(room);
+        }
     }
 
     // Retire the flags this system used to place, for every home (also homes not mining now, so
@@ -615,7 +628,7 @@ function run() {
     }
 }
 
-module.exports = { routeLength, SCOUT_ROUTE_MAX, expireStrikes, clearQuietAttacks,
+module.exports = { routeLength, SCOUT_ROUTE_MAX, expireStrikes, clearQuietAttacks, enabled,
     run, recordIntel, noteIncident, isDisabled, workable, reachable, cutOff, needsProbe, needsScout, scoutTargets, observeRequest,
     planHome, applyPlan, roundTrip, muleCapacity, inspectRoom, tripFor, SOURCE_RATE, nodes, target, nodeRef, guardRef, rescoutAge,
     haul, haulFor, netGain, worthMining, replanNear, contestable,
