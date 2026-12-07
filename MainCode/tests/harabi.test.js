@@ -42,8 +42,11 @@ test('his speech is trusted only once it has matched; then towers hold below a b
     s.towers.push({ structureType: s.g.STRUCTURE_TOWER, pos: { x: 27, y: 25 }, store: { energy: 1000 } });
     s.defenders.push({ pos: { x: 26, y: 22 }, memory: { priority: 'defender' }, stats: { ranged: 440 } });
     s.step('🔫🛑', 26, 20);
+    assert.deepEqual(plain(s.hx.towerOrder(s.room)), { target: null }, '1,640 against 1,500 healing: 140 sticks, hold');
+    s.defenders[0].stats.ranged = 1400;
+    s.step('🔫🛑', 26, 20);
     const order = s.hx.towerOrder(s.room);
-    assert.equal(order.target, s.speaker, 'a burst: towers and the defender beside it, 1,000+');
+    assert.equal(order.target, s.speaker, 'a burst: towers and the defender beside it, 1,000+ past its healing');
 });
 
 test('after a retreat the defenders wait by the tile it left', () => {
@@ -104,6 +107,7 @@ test('stances from his emojis', () => {
 
 test('bursts that make no retreat count against it: towers back to normal', () => {
     const s = setup();
+    s.h.load('combat.intel').supportHealing = () => 100;
     earnTrust(s);
     s.towers.push({ structureType: s.g.STRUCTURE_TOWER, pos: { x: 26, y: 25 }, store: { energy: 1000 } }, { structureType: s.g.STRUCTURE_TOWER, pos: { x: 27, y: 25 }, store: { energy: 1000 } });
     for (let i = 0; i < 40 && s.hx.towerOrder(s.room); i++) s.step('🔫🛑', 26, 20);   // bursts, and it just stays
@@ -132,6 +136,7 @@ test('two squads: the force commits to the one it beats by most and keeps it, ra
 
 test('the force still on its way: a burst is no test, and holding is no fruitless hold', () => {
     const s = setup();
+    s.h.load('combat.intel').supportHealing = () => 100;
     earnTrust(s);
     s.towers.push({ structureType: s.g.STRUCTURE_TOWER, pos: { x: 26, y: 25 }, store: { energy: 1000 } }, { structureType: s.g.STRUCTURE_TOWER, pos: { x: 27, y: 25 }, store: { energy: 1000 } });
     for (let i = 0; i < 5; i++) s.defenders.push({ pos: { x: 5, y: 40 + i }, memory: { priority: 'defender' }, stats: { ranged: 100 } });
@@ -146,4 +151,50 @@ test('a squad that sits by the wall mass attacking (🌀) builds trust too', () 
     assert.equal(s.hx.observe(s.room).trusted, true);
     for (let i = 0; i < 6; i++) s.step('🌀', 26 + i, 20);   // says it is holding, walks off
     assert.equal(s.hx.observe(s.room).trusted, false);
+});
+
+// shardX E28N31: three towers at range 9-12 (about 1,300) fired every tick on a quad member its two T3
+// healers topped back up (about 1,700), no defender within 3, for 80+ ticks. It never retreated.
+test('towers alone short of its healing: hold, however big the raw volley', () => {
+    const s = setup();
+    s.h.load('combat.intel').supportHealing = () => 1728;
+    earnTrust(s);
+    for (const x of [17, 18, 19]) s.towers.push({ structureType: s.g.STRUCTURE_TOWER, pos: { x, y: 31 }, store: { energy: 1000 } });   // range 11
+    for (let i = 0; i < 4; i++) s.defenders.push({ pos: { x: 5, y: 40 + i }, memory: { priority: 'defender' }, stats: { ranged: 400 } });
+    for (let i = 0; i < 20; i++) {
+        s.step('🔫🛑', 26, 20);
+        assert.deepEqual(plain(s.hx.towerOrder(s.room)), { target: null }, 'tick ' + i + ': hold');
+    }
+    // The defenders close in: 1,600 more, 2,860 in all, past the healing by 1,000+.
+    s.defenders.forEach((d, i) => { d.pos = { x: 26 + (i % 2), y: 22 + (i >> 1) }; });
+    s.step('🔫🛑', 26, 20);
+    assert.equal(s.hx.towerOrder(s.room).target, s.speaker, 'a burst once it sticks');
+});
+
+// shardX E28N31 (2026-12-04): his quad parked by a corner only 14,29 reaches, 1,920 healing on the member
+// shot, the towers 1,380 there. No burst was possible, so they held fire for hundreds of ticks while two
+// 40-RANGED members wore 14,29 down. A boosted defender there makes ~700 stick a tick: under his retreat
+// line (about 3,700 of 5,000) in 2 ticks.
+test('a push: less than a burst, but under his retreat line within a few ticks', () => {
+    const s = setup();
+    s.h.load('combat.intel').supportHealing = () => 1920;
+    s.speaker.hitsMax = 5000;
+    earnTrust(s);
+    for (const x of [16, 17, 18]) s.towers.push({ structureType: s.g.STRUCTURE_TOWER, pos: { x, y: 30 }, store: { energy: 1000 } });   // range 8-10: 1,440
+    s.defenders.push({ pos: { x: 23, y: 21 }, memory: { priority: 'defender' }, stats: { ranged: 320 } });
+    assert.equal(s.hx.moveNeed(s.speaker), 434);
+    s.step('🔫🛑', 26, 20);
+    assert.deepEqual(plain(s.hx.towerOrder(s.room)), { target: null }, 'unboosted: 1,760 against 1,920, nothing sticks');
+    s.defenders[0].stats.ranged = 1250;
+    s.step('🔫🛑', 26, 20);
+    assert.equal(s.hx.towerOrder(s.room).target, s.speaker, 'boosted: 770 sticks a tick, fire');
+    assert.equal(s.hx.state('R').burst, s.g.Game.time + 3 + s.hx.PUSH_TICKS, 'its retreat is expected once the push had time');
+    // A member already down near the line takes less to move; one healed to full takes the push again.
+    s.speaker.hits = 3800;
+    assert.equal(s.hx.moveNeed(s.speaker), 200, 'the floor');
+    s.speaker.hits = 5000;
+    // 230 sticking a tick: under 434, not a push.
+    s.defenders[0].stats.ranged = 710;
+    s.step('🔫🛑', 26, 20);
+    assert.deepEqual(plain(s.hx.towerOrder(s.room)), { target: null });
 });

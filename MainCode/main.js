@@ -28,6 +28,7 @@ const phases = [
     ['flags', flags.handleGameFlags],
     ['state', state.initializeGameState],
     ['safeMode', safeMode.run],   // rooms under construction (no terminal yet)
+    ['attackQuads', () => require('system.attackQuads').run()],   // before guardSquads: its boost leases count attack squads
     ['guardSquads', () => require('system.guardSquads').run()],
     ['defense', defense.handleTowersAndRooms],
     ['spawningAndRooms', spawning.handleSpawning],

@@ -8,7 +8,9 @@ const SIEGE_RAMPART_HITS = 250000;
 const SHELL_RAMPART_HITS = 50000;   // a young room's rampart shell when not under attack (~500 energy each)
 const BOOSTS_BY_PART = () => ({ [TOUGH]: RESOURCE_CATALYZED_GHODIUM_ALKALIDE,
     [MOVE]: RESOURCE_CATALYZED_ZYNTHIUM_ALKALIDE, [RANGED_ATTACK]: RESOURCE_CATALYZED_KEANIUM_ALKALIDE,
-    [HEAL]: RESOURCE_CATALYZED_LEMERGIUM_ALKALIDE });
+    [HEAL]: RESOURCE_CATALYZED_LEMERGIUM_ALKALIDE,
+    // Attack quads only (system.attackQuads: a dismantler body against a room that sends no real defenders).
+    [WORK]: RESOURCE_CATALYZED_ZYNTHIUM_ACID });
 function state() {
     return Memory.guardSquads || (Memory.guardSquads = { rooms: {}, targets: {}, serial: 0 });
 }

@@ -289,3 +289,17 @@ test('a step is called off only for one that can be taken now, not for a stuck o
     const freed = [b('t1', 'tower', 1), b('strayTower', 'tower', 41), b('t3', 'tower', 42), b('term', 'terminal', 50, { used: 20000 })];
     assert.equal(M.outranked({ id: 'term', kind: 'terminal', tile: 50 }, state(freed)), true);
 });
+
+// shardSeason E18S22 at RCL4: the container under the upgrade miner (its flag tile) was taken down,
+// rebuilt by the harvester, and taken down again, energy on the floor each time.
+test("a container on a miner's flag tile stays; on the Supply tile, a path or a planned structure it moves", () => {
+    const plan = Object.assign({}, PLAN, { flags: { Supply: 98, storageMiner: 97, upgradeMiner: 96 } });
+    const at = tile => M.chooseStep(state([b('c', 'container', tile)], { plan }));
+    assert.equal(at(96), null, 'upgrade miner tile: kept');
+    assert.equal(at(97), null, 'storage miner tile: kept');
+    assert.equal(at(98).id, 'c', 'Supply tile: cleared');
+    assert.equal(at(99).id, 'c', 'path tile: cleared');
+    assert.equal(at(3).id, 'c', 'planned extension tile: cleared');
+    const onPath = Object.assign({}, plan, { paths: [96] });
+    assert.equal(M.chooseStep(state([b('c', 'container', 96)], { plan: onPath })).id, 'c', 'a miner tile on a planned path: cleared as before');
+});

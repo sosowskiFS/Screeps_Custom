@@ -43,6 +43,8 @@ function handleCreepOperations() {
                 // Bound for shardX: walk to the corner and through its portal first (system.shardX).
                 if (creep.memory.guardSquad) {
                     require('creep.guardQuad').run(creep);
+                } else if (creep.memory.attackSquad) {
+                    require('creep.attackQuad').run(creep);
                 } else if (shardX.portalStep(creep)) {
                     // handled
                 } else if (!(BANK_BEFORE_DEATH.has(creep.memory.priority) && depositBeforeDeath(creep))) {
@@ -51,7 +53,7 @@ function handleCreepOperations() {
             } catch (error) {
                 report('creep', name, creep.memory.priority, error);
             }
-            if (prof) profile.role(creep.memory.guardSquad ? 'guardQuad' : creep.memory.priority, Game.cpu.getUsed() - start);
+            if (prof) profile.role(creep.memory.guardSquad ? 'guardQuad' : creep.memory.attackSquad ? 'attackQuad' : creep.memory.priority, Game.cpu.getUsed() - start);
             cpu.lap(home);
         }
     }

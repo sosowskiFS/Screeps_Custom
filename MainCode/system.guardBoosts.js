@@ -18,6 +18,8 @@ function requirements(parts) {
     return result;
 }
 function add(into, values) { for (const r in values) into[r] = (into[r] || 0) + values[r]; }
+// Guard quad and attack quad members (system.attackQuads) boost the same way.
+function quadMember(c) { return !!(c && c.memory && (c.memory.guardSquad || c.memory.attackSquad)); }
 function addSquad(need, room) {
     for (let slot = 0; slot < 4; slot++) add(need, requirements(squads.body(room.energyCapacityAvailable, slot)));
 }
@@ -81,8 +83,17 @@ function prepare() {
         }
         for (const home of homes) prioritizeEnergy(home);
     }
+    // Attack quads (system.attackQuads) boost at the same leased labs, with the same four compounds. What
+    // the guard quads need here is kept apart (guardNeed): attack squads only spawn on the stock above it.
+    for (const name in next) next[name].guardNeed = Object.assign({}, next[name].need);
+    for (const a of require('system.attackQuads').boostNeeds()) {
+        if (!Game.rooms[a.home]) continue;
+        add(at(a.home).need, a.need);
+        if (a.lease) { at(a.home).lease = true; prioritizeEnergy(a.home); }
+    }
     for (const name in next) {
         const r = next[name], room = Game.rooms[name], list = labs(room);
+        if (!r.guardNeed) r.guardNeed = {};
         if (!Object.keys(r.need).length) { delete next[name]; continue; }
         const lease = r.lease;
         delete r.lease;
@@ -227,7 +238,7 @@ function moveReady(homeName, parts) {
     if (!labId || !Game.getObjectById(labId)) return false;
     let pending = 0;
     for (const c of Object.values(Game.creeps)) {
-        if (!c.memory || !c.memory.guardSquad || c.memory.guardBoostDone || c.memory.homeRoom !== homeName) continue;
+        if (!quadMember(c) || c.memory.guardBoostDone || c.memory.homeRoom !== homeName) continue;
         pending += requirements((c.body || []).filter(p => p.type === MOVE))[resource] || 0;
     }
     return stock(room, resource) - pending >= need;
@@ -265,7 +276,7 @@ function mineralsUrgent(room) {
         if (lab.mineralType && lab.mineralType !== mineral && lab.mineralAmount > 0) return true;
         if ((lab.store[mineral] || 0) < mineralWant(r, mineral) && stock(room, mineral) - (lab.store[mineral] || 0) > 0) return true;
     }
-    return Object.values(Game.creeps).some(c => c.memory && c.memory.guardSquad && !c.memory.guardBoostDone &&
+    return Object.values(Game.creeps).some(c => quadMember(c) && !c.memory.guardBoostDone &&
         c.memory.homeRoom === room.name);
 }
 // Creeps that fill lab energy here (other than lab workers on loan as distributors).
@@ -282,7 +293,7 @@ function energyHaulers(room) {
 function leaseOrder(room, r, leaseIds) {
     const waiting = {};
     for (const c of Object.values(Game.creeps)) {
-        if (c.memory && c.memory.guardSquad && !c.memory.guardBoostDone && c.memory.homeRoom === room.name) add(waiting, requirements(c.body || []));
+        if (quadMember(c) && !c.memory.guardBoostDone && c.memory.homeRoom === room.name) add(waiting, requirements(c.body || []));
     }
     const rank = id => {
         const lab = Game.getObjectById(id), mineral = r.assignments[id];
@@ -360,3 +371,28 @@ function workLabs(creep) {
 }
 module.exports.workLabs = workLabs;
 module.exports.leaseOrder = leaseOrder;
+
+// The next job on a room's leased boost labs, for the operator (creep.baseOp, BOOST_LABS), in the lab
+// worker's order (leaseOrder: what members waiting at home need first): a wrong mineral to take out, the
+// compound to bring up to its want (mineralWant), or the energy for its boosts (labEnergyWant).
+// { kind: 'flush' | 'fill', lab, resource, amount, from } or null.
+function labTask(room) {
+    const r = room && roomState(room.name);
+    if (!r) return null;
+    const stores = [room.terminal, room.storage].filter(Boolean);
+    for (const id of leaseOrder(room, r, Object.keys(r.assignments))) {
+        const lab = Game.getObjectById(id), mineral = r.assignments[id];
+        if (!lab) continue;
+        if (lab.mineralType && lab.mineralType !== mineral && lab.mineralAmount > 0) {
+            return { kind: 'flush', lab, resource: lab.mineralType, amount: lab.mineralAmount };
+        }
+        const want = mineralWant(r, mineral) - (lab.store[mineral] || 0);
+        const from = stores.find(s => (s.store[mineral] || 0) > 0);
+        if (want > 0 && from) return { kind: 'fill', lab, resource: mineral, amount: Math.min(want, from.store[mineral]), from };
+        const energy = labEnergyWant(r, mineral) - (lab.store[RESOURCE_ENERGY] || 0);
+        const source = stores.slice().reverse().find(s => (s.store[RESOURCE_ENERGY] || 0) >= energy);
+        if (energy > 0 && source) return { kind: 'fill', lab, resource: RESOURCE_ENERGY, amount: energy, from: source };
+    }
+    return null;
+}
+module.exports.labTask = labTask;

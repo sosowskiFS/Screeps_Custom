@@ -10,8 +10,17 @@
 // Steady damage it heals (about 600 a tick for 100+ ticks) never moved it; a single hit of about 1,000-2,400,
 // or a member under about 3,700 of 5,000, made it retreat. So against him:
 //   - towers do not trickle: they fire only when the towers and the defenders in range land at least
-//     BURST_MIN on one member this tick (or kill it), on the member taking the most (towerOrder). Below
+//     BURST_MIN past its healing on one member this tick (or kill it), on the member taking the most
+//     (towerOrder): a hit it heals the same tick never shows (E28N31: net 500-850 held, net 1,900 retreated). Below
 //     that they keep their energy. Defenders' fire costs nothing and goes on.
+//   - or a push (pushNeed): less than a burst, but what sticks past its healing each tick takes the member
+//     under his retreat line (RETREAT_SHARE of its hits) within PUSH_TICKS. His members carry no TOUGH and
+//     his healing is capped (two 20-HEAL T3 hybrids: 1,920 a tick on the whole quad), so what sticks keeps
+//     sticking. Why: shardX E28N31 (2026-12-04): his quads parked at corners only one rampart reaches
+//     (17,30, 17,32). No burst was possible there, so the plan held, nothing was boosted and the towers kept
+//     quiet, while two 40-RANGED members shot 14,29 for 3,200 a tick for hundreds of ticks. Towers (1,380
+//     there) and one boosted defender on 14,29 (about 1,250) land about 700 a tick past his healing: the
+//     member is under the line in 2 ticks.
 //   - after a retreat the defenders take posts by the tile it left (returnTile), ready for its return.
 // Safeguards: all of this only while the speech keeps matching what it predicts (trusted): a 🔫🛑 speaker
 // (or 🌀) stays put, a 💨 one moves off and comes back within RETURN_TICKS ticks, a burst is followed by a retreat
@@ -43,6 +52,9 @@ const SQUAD_RANGE = 3;
 const COMMIT_TICKS = 40;
 const SWITCH_FACTOR = 1.3;   // another squad must be this much easier to switch to it
 const FULL_SHARE = 0.6;
+const RETREAT_SHARE = 0.74;  // about 3,700 of 5,000: a member below this retreats (recorded)
+const PUSH_TICKS = 3;
+const PUSH_FLOOR = 200;      // less sticking a tick than this is within his healing's noise: no push
 
 const rooms = Object.create(null);   // heap: room -> state
 
@@ -160,6 +172,18 @@ function damageOn(room, t, reach) {
     return staffing.effectiveDamage(t, hit);
 }
 
+// What has to stick on member t a tick, past its healing, to move it: a push, the net a tick that takes it
+// under RETREAT_SHARE of its hits within PUSH_TICKS (at least PUSH_FLOOR), or a BURST_MIN burst, whichever
+// is less. A full 5,000-hit member: 434.
+function pushNeed(t) {
+    const hits = t.hits || 0;
+    const max = t.hitsMax || hits;
+    return Math.max(PUSH_FLOOR, Math.ceil((hits - RETREAT_SHARE * max) / PUSH_TICKS));
+}
+function moveNeed(t) {
+    return Math.min(BURST_MIN, pushNeed(t));
+}
+
 // His squads: each speaker and his creeps within SQUAD_RANGE of it; any left over join the nearest speaker.
 function squadsOf(o) {
     const squads = o.speakers.map(sp => ({ speaker: sp.creep, stance: sp.stance, members: [] }));
@@ -212,21 +236,26 @@ function towerOrder(room) {
     const st = rooms[room.name];
     const squad = commitSquad(room, o);
     const intel = combatIntel.roomIntel(room);
-    let best = null, bestHit = 0;
+    // What sticks: the burst past the healing on the member this tick. Raw damage was compared to BURST_MIN:
+    // three towers at range 9-12 (about 1,300) fired every tick on a member of a quad its two T3 healers
+    // topped back up (about 1,700), with no defender in range; it never retreated (shardX E28N31, 80+ ticks).
+    // The member it moves by the most: what sticks past its healing, over what moving it takes (moveNeed).
+    let best = null, bestMargin = -Infinity, bestNet = 0;
     for (const t of o.his) {
         if (combatIntel.onExit(t.pos)) continue;
         const ours = squad && squad.members.includes(t);
-        let hit = damageOn(room, t, 3);
-        const kills = hit - combatIntel.supportHealing(t, intel) >= t.hits;
+        const net = damageOn(room, t, 3) - combatIntel.supportHealing(t, intel);
+        const kills = net >= t.hits;
         if (!ours && !kills) continue;
-        if (kills) hit += 1e6;
-        if (hit > bestHit) { bestHit = hit; best = t; }
+        const margin = kills ? 1e6 + net : net - moveNeed(t);
+        if (margin > bestMargin) { bestMargin = margin; best = t; bestNet = net; }
     }
     const full = best && fullForce(room, best);
-    if (best && bestHit >= BURST_MIN) {
+    if (best && bestMargin >= 0) {
         st.holdSince = null;
-        // Only a burst the whole force took part in tests the retreat rule.
-        if (!st.burst && full) st.burst = Game.time + BURST_TICKS;
+        // Only fire the whole force took part in tests the retreat rule: a burst within BURST_TICKS, a push
+        // once it has had PUSH_TICKS to take the member under the line.
+        if (!st.burst && full) st.burst = Game.time + BURST_TICKS + (bestNet >= BURST_MIN ? 0 : PUSH_TICKS);
         return { target: best };
     }
     // Waiting for the force to close in is not a fruitless hold.
@@ -256,4 +285,5 @@ function state(roomName) {
     return rooms[roomName];
 }
 
-module.exports = { observe, towerOrder, anchor, returnTile, commitSquad, stanceOf, state, BURST_MIN, HOLD_MAX, COOLDOWN, MIN_CHECKS, COMMIT_TICKS };
+module.exports = { observe, towerOrder, anchor, returnTile, commitSquad, stanceOf, state, pushNeed, moveNeed,
+    BURST_MIN, HOLD_MAX, COOLDOWN, MIN_CHECKS, COMMIT_TICKS, PUSH_TICKS };

@@ -1,0 +1,660 @@
+// system.attackQuads — attack orders on hostile rooms, from the console, until the room is ours to forget:
+//
+//   attack('E19N44', 'E17N43')            open an order: E19N44 attacks E17N43 (opts.wall: [x, y] breaks that barrier first)
+//   attackStop('E17N43')                  end it now (its creeps go home: quads unboost, all recycle)
+//   attackQuads()                         orders, plans, squads and the last results
+//
+// An order runs in two phases.
+//   assault   a rolling line of T3 ranged quads (creep.attackQuad) breaks in and destroys its structures.
+//             - Intel: our nearest observer within 10 rooms looks every INTEL_EVERY ticks, every tick while
+//               a squad waits next door; the squad gives vision once inside.
+//             - Plan (combat.siege): the breach of least resistance and the body for it.
+//             - One quad at a time; the next is spawned to arrive as the current one expires. Only with the
+//               full T3 stock for a quad at home (after what the guard quads reserve). Each squad keeps the
+//               body it was started with. Nobody leaves home with a part not T3-boosted (creep.attackQuad).
+//             - The home's boost labs are the attack's for the whole assault (system.guardBoosts leases,
+//               loaded by the lab worker and the room's operator), stocked for the next quad before it spawns.
+//             - Safe mode: the squad in the field is recalled; nothing spawns until it is about to end.
+//             - Ends: boosts dry (BOOSTS_DRY ticks unable to boost the next quad, none out), or too many
+//               losses (LOSS_SQUAD members of one squad, or LOSS_TOTAL over the order, killed).
+//   camp      once nothing of its is left but ramparts, walls and roads: unboosted campers (creep.attackCamp)
+//             sit in the room so nothing is rebuilt, and while the room is secure a declaimer is sent each
+//             time the controller can be attacked again, to run its downgrade timer down faster.
+//             - Ends: the controller is no longer owned (declaimed: done), or a camper is killed or driven
+//               out (the room isn't held: give it up before it drains our rooms).
+const siege = require('combat.siege');
+const runtimeCache = require('runtime.cache');
+
+const INTEL_EVERY = 100;          // ticks between observer looks with nothing of ours there
+const REPLAN_EVERY = 200;         // ticks between breach plans while the room is in sight
+const AVOID_TICKS = 300;          // a spot left for its defenders is avoided this long by the plans
+const AVOID_QUIET = 20;           // ...or until no armed creep of his has been in reach of its spots for this long
+const MIN_REPLAN = 25;            // ticks between plans asked for by the squad (each costs ~30 CPU)
+const SPAWN_TICKS = 150;          // a 50-part member
+const BOOST_TICKS = 80;
+const LEAD_MARGIN = 50;
+const OBSERVER_RANGE = 10;
+const MIN_CAPACITY = 5600;        // RCL7: the smallest home that builds a full-size member
+const FORMING_TIMEOUT = 900;      // ticks for a squad's four members to spawn before it goes with what it has
+const BOOSTS_DRY = 1000;          // ticks the next quad can't be boosted (and none is out) before the order ends
+const LOSS_SQUAD = 2;             // members of one squad killed: the plan is wrong about the room
+const LOSS_TOTAL = 4;             // members killed over the whole order
+const CAMPERS = 2;
+const SECURE_TICKS = 50;          // campers in the room and no armed hostile seen this long: secure
+const CLAIM_BLOCK = 1000;         // CONTROLLER_ATTACK_BLOCKED_UPGRADE: ticks between controller attacks
+const HISTORY = 20;
+const ROOM_NAME = /^[WE]\d+[NS]\d+$/;
+
+function state() {
+    const s = Memory.attackQuads || (Memory.attackQuads = { serial: 0, orders: {} });
+    if (!s.done) s.done = [];
+    return s;
+}
+function orders() { return state().orders; }
+function order(target) { return orders()[target]; }
+
+// ---------------------------------------------------------------- console
+function command(home, target, opts = {}) {
+    const room = Game.rooms[home];
+    if (!room || !room.controller || !room.controller.my) return 'attack: ' + home + ' is not a room of ours';
+    if (!ROOM_NAME.test(target || '') || target === home) return 'attack: ' + target + ' is not a room to attack';
+    if (room.energyCapacityAvailable < MIN_CAPACITY) return 'attack: ' + home + ' is below RCL7 (needs ' + MIN_CAPACITY + ' spawn energy)';
+    if (order(target)) return 'attack: ' + target + ' is already under attack from ' + order(target).home;
+    const o = { target, home, since: Game.time, phase: 'assault', squads: [], intel: {}, status: 'waiting for intel', lost: 0, seen: {} };
+    if (Array.isArray(opts.wall)) o.prefer = opts.wall;
+    orders()[target] = o;
+    log(o, 'order opened from ' + home);
+    return 'attack: ' + home + ' -> ' + target + ' (attackQuads() for progress, attackStop(\'' + target + '\') to end it)';
+}
+function stop(target) {
+    const o = order(target);
+    if (!o) return 'attack: no order on ' + target;
+    end(o, 'stopped from the console');
+    return 'attack: ' + target + ' ended';
+}
+function log(o, text) { console.log('[attack] ' + o.home + ' -> ' + o.target + ': ' + text); }
+// The order is over: every creep of it goes home (quads unboost), and the result is kept.
+function end(o, result) {
+    log(o, 'done: ' + result);
+    for (const c of members(o.target)) if (c.memory) c.memory.attackRecall = 1;
+    const s = state();
+    s.done.unshift({ target: o.target, home: o.home, result, since: o.since, at: Game.time, lost: o.lost || 0, phase: o.phase });
+    s.done.length = Math.min(s.done.length, HISTORY);
+    delete s.orders[o.target];
+}
+
+// ---------------------------------------------------------------- members
+// Every creep of an order carries destination = the target, and attackSquad (quad members) or attackRole
+// ('camper', 'declaimer'). Creeps ordered this tick (runtime.cache) count, with no room yet.
+let cacheTick = -1, bySquad = {}, byTarget = {};
+function index() {
+    if (cacheTick === Game.time) return;
+    cacheTick = Game.time; bySquad = {}; byTarget = {};
+    const add = c => {
+        const m = c.memory;
+        if (!m || !(m.attackSquad || m.attackRole)) return;
+        if (m.attackSquad) (bySquad[m.attackSquad] || (bySquad[m.attackSquad] = [])).push(c);
+        (byTarget[m.destination] || (byTarget[m.destination] = [])).push(c);
+    };
+    for (const name in Game.creeps) add(Game.creeps[name]);
+    for (const ghost of runtimeCache.pendingCreeps ? runtimeCache.pendingCreeps() : []) add(ghost);
+}
+function squadMembers(id) { index(); return bySquad[id] || []; }
+function members(target) { index(); return byTarget[target] || []; }
+function role(c) { return c.memory.attackRole || 'quad'; }
+function campers(o) { return members(o.target).filter(c => role(c) === 'camper'); }
+function declaimers(o) { return members(o.target).filter(c => role(c) === 'declaimer'); }
+
+// Deaths: a creep of the order gone before its time (not recalled, not a declaimer done with its attack).
+function countLosses(o) {
+    const now = {};
+    for (const c of members(o.target)) {
+        if (c.pending || !c.name || !Game.creeps[c.name]) continue;
+        now[c.name] = { t: c.spawning ? 1500 : c.ticksToLive || 1500, r: role(c), q: c.memory.attackSquad,
+            ok: c.memory.attackRecall || c.memory.attackDone ? 1 : 0 };
+    }
+    for (const name in o.seen || {}) {
+        const s = o.seen[name];
+        if (now[name] || Game.creeps[name] || s.ok) continue;
+        const sq = s.r === 'quad' && o.squads.find(x => x.id === s.q);
+        if (s.t <= 5) {
+            // Aged out: its squad presses on with the rest (creep.attackQuad pressing).
+            if (sq && !(sq.aged || []).includes(name)) sq.aged = (sq.aged || []).concat(name).slice(-4);
+            continue;
+        }
+        // Killed once a squadmate aged out: the squad was pressing on short of a member, whatever it took.
+        if (sq && sq.aged && sq.aged.length) { log(o, 'quad member ' + name + ' killed pressing on after its squad aged out: not counted'); continue; }
+        if (s.r === 'quad') {
+            o.lost = (o.lost || 0) + 1;
+            const q = o.squads.find(sq => sq.id === s.q);
+            if (q) q.lost = (q.lost || 0) + 1;
+            log(o, 'quad member ' + name + ' killed (' + o.lost + ' so far)');
+            if (o.lost >= LOSS_TOTAL || (q && q.lost >= LOSS_SQUAD)) { end(o, 'too many losses (' + o.lost + ' quad members killed)'); return false; }
+        } else if (s.r === 'camper' && o.phase === 'camp') {
+            end(o, 'a camper was killed: the room is not held');
+            return false;
+        } else if (s.r === 'declaimer') {
+            log(o, 'declaimer ' + name + ' killed');
+            if (o.camp) o.camp.hostileAt = Game.time;
+        }
+    }
+    o.seen = now;
+    return true;
+}
+
+// ---------------------------------------------------------------- intel and plan
+function observerFor(o) {
+    if (o.observer !== undefined && o.observerAt && Game.time - o.observerAt < 1000) return o.observer;
+    let best = null, bestDistance = Infinity;
+    for (const name in Game.rooms) {
+        const room = Game.rooms[name];
+        if (!room.controller || !room.controller.my || !(Memory.observerList && (Memory.observerList[name] || []).length)) continue;
+        const d = Game.map.getRoomLinearDistance(name, o.target);
+        if (d <= OBSERVER_RANGE && d < bestDistance) { best = name; bestDistance = d; }
+    }
+    o.observer = best; o.observerAt = Game.time;
+    return best;
+}
+// For system.observers: the room this room's observer should look at now, if any.
+function observeRequest(roomName) {
+    for (const o of Object.values(orders())) {
+        if (observerFor(o) !== roomName || Game.rooms[o.target]) continue;
+        const near = o.squads.some(q => q.phase === 'staging' || q.phase === 'hop' || q.phase === 'out');
+        if (near || !o.intel.at || Game.time - o.intel.at >= INTEL_EVERY || o.replan) return o.target;
+    }
+    return undefined;
+}
+// A room the squad may stand in next door: reachable from home avoiding claimed rooms.
+function passable(home) {
+    const reach = require('system.reachability');
+    const { Traveler } = require('traveler');
+    return name => !Traveler.checkAvoid(name) && reach.reachable(home, name);
+}
+function capacity(home) {
+    const room = Game.rooms[home];
+    return room ? room.energyCapacityAvailable : 0;
+}
+// Look at the target while it is in sight: intel, safe mode, the phase, and a new plan when due.
+function look(o) {
+    const room = Game.rooms[o.target];
+    if (!room) return;
+    const v = siege.viewOf(room);
+    const intel = o.intel;
+    const c = room.controller;
+    intel.at = Game.time;
+    intel.owner = v.owner;
+    intel.towers = v.towers.filter(t => t.energy === undefined || t.energy >= 10).length;
+    intel.spawns = v.spawns.length;
+    intel.structures = v.structures.length;
+    intel.energy = v.energy;
+    intel.defenders = v.hostiles.length;
+    if (o.phase === 'assault') watchProgress(o, room);
+    if (v.spawns.length) intel.core = [v.spawns[0].x, v.spawns[0].y];   // where campers park once they're gone
+    if (c) {
+        intel.controller = [c.pos.x, c.pos.y];
+        intel.level = c.level;
+        intel.downgrade = c.ticksToDowngrade;
+        intel.blockedUntil = Game.time + (c.upgradeBlocked || 0);
+    }
+    if (v.safeMode > 0) {
+        if (!intel.safeModeUntil || intel.safeModeUntil < Game.time) log(o, 'safe mode for ' + v.safeMode + ' ticks; holding off until it ends');
+        intel.safeModeUntil = Game.time + v.safeMode;
+    }
+    // No owner (any more): nothing left to take.
+    if (!c || !c.owner) { end(o, o.phase === 'camp' ? 'declaimed' : 'the room is not claimed'); return; }
+    if (o.phase === 'assault' && !v.structures.length) { startCamp(o); return; }
+    if (o.phase === 'camp') { watchCamp(o, room, v); return; }
+    if (o.avoid) liftAvoid(o, v);
+    // The plan's first barrier broken: plan the next step now (a 2x2 gap may still need its neighbour).
+    const first = o.plan && o.plan.barriers && o.plan.barriers[0];
+    if (first && !v.barriers.has(siege.KEY(first[0], first[1])) && !v.blocking.has(siege.KEY(first[0], first[1]))) o.replan = 1;
+    if (!o.plan || Game.time - o.plan.at >= REPLAN_EVERY || (o.replan && Game.time - o.plan.at >= MIN_REPLAN)) makePlan(o, v);
+}
+function makePlan(o, v) {
+    delete o.replan;
+    const size = !v.spawns.length && !v.energy ? 1 : 2;
+    const energy = capacity(o.home) || 12900;
+    const extraDamage = avoidance(o);
+    const reachable = passable(o.home);
+    const closed = (o.closed || []).filter(c => c.until > Game.time).map(c => c.side);
+    const pass = (name, side) => !closed.includes(side) && reachable(name);
+    const prefer = o.prefer ? siege.KEY(o.prefer[0], o.prefer[1]) : undefined;
+    // The body sized for the spots the plan fights from (combat.siege.prepare), against the defenders he has
+    // been seen to send (combat.defenseProfile, once watched long enough): fewer, weaker ones plan a body with
+    // more RANGED_ATTACK; none at all, a dismantler.
+    const profile = require('combat.defenseProfile').planFor(o.intel.owner || v.owner);
+    v.defense = profile ? profile.defense : undefined;
+    delete v._plan;
+    const r = siege.prepare(v, { energy, size, passable: pass, extraDamage, prefer, kind: profile && profile.kind });
+    o.defense = profile ? profile.class : 'unknown';
+    const p = r && r.plan;
+    if (r) o.body = r.body;
+    if (!p) {
+        o.plan = { at: Game.time, none: 1 };
+        o.status = 'no way in';
+        return;
+    }
+    o.plan = { at: Game.time, size: p.size, side: p.side, staging: p.staging, goal: p.goal, ticks: p.ticks,
+        tolerance: p.tolerance, barriers: p.barriers.map(b => [b.x, b.y, b.mode === 'hop' ? 1 : 0]) };
+    // The second-place breach, more than 3 tiles off the ideal one (combat.siege.fallback): where a squad
+    // outmatched at the ideal goes at once (creep.attackQuad). Not needed to launch.
+    const f = siege.fallback(v, p, { body: r.body, size, passable: pass, extraDamage, prefer });
+    if (f) o.plan.fallback = { side: f.side, staging: f.staging, goal: f.goal, ticks: f.ticks, barriers: f.barriers.map(b => [b.x, b.y, b.mode === 'hop' ? 1 : 0]) };
+    delete v.defense; delete v._plan;   // the rest of the tick plans on the standard rules
+    o.status = r.body.feasible ? 'planned' : 'outmatched: no body holds ' + Math.round(r.need);
+}
+// A region given up to the defenders is planned around until AVOID_TICKS have passed, or until none of his
+// armed creeps has been in reach (two steps: siege.liveMap) of a spot to fire on its barrier from outside for
+// AVOID_QUIET ticks. Either way the plan is made again at once (MIN_REPLAN). With only the time limit, and a
+// new plan only every REPLAN_EVERY, E17N43's quad ground on a 44M west rampart for 300 ticks (2026-12-06):
+// the guardian that had held the north landing was dead, and the north one, worn down to 37M, was free.
+function liftAvoid(o, v) {
+    const kept = o.avoid.filter(a => {
+        if (a.until <= Game.time) return false;
+        if (defended(v, a.x, a.y)) { delete a.quiet; return true; }
+        if (a.quiet === undefined) a.quiet = Game.time;
+        return Game.time - a.quiet < AVOID_QUIET;
+    });
+    if (kept.length < o.avoid.length) {
+        o.replan = 1;
+        log(o, 'no defender holds ' + o.avoid.filter(a => !kept.includes(a)).map(a => a.x + ',' + a.y).join(' ') + ' any more; planning again');
+    }
+    if (kept.length) o.avoid = kept; else delete o.avoid;
+}
+// Do his armed creeps hold the barrier at (x, y): is every spot to fire on it from outside in reach of one
+// of them (two steps: siege.liveMap)? Towers don't count: the plan has weighed them already.
+function defended(v, x, y) {
+    if (!v.hostiles.length) return false;
+    const live = siege.liveMap(v), towers = siege.towerMap(v), out = siege.outside(v);
+    return !siege.spots(v, siege.KEY(x, y), { damage: t => live[t] - towers[t] })
+        .some(s => s.worst <= 0 && siege.footprint(s.x, s.y, 2).every(t => out[t]));
+}
+// Regions given up for the defenders set up there: a large planned damage so the plan goes elsewhere.
+function avoidance(o) {
+    if (!o.avoid || !o.avoid.length) return undefined;
+    const out = new Float32Array(2500);
+    for (const a of o.avoid) {
+        if (a.until <= Game.time) continue;
+        for (let x = Math.max(0, a.x - a.r); x <= Math.min(49, a.x + a.r); x++)
+            for (let y = Math.max(0, a.y - a.r); y <= Math.min(49, a.y + a.r); y++) out[siege.KEY(x, y)] += a.d || 5000;
+    }
+    return out;
+}
+// creep.attackQuad: no 2x2 can form against that side's border; plan the way in from another side.
+const CLOSED_SIDE_TICKS = 1500;
+function closeSide(target, side) {
+    const o = order(target);
+    if (!o) return;
+    o.closed = (o.closed || []).filter(c => c.until > Game.time && c.side !== side);
+    o.closed.push({ side, until: Game.time + CLOSED_SIDE_TICKS });
+    o.replan = 1;
+    log(o, 'no room to form up on side ' + side + '; planning another way in');
+}
+// creep.attackQuad: the defenders hold the spots around (x, y); plan the breach somewhere else. Only while his
+// armed creeps do hold them (defended), unless forced (a landing held too long). A spot too hot for the towers
+// alone is the squad's own weakness, and no other wall is better for it: the last member of an aging squad
+// (its own healing only) found no safe spot by E17N43's north wall, and the plan went west for 300 ticks
+// with no defender near (2026-12-06).
+function shift(target, x, y, force = false) {
+    const o = order(target);
+    if (!o) return;
+    const room = Game.rooms[target];
+    if (!force && room && !defended(siege.viewOf(room), x, y)) return;
+    o.avoid = (o.avoid || []).filter(a => a.until > Game.time);
+    if (o.avoid.some(a => Math.max(Math.abs(a.x - x), Math.abs(a.y - y)) <= a.r)) return;   // already given up
+    o.avoid.push({ x, y, r: 4, until: Game.time + AVOID_TICKS });
+    o.replan = 1;
+    log(o, 'defenders hold ' + x + ',' + y + '; breaching elsewhere');
+}
+function safeModeLeft(o) {
+    const room = Game.rooms[o.target];
+    if (room && room.controller && room.controller.safeMode) return room.controller.safeMode;
+    return o.intel && o.intel.safeModeUntil ? Math.max(0, o.intel.safeModeUntil - Game.time) : 0;
+}
+
+// ---------------------------------------------------------------- progress
+// Is the attack getting anywhere (o.progress)? Every PROGRESS_EVERY ticks in sight: the hits of every rampart and
+// wall in the room (damage dealt and repairs between samples, kept PROGRESS_SAMPLES samples), and what his
+// armed creeps cost him: each one seen once, its boosted parts' compound (30 a part) and their energy (20),
+// and its body's energy. Making him spend T3 boosts on defenders is progress too. pr.inside: ticks with a
+// squad member in the room. The verdict over the last PROGRESS_WINDOW ticks: 'breaking' (walls net down),
+// 'draining' (walls held, his boosts spent), 'nothing'; with squads in for at least half of a whole window and
+// nothing, the order ends (noProgress).
+const PROGRESS_EVERY = 100;
+const PROGRESS_SAMPLES = 31;          // 3,000 ticks of samples
+const PROGRESS_WINDOW = 3000;
+const SEEN_KEEP = 1600;               // a creep counted once: its id kept past its life
+function watchProgress(o, room) {
+    const pr = o.progress || (o.progress = { since: Game.time });
+    const seen = pr.seen || (pr.seen = {});
+    for (const id in seen) if (Game.time - seen[id] > SEEN_KEEP) delete seen[id];
+    const white = Memory.whiteList || [];
+    pr.boostedNow = 0;
+    for (const h of room.find(FIND_HOSTILE_CREEPS)) {
+        if (seen[h.id]) { seen[h.id] = Game.time; if ((h.body || []).some(b => b.boost)) pr.boostedNow++; continue; }   // kept while seen: counted once
+        if (h.owner && white.includes(h.owner.username)) continue;
+        if (!(h.body || []).some(b => b.type === ATTACK || b.type === RANGED_ATTACK || b.type === HEAL)) continue;
+        seen[h.id] = Game.time;
+        const spent = pr.spent || (pr.spent = { energy: 0, boosts: {} });
+        for (const b of h.body || []) {
+            spent.energy += ((typeof BODYPART_COST === 'object' && BODYPART_COST[b.type]) || 0);
+            if (b.boost) { spent.boosts[b.boost] = (spent.boosts[b.boost] || 0) + 30; spent.energy += 20; }
+        }
+        if ((h.body || []).some(b => b.boost)) { (pr.boostLog || (pr.boostLog = [])).push(Game.time); pr.boostedNow++; }
+    }
+    if (pr.boostLog) pr.boostLog = pr.boostLog.filter(t => Game.time - t <= PROGRESS_WINDOW);
+    if (pr.at !== undefined && Game.time - pr.at < PROGRESS_EVERY) return;
+    let hits = 0;
+    for (const st of room.find(FIND_STRUCTURES)) if (st.structureType === STRUCTURE_RAMPART || st.structureType === STRUCTURE_WALL) hits += st.hits || 0;
+    const last = pr.samples && pr.samples[pr.samples.length - 1];
+    if (last) {
+        if (hits < last[1]) pr.dealt = (pr.dealt || 0) + (last[1] - hits);
+        else pr.repaired = (pr.repaired || 0) + (hits - last[1]);
+    }
+    pr.samples = (pr.samples || []).concat([[Game.time, hits, pr.inside || 0]]).slice(-PROGRESS_SAMPLES);
+    pr.at = Game.time;
+    pr.verdict = verdict(pr);
+}
+// Over the last PROGRESS_WINDOW: { verdict, net (walls' hits down a tick), inside (ticks with a squad in),
+// boosted (his boosted armed creeps seen), span }.
+function progressWindow(pr) {
+    const samples = (pr && pr.samples) || [];
+    const end = samples[samples.length - 1];
+    if (!end) return { verdict: 'nothing', net: 0, inside: 0, boosted: 0, span: 0 };
+    const start = samples.find(x => end[0] - x[0] <= PROGRESS_WINDOW) || end;
+    const span = end[0] - start[0];
+    const net = span > 0 ? (start[1] - end[1]) / span : 0;
+    // His boosted armed creeps spawned in the window, or one still posted (he keeps it there).
+    const boosted = (pr.boostLog || []).length + (pr.boostedNow || 0);
+    return { verdict: net > 0 ? 'breaking' : boosted ? 'draining' : 'nothing', net, inside: end[2] - start[2], boosted, span };
+}
+function verdict(pr) { return progressWindow(pr).verdict; }
+// The body follows his defense profile (makePlan: o.defense). When the profile's class changes, the squads
+// already out keep the old body, and the next squad brings the new one: no-progress waits for it and gives it
+// a whole window of its own (pr.kind, pr.kindAt: the class whose squad was first in, and when), rather than
+// end the order on what the old body did. Held at most BODY_WAIT ticks for a squad that never comes.
+const BODY_WAIT = 3000;
+function bodyIn(o, pr, inside) {
+    const want = o.defense || 'unknown';
+    if ((pr.kind || 'unknown') === want) return;
+    const ids = new Set(inside.map(c => c.memory.attackSquad));
+    if (o.squads.some(q => ids.has(q.id) && (q.defense || 'unknown') === want)) { pr.kind = want; pr.kindAt = Game.time; delete pr.waitSince; }
+}
+function noProgress(o) {
+    const pr = o.progress;
+    if (!pr) return false;
+    if ((pr.kind || 'unknown') !== (o.defense || 'unknown')) {
+        if (pr.waitSince === undefined) pr.waitSince = Game.time;
+        if (Game.time - pr.waitSince < BODY_WAIT) return false;
+    } else delete pr.waitSince;
+    const from = pr.kindAt || 0;
+    const w = progressWindow(from ? Object.assign({}, pr, { samples: (pr.samples || []).filter(x => x[0] >= from) }) : pr);
+    return w.verdict === 'nothing' && w.span >= PROGRESS_WINDOW - PROGRESS_EVERY && w.inside >= PROGRESS_WINDOW / 2;
+}
+// For the report: what the attack has done so far, and at the window's rate how long the plan's walls take.
+function progressReport(o) {
+    const pr = o.progress;
+    if (!pr) return null;
+    const w = progressWindow(pr);
+    const left = o.plan && o.plan.barriers && Game.rooms[o.target] ? o.plan.barriers.reduce((n, [x, y]) => {
+        const st = Game.rooms[o.target].lookForAt(LOOK_STRUCTURES, x, y).find(t => t.structureType === STRUCTURE_RAMPART || t.structureType === STRUCTURE_WALL);
+        return n + (st ? st.hits : 0);
+    }, 0) : undefined;
+    return { verdict: w.verdict, perTick: Math.round(w.net), dealt: pr.dealt || 0, repaired: pr.repaired || 0, insideTicks: pr.inside || 0,
+        planLeft: left, eta: left !== undefined && w.net > 0 ? Math.round(left / w.net) : null,
+        hisSpend: pr.spent || { energy: 0, boosts: {} }, hisBoostedSeen: w.boosted };
+}
+
+// ---------------------------------------------------------------- the camp
+function startCamp(o) {
+    o.phase = 'camp';
+    o.camp = { since: Game.time, core: o.intel.core };
+    o.status = 'camping';
+    // The quads go home to unboost; their job is done.
+    for (const c of members(o.target)) if (role(c) === 'quad' && c.memory) c.memory.attackRecall = 1;
+    log(o, 'nothing of its left but walls and roads: quads home, campers in');
+}
+// While in sight in the camp phase: is the room held, and is it secure for a declaimer.
+function watchCamp(o, room, v) {
+    const camp = o.camp || (o.camp = { since: Game.time });
+    const inside = campers(o).filter(c => c.room && c.room.name === o.target);
+    if (v.hostiles.length) camp.hostileAt = Game.time;
+    if (inside.length) { if (camp.inSince === undefined) camp.inSince = Game.time; }
+    else delete camp.inSince;
+    if (v.structures.length) camp.rebuilt = v.structures.length; else delete camp.rebuilt;
+    o.status = 'camping (' + inside.length + ' in' + (secure(o) ? ', secure' : '') +
+        (o.intel.level !== undefined ? ', RCL ' + o.intel.level + ' downgrade ' + o.intel.downgrade : '') + ')';
+}
+function secure(o) {
+    const camp = o.camp;
+    if (!camp || camp.inSince === undefined || Game.time - camp.inSince < SECURE_TICKS) return false;
+    return camp.hostileAt === undefined || Game.time - camp.hostileAt >= SECURE_TICKS;
+}
+// creep.attackCamp: a camper beaten in the room (outmatched or badly hurt) is driven out.
+function pushedOut(target, name) {
+    const o = order(target);
+    if (o && o.phase === 'camp') end(o, 'campers driven out (' + name + ')');
+}
+// creep.attackCamp: a declaimer's attack landed; the next can attack once the block is over.
+function attacked(target, blocked) {
+    const o = order(target);
+    if (!o) return;
+    o.intel.blockedUntil = Game.time + (blocked || CLAIM_BLOCK);
+    o.camp.attacks = (o.camp.attacks || 0) + 1;
+}
+
+// ---------------------------------------------------------------- spawning
+function homeSpawns(home) {
+    return Object.values(Game.spawns).filter(s => s.room.name === home).length || 1;
+}
+function travelTicks(o) {
+    if (o.travel) return o.travel;
+    const route = Game.map.findRoute(o.home, o.target);
+    return (Array.isArray(route) ? route.length : 3) * 50 + 50;
+}
+function lead(o) {
+    return Math.ceil(4 / homeSpawns(o.home)) * SPAWN_TICKS + BOOST_TICKS + travelTicks(o) + LEAD_MARGIN;
+}
+function boostNeed(body, count = 4) {
+    const parts = siege.parts(body);
+    const need = require('system.guardBoosts').requirements(parts);
+    for (const r in need) need[r] *= count;
+    return need;
+}
+// Minerals for the next squad (or what its unboosted members still take), per home; for system.guardBoosts.
+function boostNeeds() {
+    const out = [];
+    for (const o of Object.values(orders())) {
+        if (o.phase !== 'assault' || !o.body || !o.body.ranged || !Game.rooms[o.home]) continue;
+        const forming = o.squads.find(q => !q.done);
+        const need = forming ? remainingNeed(o, forming) : !blocked(o) ? boostNeed(o.body) : {};
+        // Leased for the whole assault, not only once the next squad is due: the labs hold its compounds
+        // before its members spawn, and they boost as soon as they are out.
+        if (Object.keys(need).length) out.push({ home: o.home, need, lease: true });
+    }
+    return out;
+}
+// What a forming squad still takes: its members not yet spawned, and the parts not yet boosted.
+function remainingNeed(o, q) {
+    const out = squadMembers(q.id);
+    const missing = Math.max(0, 4 - out.length - (q.lost || 0));
+    const need = missing > 0 ? boostNeed(q.body || o.body, missing) : {};
+    for (const c of out) if (!c.memory.guardBoostDone && c.body && c.body.length) {
+        const left = require('system.guardBoosts').requirements(c.body);
+        for (const r in left) need[r] = (need[r] || 0) + left[r];
+    }
+    return need;
+}
+function blocked(o) {
+    return o.phase !== 'assault' || !o.plan || o.plan.none || !o.body || !o.body.feasible || safeModeLeft(o) > lead(o);
+}
+// Is the next squad due: none on the target, or the current one expiring within the lead.
+function due(o) {
+    if (blocked(o)) return false;
+    const live = o.squads.filter(q => squadMembers(q.id).length);
+    if (o.squads.some(q => !q.done)) return false;
+    if (!live.length) return true;
+    const ttl = Math.max(...live.map(q => Math.min(...squadMembers(q.id).map(c => c.ticksToLive || 1500))));
+    return ttl <= lead(o);
+}
+function stockShort(o, need) {
+    const boosts = require('system.guardBoosts');
+    const room = Game.rooms[o.home];
+    const guard = (Memory.guardBoosts && Memory.guardBoosts.rooms[o.home] && Memory.guardBoosts.rooms[o.home].guardNeed) || {};
+    for (const r in need) if (boosts.stock(room, r) - (guard[r] || 0) < need[r]) return r;
+    return null;
+}
+function camperBody(o) { return require('combat.bodies').roomGuard(capacity(o.home)); }
+function declaimerBody(o) {
+    const pairs = Math.max(1, Math.min(25, Math.floor(capacity(o.home) / 650)));
+    return [].concat(Array(pairs).fill(CLAIM), Array(pairs).fill(MOVE));
+}
+// Campers to send now: CAMPERS in the room or on the way, counting only those that will outlive the trip
+// of their replacement.
+function camperDue(o) {
+    const ahead = camperBody(o).length * 3 + travelTicks(o) + LEAD_MARGIN;
+    const holding = campers(o).filter(c => c.pending || c.spawning || (c.ticksToLive || 0) > ahead);
+    return holding.length < CAMPERS;
+}
+// A declaimer to send now: the room secure, the controller attackable by the time it gets there
+// (CLAIM_BLOCK after the last attack), no safe mode, none on its way.
+function declaimerDue(o) {
+    if (o.phase !== 'camp' || !secure(o) || safeModeLeft(o) > 0 || declaimers(o).length) return false;
+    const ahead = declaimerBody(o).length * 3 + travelTicks(o) + LEAD_MARGIN;
+    return (o.intel.blockedUntil || 0) - Game.time <= ahead;
+}
+// The wave a squad's member i spawns in, with n spawns at home.
+function waveOf(n) {
+    const first = 4 - n * (Math.ceil(4 / n) - 1);
+    return i => i < first ? 0 : 1 + Math.floor((i - first) / n);
+}
+function spawnOrder(home) {
+    for (const o of Object.values(orders())) {
+        if (o.home !== home) continue;
+        if (capacity(home) < MIN_CAPACITY) { o.status = 'home below RCL7'; continue; }
+        if (o.phase === 'camp') {
+            const base = { homeRoom: home, destination: o.target };
+            if (camperDue(o)) return { body: camperBody(o), memory: Object.assign({ priority: 'attackCamper', attackRole: 'camper' }, base), name: 'ac', order: o };
+            if (declaimerDue(o)) return { body: declaimerBody(o), memory: Object.assign({ priority: 'attackDeclaimer', attackRole: 'declaimer' }, base), name: 'ad', order: o };
+            continue;
+        }
+        let q = o.squads.find(s => !s.done);
+        if (!q) {
+            if (!due(o)) continue;
+            const short = stockShort(o, boostNeed(o.body));
+            if (short) { o.status = 'waiting for ' + short; continue; }
+            // The squad keeps this body: a new plan only changes the next squad's.
+            q = { id: 'aq' + (++state().serial).toString(36), created: Game.time, spawned: 0, body: Object.assign({}, o.body), defense: o.defense || 'unknown' };
+            o.squads.push(q);
+        }
+        if (q.spawned >= 4) continue;
+        // In waves that end together: the first takes what doesn't divide among the spawns (4 over 3 spawns:
+        // 1, then 3), and each later wave starts once the one before is out. Spawned as they came (three,
+        // then the 4th 150 ticks on, for want of a spawn), three members aged out together 150 ticks before
+        // the 4th, and the squad fell apart over its last 150 ticks (E17N43, 2026-12-06).
+        const wave = waveOf(homeSpawns(home));
+        if (squadMembers(q.id).some(c => (c.spawning || c.pending) && wave(c.memory.attackSlot || 0) < wave(q.spawned))) {
+            o.status = 'spawning ' + q.id + ' (' + q.spawned + '/4): next wave waits for the first';
+            continue;
+        }
+        const sb = q.body || o.body;
+        const body = siege.parts(sb);
+        if (siege.bodyCost(sb) > capacity(home)) { o.status = 'body over the spawn energy'; continue; }
+        if (!require('system.guardBoosts').moveReady(home, body)) { o.status = 'waiting for the XZHO2 lab'; continue; }
+        const memory = { priority: 'attackQuad', homeRoom: home, destination: o.target, attackSquad: q.id,
+            attackSlot: q.spawned, guardSlot: q.spawned, guardPhase: 'boosting' };
+        return { body, memory, name: 'aq', order: o, squad: q };
+    }
+    return null;
+}
+// Rooms running an attack order (any phase), once a tick: exempt from CPU shedding (creep.registry.tierOf).
+let homesTick = -1, homesSet = new Set();
+function homes() {
+    if (homesTick !== Game.time) {
+        homesTick = Game.time;
+        homesSet = new Set(Object.values((Memory.attackQuads && Memory.attackQuads.orders) || {}).map(o => o.home));
+    }
+    return homesSet;
+}
+// Is home spawning an attack squad now (its operator speeds the spawns up: creep.baseOp OPERATE_SPAWN)?
+function spawningFrom(home) {
+    return Object.values(orders()).some(o => o.home === home && o.phase === 'assault' && o.squads.some(q => !q.done && q.spawned < 4));
+}
+function spawned(req) {
+    if (req.squad) {
+        req.squad.spawned++;
+        req.order.status = 'spawning ' + req.squad.id + ' (' + req.squad.spawned + '/4)';
+    } else req.order.status = 'spawning a ' + req.memory.attackRole;
+}
+
+// ---------------------------------------------------------------- upkeep
+function run() {
+    state();
+    for (const o of Object.values(orders())) {
+        if (!o.phase) o.phase = 'assault';
+        if (o.lost === undefined) o.lost = 0;
+        if (!countLosses(o)) continue;
+        const inside = o.phase === 'assault' ? members(o.target).filter(c => role(c) === 'quad' && c.room && c.room.name === o.target && !c.spawning) : [];
+        if (inside.length) {
+            const pr = o.progress || (o.progress = { since: Game.time });
+            pr.inside = (pr.inside || 0) + 1;
+            bodyIn(o, pr, inside);
+            // How he defends (combat.defenseProfile): watched only while a quad is in his room.
+            const room = Game.rooms[o.target];
+            const owner = room && room.controller && room.controller.owner && room.controller.owner.username;
+            if (owner) require('combat.defenseProfile').observe(room, owner, inside);
+        }
+        look(o);
+        if (!order(o.target)) continue;
+        if (o.phase === 'assault' && noProgress(o)) { end(o, 'no progress (' + PROGRESS_WINDOW + ' ticks with squads in: no wall damage, none of his boosts spent)'); continue; }
+        for (const q of o.squads) {
+            const out = squadMembers(q.id);
+            // A member counted as spawned that never came (its order failed when the tick resolved):
+            // count it again as missing, so it is ordered again.
+            if (!q.done && q.spawned > out.length + (q.lost || 0)) q.spawned = out.length + (q.lost || 0);
+            if (q.spawned >= 4 && out.length >= 4 && out.every(c => c.memory.guardBoostDone)) q.done = 1;
+            // A squad that lost members before forming up goes with what it has once spawning is over.
+            if (q.spawned >= 4 && !out.some(c => c.spawning || !c.memory.guardBoostDone) && Game.time - q.created > 400) q.done = 1;
+            // The rest never came (the home stopped spawning for it): go with three, rather than let the
+            // boosted ones wait out their lives at home.
+            if (q.spawned < 4 && Game.time - q.created > FORMING_TIMEOUT && out.filter(c => !c.spawning).length >= 3) q.spawned = 4;
+        }
+        // Squads with nobody left (spawning counts as somebody) are forgotten.
+        o.squads = o.squads.filter(q => squadMembers(q.id).length || Game.time - q.created < 50 || (q.spawned < 4 && !q.done && Game.time - q.created < 1500));
+        // Boosts dry: what the forming squad still takes (or the next one, when it is due) isn't in the
+        // home's stock, for BOOSTS_DRY ticks, with no boosted quad out. Members waiting at home are
+        // recalled (they unboost what they have).
+        if (o.phase === 'assault') {
+            const forming = o.squads.find(q => !q.done);
+            const short = forming ? stockShort(o, remainingNeed(o, forming)) : due(o) ? stockShort(o, boostNeed(o.body)) : null;
+            if (!short) delete o.dryAt;
+            else if (o.dryAt === undefined) { o.dryAt = Game.time; o.dryOf = short; }
+            const out = members(o.target).some(c => role(c) === 'quad' && c.memory.guardBoostDone && c.room && c.room.name !== o.home);
+            if (o.dryAt !== undefined && Game.time - o.dryAt >= BOOSTS_DRY && !out) end(o, 'boosts dry (no ' + (short || o.dryOf) + ' for the next quad)');
+        }
+    }
+}
+function report() {
+    const s = state();
+    return {
+        orders: Object.values(orders()).map(o => ({
+            target: o.target, home: o.home, phase: o.phase, status: o.status, since: o.since, lost: o.lost || 0, progress: progressReport(o),
+            defense: o.intel.owner ? require('combat.defenseProfile').classify(o.intel.owner) : undefined,
+            observer: o.observer, safeModeLeft: safeModeLeft(o), intel: o.intel, body: o.body, lead: lead(o), travel: o.travel,
+            plan: o.phase === 'assault' && o.plan && !o.plan.none ? { side: o.plan.side, staging: o.plan.staging, goal: o.plan.goal, size: o.plan.size,
+                ticks: o.plan.ticks, barriers: o.plan.barriers.map(b => b[0] + ',' + b[1] + (b[2] ? ' hop' : '')),
+                fallback: o.plan.fallback ? { side: o.plan.fallback.side, staging: o.plan.fallback.staging, barriers: o.plan.fallback.barriers.map(b => b[0] + ',' + b[1] + (b[2] ? ' hop' : '')) } : null } : o.plan,
+            squads: o.squads.map(q => ({ id: q.id, phase: q.phase, route: q.route ? 'fallback ' + q.route : 'ideal', spawned: q.spawned, done: !!q.done, lost: q.lost || 0,
+                members: squadMembers(q.id).map(c => ({ name: c.name, room: c.room && c.room.name, hits: c.hits, ttl: c.ticksToLive })) })),
+            camp: o.camp && Object.assign({}, o.camp, { secure: secure(o),
+                campers: campers(o).map(c => ({ name: c.name, room: c.room && c.room.name, hits: c.hits, ttl: c.ticksToLive })),
+                declaimers: declaimers(o).map(c => ({ name: c.name, room: c.room && c.room.name, ttl: c.ticksToLive })) }),
+        })),
+        done: s.done,
+        profiles: require('combat.defenseProfile').report(),
+    };
+}
+
+module.exports = { state, orders, order, command, stop, end, run, spawningFrom, homes, remainingNeed, look, makePlan, shift, closeSide, spawnOrder, spawned, boostNeeds,
+    observeRequest, squadMembers, members, campers, declaimers, lead, due, waveOf, liftAvoid, defended, secure, camperDue, declaimerDue, pushedOut, attacked,
+    safeModeLeft, report, countLosses, startCamp, watchProgress, progressWindow, progressReport, noProgress, bodyIn, BODY_WAIT, PROGRESS_WINDOW, PROGRESS_EVERY };

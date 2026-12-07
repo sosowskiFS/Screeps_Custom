@@ -149,6 +149,26 @@ function processSpawnCommands(spawn, thisRoom, energyIndex, spawnRoleCache) {
         return;
     }
 
+    // Attack orders (system.attackQuads, console attack()): T3 quads, then campers and declaimers.
+    const attackQuads = require('system.attackQuads');
+    const aq = !isSpawnBusy(spawn) && attackQuads.spawnOrder(thisRoom.name);
+    if (aq) {
+        if (!(Memory.roomsUnderAttack && Memory.roomsUnderAttack.includes(thisRoom.name))) {
+            // Through the room's shared energy budget: the game checks each spawnCreep against the energy
+            // at the start of the tick, so two spawns ordering members the same tick both got OK and the
+            // second failed when the tick resolved, though counted (E19N44's first squad left with 3).
+            const cost = require('combat.bodies').cost(aq.body);
+            if (cost > (Memory.CurrentRoomEnergy[energyIndex] || 0)) return;   // wait for the energy
+            const result = spawn.spawnCreep(aq.body, aq.name, { memory: aq.memory });
+            if (result === OK) {
+                Memory.CurrentRoomEnergy[energyIndex] -= cost;
+                attackQuads.spawned(aq);
+                global.setSpawnBusy(spawn);
+            }
+            if (result === OK || result === ERR_NOT_ENOUGH_ENERGY) return;
+        }
+    }
+
     // Process various spawn commands
     processSpecialSpawnCommands(spawn, thisRoom, energyIndex, spawnRoleCache);
 
@@ -264,7 +284,6 @@ function processSpecialSpawnCommands(spawn, thisRoom, energyIndex, spawnRoleCach
     const commandMap = [
         { flagName: roomName + "PowerPickup", type: 'powerPickup' }, // Top priority for power collection
         { flagName: roomName + "ClaimThis", type: 'claim' },
-        { flagName: roomName + "RunningAssault", type: 'assault' },
         { flagName: roomName + "SendHelper", type: 'helper' },
         { flagName: roomName + "Ranger", type: 'ranger' },
         { flagName: roomName + "Ranger2", type: 'ranger2' },
@@ -411,17 +430,7 @@ function processFarMiningSpawn(spawn, thisRoom, energyIndex, spawnRoleCache) {
     const hasNodes = require('system.remoteMining').nodes(roomName).length > 0;
 
     if (hasFarMiningFlag || hasNodes) {
-        const runningAssaultFlag = Game.flags[roomName + "RunningAssault"];
-        if (runningAssaultFlag) {
-            var attackers = getRoomRoleCount(spawnRoleCache, roomName, 'assattacker') + getRoomRoleCount(spawnRoleCache, roomName, 'assranger');
-            var healerlessAttackers = getRoomHealerlessAssaultCount(spawnRoleCache, roomName);
-
-            if (attackers >= 1 && healerlessAttackers === 0) {
-                spawn_BuildFarCreeps.run(spawn, thisRoom, energyIndex);
-            }
-        } else {
-            spawn_BuildFarCreeps.run(spawn, thisRoom, energyIndex);
-        }
+        spawn_BuildFarCreeps.run(spawn, thisRoom, energyIndex);
     }
 }
 

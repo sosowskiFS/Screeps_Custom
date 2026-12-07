@@ -18,7 +18,14 @@ var creep_workV2 = {
             const worked = workTracking(creep);
             this.runRole(creep, moveRecalc);
             const chokes = require('room.chokepoints');
-            if (worked.done && worked.target && chokes.stepOff(creep, chokes.inRangeOf(worked.target, 3))) delete creep.memory.onPoint;
+            // Beside the controller container with a distributor bringing a load and no free tile
+            // beside it: one steps aside and is not parked (yieldUpgradeTile).
+            if (yieldUpgradeTile(creep)) delete creep.memory.onPoint;
+            // Building or repairing (a new rampart in the base's roads): a stuck creep asking for its
+            // tile is let past, a swap (Traveler.giveWay), and it is not parked that tick.
+            else if (worked.done && worked.kind !== 'upgrade' && worked.target &&
+                require('traveler').Traveler.giveWay(creep, chokes.inRangeOf(worked.target, 3))) delete creep.memory.onPoint;
+            else if (worked.done && worked.target && chokes.stepOff(creep, chokes.inRangeOf(worked.target, 3))) delete creep.memory.onPoint;
             else if (worked.done) creep.memory.onPoint = true;
             else delete creep.memory.onPoint;
             return;
@@ -60,7 +67,13 @@ var creep_workV2 = {
                         // time, nobody left to build or repair the source container).
                         if (creep.harvest(mineTarget) == ERR_NOT_IN_RANGE) {
                             delete creep.memory.onPoint;
-                            creep.travelTo(mineTarget);
+                            // Every tile beside the source taken (the harvester it replaces): wait
+                            // one step from that tile, on the side it is reached from (waitBeside).
+                            const held = heldSourceTile(creep, mineTarget);
+                            if (!held) creep.travelTo(mineTarget);
+                            else if (creep.pos.inRangeTo(held, 1)) {
+                                if (creep.memory.travel === undefined) noteArrival(creep);   // the walk, not the wait
+                            } else creep.travelTo(held, { range: 1, maxRooms: 1 });
                         } else {
                             creep.memory.onPoint = true;
                             // First time at the source: its replacement is timed to the walk it took.
@@ -82,6 +95,14 @@ var creep_workV2 = {
                 }
                 if (creep.memory.storageUnit && (Game.time % 4 == 0 || !creep.memory.onContainer)) {
                     thisUnit = Game.getObjectById(creep.memory.storageUnit);
+                    // Its container gone (destroyed or decayed): forget it, so the search below finds
+                    // another or puts a new site down on this tile and builds it. Kept, the harvester
+                    // mined onto the floor for good beside the ruin (shardSeason E18S22 at RCL4, the
+                    // source by the controller, before links).
+                    if (!thisUnit) {
+                        delete creep.memory.storageUnit;
+                        delete creep.memory.onContainer;
+                    }
                 }
 
                 if (thisUnit) {
@@ -199,7 +220,9 @@ var creep_workV2 = {
                 }
 
                 if (_.sum(creep.carry) > 0) {
-                    if (creep.upgradeController(creep.room.controller) == ERR_NOT_IN_RANGE) {
+                    // The controller container's site and repairs first (room.upgradeContainer).
+                    if (tendUpgradeContainer(creep)) {
+                    } else if (creep.upgradeController(creep.room.controller) == ERR_NOT_IN_RANGE) {
                         if (Game.flags[creep.room.name + "Controller"]) {
                             creep.travelTo(Game.flags[creep.room.name + "Controller"], {
                                 maxRooms: 1
@@ -224,6 +247,8 @@ var creep_workV2 = {
 
                         speech.say(creep, Game.time % 2 == 0 ? "\u261D\uD83D\uDE3C" : "\uD83D\uDC4C\uD83D\uDE39", true);
                     }
+                } else if (takeUpgradeEnergy(creep)) {
+                    // From the controller container (room.upgradeContainer).
                 } else {
                     // Energy: dropped piles, containers or the storage (findEnergy), like the workers.
                     let source = creep.memory.storageTarget && Game.getObjectById(creep.memory.storageTarget);
@@ -295,6 +320,8 @@ var creep_workV2 = {
                                 // Under attack nothing safe to build: the walls being hit (the room's
                                 // repair target), not the controller (maintenance.attackHold).
                                 if (wall && wall.hits < wall.hitsMax && creep.repair(wall) == ERR_NOT_IN_RANGE) creep.travelTo(wall, { range: 3, maxRooms: 1 });
+                            } else if (tendUpgradeContainer(creep)) {
+                                // Upgrading: the controller container's repairs first (room.upgradeContainer).
                             } else if (creep.upgradeController(creep.room.controller) == ERR_NOT_IN_RANGE) {
                                 if (Game.flags[creep.room.name + "Controller"]) {
                                     creep.travelTo(Game.flags[creep.room.name + "Controller"], {
@@ -308,6 +335,9 @@ var creep_workV2 = {
                             }
                         }
                     }
+                } else if (!runtimeCache.find(creep.room, FIND_CONSTRUCTION_SITES).length && takeUpgradeEnergy(creep)) {
+                    // Nothing to build (it will upgrade): from the controller container.
+                    creep.memory.structureTarget = undefined;
                 } else {
                     // Energy: dropped piles, containers or the storage (findEnergy).
                     creep.memory.structureTarget = undefined;
@@ -348,6 +378,7 @@ var creep_workV2 = {
                 if (require('system.defenseBoost').loadLab(creep)) break;
 
                 if (_.sum(creep.carry) == 0) {
+                    delete creep.memory.upFull;   // a controller container haul ends empty (haulToUpgrade)
                     //Get from storage
                     if (creep.memory.storageTarget) {
                         creep.memory.structureTarget = undefined;
@@ -382,6 +413,8 @@ var creep_workV2 = {
                     }
                 } else if (stockStorage(creep)) {
                     // Terminal energy into the storage the supplier (towers) draws from.
+                } else if (haulToUpgrade(creep)) {
+                    // Downtime: the load to the controller container (room.upgradeContainer).
                 } else if (creep.room.energyAvailable < creep.room.energyCapacityAvailable || !creep.room.storage || creep.room.name != creep.memory.homeRoom) {
                     var savedTarget = Game.getObjectById(creep.memory.structureTarget);
                     var getNewStructure = false;
@@ -676,8 +709,10 @@ function findEnergy(creep, energyMin) {
     if (overflow) return overflow;
     const need = Math.min(energyMin, creep.store ? creep.store.getFreeCapacity(RESOURCE_ENERGY) : energyMin);
     const piles = runtimeCache.find(room, FIND_DROPPED_RESOURCES).filter(r => r.resourceType === RESOURCE_ENERGY && r.amount >= Math.max(50, need));
+    // Not the controller container: only the upgraders take from it (room.upgradeContainer).
+    const upgradeStore = require('room.upgradeContainer').find(room);
     const stores = runtimeCache.find(room, FIND_STRUCTURES, { filter: { structureType: STRUCTURE_CONTAINER } })
-        .filter(s => (s.store[RESOURCE_ENERGY] || 0) >= energyMin);
+        .filter(s => s !== upgradeStore && (s.store[RESOURCE_ENERGY] || 0) >= energyMin);
     // The terminal first under attack or with the storage low (creep.logistics.homeEnergy).
     const home = require('creep.logistics').homeEnergy(room, energyMin);
     if (home) stores.push(home);
@@ -704,9 +739,10 @@ function findContainerWithEnergy(thisCreep, energyMin) {
         return undefined;
     }
     const room = thisCreep.room;
+    const upgradeStore = require('room.upgradeContainer').find(room);
     const candidates = runtimeCache.find(room, FIND_STRUCTURES, {
         filter: { structureType: STRUCTURE_CONTAINER }
-    }).filter(structure => _.sum(structure.store) >= energyMin);
+    }).filter(structure => structure !== upgradeStore && _.sum(structure.store) >= energyMin);
     const home = require('creep.logistics').homeEnergy(room, energyMin);
     if (home) candidates.push(home);
     const storageContainer = candidates.length ? thisCreep.pos.findClosestByRange(candidates) : undefined;
@@ -745,12 +781,157 @@ function workTracking(creep) {
         const t = target && (target.structureType !== undefined || target.progressTotal !== undefined || target === creep.room.controller);
         return travelTo.call(creep, target, t && options.range === undefined ? Object.assign({}, options, { range: 3 }) : options);
     };
-    const note = fn => (...args) => { const r = fn.apply(creep, args); if (r === OK) { state.done = true; state.target = args[0]; } return r; };
-    if (upgrade) creep.upgradeController = note(upgrade);
-    if (build) creep.build = note(build);
+    const note = (fn, kind) => (...args) => { const r = fn.apply(creep, args); if (r === OK) { state.done = true; state.target = args[0]; state.kind = kind; } return r; };
+    if (upgrade) creep.upgradeController = note(upgrade, 'upgrade');
+    if (build) creep.build = note(build, 'build');
     // Not the roads it patches in passing: that is on the move.
-    if (repair) creep.repair = (target, ...rest) => (target && target.structureType === STRUCTURE_ROAD ? repair.call(creep, target, ...rest) : note(repair)(target, ...rest));
+    if (repair) creep.repair = (target, ...rest) => (target && target.structureType === STRUCTURE_ROAD ? repair.call(creep, target, ...rest) : note(repair, 'repair')(target, ...rest));
     return state;
+}
+
+// The controller container (room.upgradeContainer), before links.
+// Upgrading creeps look after it: with energy they build its site, and repair it below 80%
+// (walking within range when needed). True when that took this tick's work.
+const UPGRADE_REPAIR_SHARE = 0.8;
+function tendUpgradeContainer(creep) {
+    if (!(_.sum(creep.carry) > 0)) return false;
+    const mod = require('room.upgradeContainer');
+    const site = mod.site(creep.room);
+    const box = !site && mod.container(creep.room);
+    const target = site || (box && box.hits < box.hitsMax * UPGRADE_REPAIR_SHARE ? box : null);
+    if (!target) return false;
+    const result = site ? creep.build(site) : creep.repair(box);
+    if (result === ERR_NOT_IN_RANGE) creep.travelTo(target, { maxRooms: 1, range: 3 });
+    return result === OK || result === ERR_NOT_IN_RANGE;
+}
+
+// An empty upgrading creep takes from it first when it holds enough (50, or a full load), else
+// from the usual sources (but see lockedSource). Not held back for the spawn (spawnFirst): the distributor brought this
+// energy here for upgrading. True when it handled the fetch.
+// Once it has set off for another source (memory.storageTarget, from findEnergy while the container
+// was empty) it keeps to it while that still holds enough (LOCK_MIN): the container filling up
+// meanwhile used to turn it round, sometimes right beside the other source.
+const UPGRADE_TAKE_MIN = 50;
+const LOCK_MIN = 50;
+function lockedSource(creep) {
+    const id = creep.memory.storageTarget;
+    if (!id) return null;
+    const source = Game.getObjectById(id);
+    const has = !source ? 0 : source.resourceType ? source.amount : ((source.store && source.store[RESOURCE_ENERGY]) || 0);
+    if (has >= LOCK_MIN) return source;
+    delete creep.memory.storageTarget;
+    return null;
+}
+function takeUpgradeEnergy(creep) {
+    const box = require('room.upgradeContainer').container(creep.room);
+    if (!box) return false;
+    if (box.id !== creep.memory.storageTarget && lockedSource(creep)) return false;   // on its way elsewhere
+    const have = box.store[RESOURCE_ENERGY] || 0;
+    if (have < Math.min(UPGRADE_TAKE_MIN, creep.store.getFreeCapacity(RESOURCE_ENERGY))) return false;
+    delete creep.memory.storageTarget;
+    const result = creep.withdraw(box, RESOURCE_ENERGY);
+    if (result === ERR_NOT_IN_RANGE) creep.travelTo(box, { maxRooms: 1, range: 1 });
+    else if (result === OK) creep.memory.tookFrom = box.id;
+    return true;
+}
+
+// Young distributor with a load and nothing to fill (spawn and extensions full; without a storage
+// also no tower short, as it fills those then): it tops the controller container up. A partial load
+// is topped off first from the usual sources (findEnergy: source containers, piles, the storage).
+// Once it sets off with the load (memory.upFull) the trip is committed: it delivers even if the
+// spawn and extensions empty meanwhile (a spawn), and only then goes back to them; turning round
+// halfway wasted the walk. Ends on delivery, or when the container is gone or full, or it is empty.
+// memory.upHaul marks the tick (creep.distributor.trackIdle counts it busy; upgraders beside the
+// container make way, yieldUpgradeTile). Rooms with a storage too (RCL4 before links): E18S22's
+// distributor sat by the spawn with 352 of 650 while the container stood empty.
+const UPGRADE_HAUL_FREE = 100;
+const TOWER_SHORT = 100;
+function haulToUpgrade(creep) {
+    const room = creep.room;
+    const stop = () => { delete creep.memory.upFull; return false; };
+    if (room.name !== (creep.memory.homeRoom || room.name)) return stop();
+    const box = require('room.upgradeContainer').container(room);
+    const boxFree = box ? box.store.getFreeCapacity(RESOURCE_ENERGY) : 0;
+    const carried = creep.store.getUsedCapacity(RESOURCE_ENERGY);
+    if (creep.memory.upFull && boxFree > 0 && carried > 0) return deliverUpgrade(creep, box);
+    if (room.energyAvailable < room.energyCapacityAvailable) return stop();
+    if (boxFree < UPGRADE_HAUL_FREE) return stop();
+    if (!room.storage) {
+        const towerShort = runtimeCache.find(room, FIND_MY_STRUCTURES, { filter: { structureType: STRUCTURE_TOWER } })
+            .some(t => t.store.getFreeCapacity(RESOURCE_ENERGY) > TOWER_SHORT);
+        if (towerShort) return stop();
+    }
+    creep.memory.upHaul = Game.time;
+    creep.memory.structureTarget = undefined;
+    const free = creep.store.getFreeCapacity(RESOURCE_ENERGY);
+    if (free > 0 && carried < boxFree) {
+        // Topping off: not committed yet (the spawn and extensions still come first).
+        const source = findEnergy(creep, Math.min(free, UPGRADE_HAUL_FREE));
+        if (source && source !== box) {
+            const result = takeEnergy(creep, source);
+            if (result === OK) creep.memory.upFull = true;
+            if (result === OK || result === ERR_NOT_IN_RANGE) return true;
+        }
+    }
+    creep.memory.upFull = true;
+    return deliverUpgrade(creep, box);
+}
+function deliverUpgrade(creep, box) {
+    creep.memory.upHaul = Game.time;
+    creep.memory.structureTarget = undefined;
+    const result = creep.transfer(box, RESOURCE_ENERGY);
+    if (result === ERR_NOT_IN_RANGE) creep.travelTo(box, { maxRooms: 1, range: 1 });
+    else if (result === OK) delete creep.memory.upFull;
+    return true;
+}
+
+// An upgrading creep beside the controller container, a distributor on its way there with a load
+// (upHaul this tick or the last, within YIELD_RANGE, not beside it yet) and every tile beside the
+// container (and the container's own tile) taken: the one of them nearest the distributor steps to a free tile still in range 3
+// of the controller and is not parked this tick, so the distributor can reach it. Parked upgraders
+// are never swapped aside and paths are planned round them, so a ring of them kept the hauls out.
+// True when this creep is making way.
+const YIELD_RANGE = 6;
+const STAND_ON = () => new Set([STRUCTURE_ROAD, STRUCTURE_CONTAINER, STRUCTURE_RAMPART]);
+function yieldUpgradeTile(creep) {
+    const room = creep.room;
+    if (!room || !room.controller || !creep.pos || typeof room.lookForAt !== 'function') return false;
+    const box = require('room.upgradeContainer').container(room);
+    if (!box || !creep.pos.inRangeTo(box, 1)) return false;
+    const range = (a, b) => Math.max(Math.abs(a.x - b.x), Math.abs(a.y - b.y));
+    const mine = runtimeCache.find(room, FIND_MY_CREEPS);
+    const hauler = mine.filter(c => c.memory && /^distributor/.test(c.memory.priority || '') && typeof c.memory.upHaul === 'number' &&
+        Game.time - c.memory.upHaul <= 1 && c.store && c.store.getUsedCapacity(RESOURCE_ENERGY) > 0 &&
+        range(c.pos, box.pos) > 1 && range(c.pos, box.pos) <= YIELD_RANGE)
+        .sort((a, b) => range(a.pos, box.pos) - range(b.pos, box.pos))[0];
+    if (!hauler) return false;
+    const terrain = room.getTerrain();
+    const solid = new Set(runtimeCache.find(room, FIND_STRUCTURES).filter(s => !STAND_ON().has(s.structureType) ||
+        (s.structureType === STRUCTURE_RAMPART && !s.my && !s.isPublic)).map(s => s.pos.x * 50 + s.pos.y));
+    const open = (x, y) => x >= 1 && y >= 1 && x <= 48 && y <= 48 && !(terrain.get(x, y) & TERRAIN_MASK_WALL) &&
+        !solid.has(x * 50 + y) && !room.lookForAt(LOOK_CREEPS, x, y).length;
+    for (let dx = -1; dx <= 1; dx++) for (let dy = -1; dy <= 1; dy++) {
+        if (open(box.pos.x + dx, box.pos.y + dy)) return false;   // a free tile (the container's own too): it can use that
+    }
+    // Which of the creeps round the container makes way: the nearest the distributor.
+    const ring = mine.filter(c => c.memory && WORKING_ROLES.has(c.memory.priority) && range(c.pos, box.pos) <= 1)
+        .sort((a, b) => range(a.pos, hauler.pos) - range(b.pos, hauler.pos) || (a.name < b.name ? -1 : 1));
+    if (!ring.length || ring[0] !== creep) return false;
+    if (creep.fatigue > 0) return true;
+    const ctrl = room.controller.pos;
+    let best = null;
+    for (let dx = -1; dx <= 1; dx++) for (let dy = -1; dy <= 1; dy++) {
+        const x = creep.pos.x + dx, y = creep.pos.y + dy;
+        if ((!dx && !dy) || !open(x, y) || range({ x, y }, ctrl) > 3) continue;
+        const d = range({ x, y }, box.pos);
+        if (d === 0) continue;   // not onto the container: that is the distributor's way in
+        if (!best || d < best.d) best = { dx, dy, d };
+    }
+    if (best) {
+        creep.move(creep.pos.getDirectionTo(creep.pos.x + best.dx, creep.pos.y + best.dy));
+        require('traveler').Traveler.markMoved(creep);
+    }
+    return true;   // nowhere to go: unparked, so the distributor can swap with it
 }
 
 // Below this the controller is upgraded before anything is built: 30% of its full timer, at most 10,000.
@@ -760,6 +941,11 @@ function downgradeFloor(controller) {
 }
 
 creep_workV2.findEnergy = findEnergy;
+creep_workV2.tendUpgradeContainer = tendUpgradeContainer;
+creep_workV2.takeUpgradeEnergy = takeUpgradeEnergy;
+creep_workV2.haulToUpgrade = haulToUpgrade;
+creep_workV2.yieldUpgradeTile = yieldUpgradeTile;
+creep_workV2.heldSourceTile = heldSourceTile;
 creep_workV2.downgradeFloor = downgradeFloor;
 creep_workV2.bootstrapping = bootstrapping;
 creep_workV2.bootstrapHarvester = bootstrapHarvester;
@@ -800,6 +986,33 @@ function offSite(creep, planned) {
     delete creep.memory.storageUnit;
     delete creep.memory.onContainer;
     return true;
+}
+
+// A replacement harvester whose source has every tile beside it taken by another creep (the one it
+// replaces, on the container): the tile to wait beside (the container's first), else null when one
+// is free. Told to go to the source, it went to the tile nearest the source in a straight line when
+// none was free: shardSeason E18S22's controller-side source (18,36) is reached only from 19,35, and
+// the replacement waited at 15,39 behind the wall, a long walk round once the old one died.
+function heldSourceTile(creep, source) {
+    const room = creep.room;
+    if (!room || typeof room.lookForAt !== 'function' || !source.pos) return null;
+    const terrain = room.getTerrain();
+    const solid = new Set(runtimeCache.find(room, FIND_STRUCTURES).filter(st => !WALKABLE_SITES().has(st.structureType) ||
+        (st.structureType === STRUCTURE_RAMPART && !st.my && !st.isPublic)).map(st => st.pos.x * 50 + st.pos.y));
+    const held = [];
+    for (let dx = -1; dx <= 1; dx++) for (let dy = -1; dy <= 1; dy++) {
+        const x = source.pos.x + dx, y = source.pos.y + dy;
+        if ((!dx && !dy) || x < 1 || y < 1 || x > 48 || y > 48 || (terrain.get(x, y) & TERRAIN_MASK_WALL) || solid.has(x * 50 + y)) continue;
+        if (x === creep.pos.x && y === creep.pos.y) return null;
+        const here = room.lookForAt(LOOK_CREEPS, x, y);
+        if (!here.length) return null;   // a free tile: go there
+        held.push(here[0].pos || new RoomPosition(x, y, room.name));
+    }
+    if (!held.length) return null;
+    const box = runtimeCache.find(room, FIND_STRUCTURES, { filter: { structureType: STRUCTURE_CONTAINER } })
+        .find(c => held.some(p => p.x === c.pos.x && p.y === c.pos.y));
+    if (box) return box.pos;
+    return held.sort((a, b) => creep.pos.getRangeTo(a) - creep.pos.getRangeTo(b))[0];
 }
 
 // deathWarn from the walk to the source (spawn.BuildCreeps.noteArrival); an older creep's walk is

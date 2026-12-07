@@ -1,17 +1,21 @@
 // system.xBoost — T3 boosts carried to the shardX rooms by creep, and kept in their boost lab.
 //
-// Terminals can't send across shards, so a shardX room's upgrade boost (XGH2O, x2 upgrading) and ranged
-// boost (XKHO2, x4 damage) come from its sponsor (the target's home, t.h) by hauler:
+// Terminals can't send across shards, so a shardX room's upgrade boost (XGH2O, x2 upgrading) and the quads'
+// boosts (ATTACK_BOOSTS: tough XGHO2, ranged XKHO2, move XZHO2, heal XLHO2, all T3) come from its sponsor
+// (the target's home, t.h) by hauler:
 //   - shardX reports, per target (system.shardX runX, progress.bn): what it is short of GOAL, for a
 //     room of ours with a lab built, not a decoy, not camped and not under attack (no armed players in
 //     it, and none for ATTACK_HOLD ticks). XGH2O only below RCL8 (the RCL8 limit makes it near useless);
-//     XKHO2 at any level. progress.bh: haulers there now.
+//     the quads' boosts at any level (tough, move and heal from 2026-12-06: the E17N43 attack drained
+//     shardX's tough boost; dismantle XZH2O the same day, for dismantler quads: combat.defenseProfile).
+//     progress.bh: haulers there now.
 //   - the sponsor first gathers a full trip's load from the other rooms on its shard by terminal
 //     (gather, below), then (system.shardX.scheduleBoostHaul) orders one hauler (creep.xBoostHauler) per
 //     target at a time: none reported there, none here on its way or queued, and none crossed the portal
 //     in the last REPORT_LAG ticks (shardX doesn't report it yet). It carries what the sponsor can spare
-//     (storage + terminal, guard quad reservations kept), up to the body's room, half each when both are
-//     short; MIN_HAUL at least, or no trip. Only the sponsor sends haulers.
+//     (storage + terminal, guard quad reservations kept), up to the body's room: half for XGH2O when it
+//     and a quad boost are short, the rest to the quad boosts in ATTACK_BOOSTS order (tough first);
+//     MIN_HAUL at least, or no trip. Only the sponsor sends haulers.
 //   - the hauler kites anything armed on the way (its cargo is worth far more than its body), drops the
 //     load in the terminal (the storage while there is none) and recycles at the room's spawn.
 // The boost lab (system.defenseBoost.loadLab: below RCL8 a room has the one lab) holds XGH2O for the
@@ -32,7 +36,13 @@ const MIN_SEND = 100;
 
 const UPGRADE = () => (typeof RESOURCE_CATALYZED_GHODIUM_ACID !== 'undefined' ? RESOURCE_CATALYZED_GHODIUM_ACID : 'XGH2O');
 const RANGED = () => (typeof RESOURCE_CATALYZED_KEANIUM_ALKALIDE !== 'undefined' ? RESOURCE_CATALYZED_KEANIUM_ALKALIDE : 'XKHO2');
-const BOOSTS = () => [UPGRADE(), RANGED()];
+const TOUGH = () => (typeof RESOURCE_CATALYZED_GHODIUM_ALKALIDE !== 'undefined' ? RESOURCE_CATALYZED_GHODIUM_ALKALIDE : 'XGHO2');
+const MOVE_BOOST = () => (typeof RESOURCE_CATALYZED_ZYNTHIUM_ALKALIDE !== 'undefined' ? RESOURCE_CATALYZED_ZYNTHIUM_ALKALIDE : 'XZHO2');
+const HEAL_BOOST = () => (typeof RESOURCE_CATALYZED_LEMERGIUM_ALKALIDE !== 'undefined' ? RESOURCE_CATALYZED_LEMERGIUM_ALKALIDE : 'XLHO2');
+const DISMANTLE_BOOST = () => (typeof RESOURCE_CATALYZED_ZYNTHIUM_ACID !== 'undefined' ? RESOURCE_CATALYZED_ZYNTHIUM_ACID : 'XZH2O');
+// The quads' boosts, in the order a trip carries them; the dismantle boost (XZH2O) for dismantler quads last.
+const ATTACK_BOOSTS = () => [TOUGH(), RANGED(), MOVE_BOOST(), HEAL_BOOST(), DISMANTLE_BOOST()];
+const BOOSTS = () => [UPGRADE()].concat(ATTACK_BOOSTS());
 
 function labsIn(room) {
     if (!room || typeof room.find !== 'function') return [];
@@ -79,7 +89,7 @@ function labMineral(room, carried) {
     return require('defense.rangedBoost').forRoom(room);
 }
 
-// A shardX room's shortfall: { XGH2O?: n, XKHO2?: n }, or null. hostile: armed players there (seen by
+// A shardX room's shortfall: { XGH2O?: n, XGHO2?: n, XKHO2?: n, XZHO2?: n, XLHO2?: n }, or null. hostile: armed players there (seen by
 // system.shardX) or the room camped.
 function needs(room, hostile) {
     if (!room || !room.controller || !room.controller.my) return null;
@@ -92,8 +102,10 @@ function needs(room, hostile) {
         const n = GOAL - stock(room, UPGRADE());
         if (n > 0) out[UPGRADE()] = n;
     }
-    const r = GOAL - stock(room, RANGED());
-    if (r > 0) out[RANGED()] = r;
+    for (const res of ATTACK_BOOSTS()) {
+        const n = GOAL - stock(room, res);
+        if (n > 0) out[res] = n;
+    }
     return Object.keys(out).length ? out : null;
 }
 
@@ -111,17 +123,20 @@ function maxPairs(capacity) {
     return Math.max(0, Math.min(MAX_PAIRS, Math.floor(capacity / pairCost())));
 }
 
-// `want` ({ res: n }) fitted to the biggest body `capacity` spawns: half each first when both are wanted,
-// the rest to whichever still wants more. null: under MIN_HAUL in all.
+// `want` ({ res: n }) fitted to the biggest body `capacity` spawns: half for XGH2O when a quad boost is
+// wanted too, the quad boosts in ATTACK_BOOSTS order (tough first), then whatever still wants more.
+// null: under MIN_HAUL in all.
 function fit(want, capacity) {
     let left = maxPairs(capacity) * CARRY_CAPACITY;
     const keys = BOOSTS().filter(r => want[r] > 0);
     if (!keys.length || left <= 0) return null;
     const load = {};
-    const share = Math.floor(left / keys.length);
-    for (const res of keys) { load[res] = Math.min(want[res], share); left -= load[res]; }
-    for (const res of keys) { const more = Math.min(want[res] - load[res], left); load[res] += more; left -= more; }
-    const total = keys.reduce((n, r) => n + load[r], 0);
+    const up = UPGRADE(), attack = ATTACK_BOOSTS().filter(r => want[r] > 0);
+    if (want[up] > 0) { load[up] = Math.min(want[up], attack.length ? Math.floor(left / 2) : left); left -= load[up]; }
+    for (const res of attack) { load[res] = Math.min(want[res], left); left -= load[res]; }
+    for (const res of keys) { const more = Math.min(want[res] - (load[res] || 0), left); load[res] = (load[res] || 0) + more; left -= more; }
+    for (const res of keys) if (!load[res]) delete load[res];
+    const total = keys.reduce((n, r) => n + (load[r] || 0), 0);
     return total >= MIN_HAUL ? load : null;
 }
 
@@ -242,4 +257,4 @@ function shareLeftover() {
 }
 
 module.exports = { needs, loadFor, tripLoad, gather, hold, held, donorSpare, body, available, stock, underAttack, upgradeBoostUsed, labMineral, shareLeftover,
-    UPGRADE, RANGED, GOAL, MIN_HAUL, MAX_PAIRS, ATTACK_HOLD, REPORT_LAG, MIN_UPGRADE, DONOR_KEEP, HOLD_TTL };
+    UPGRADE, RANGED, TOUGH, MOVE_BOOST, HEAL_BOOST, DISMANTLE_BOOST, ATTACK_BOOSTS, BOOSTS, GOAL, MIN_HAUL, MAX_PAIRS, ATTACK_HOLD, REPORT_LAG, MIN_UPGRADE, DONOR_KEEP, HOLD_TTL };

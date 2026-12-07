@@ -27,12 +27,13 @@ test('young workers never trade MOVE away to fit (800 energy used to give 5 WORK
     assert.deepEqual(plain(build.getWorkerConfig(800, 'builder')).map(p => p[0]).join(''), 'wwccccmmmm');
 });
 
-test('young distributors are CARRY/MOVE 1:1 sized to the energy, up to 8 pairs', () => {
+test('young distributors are CARRY/MOVE 1:1 sized to the energy, up to 16 pairs', () => {
     const { g, build } = load();
     const at = e => plain(build.getDistributorConfig(e, 5, 2));
     assert.deepEqual([count(at(300), g.CARRY), count(at(300), g.MOVE)], [3, 3]);
     assert.deepEqual([count(at(800), g.CARRY), count(at(800), g.MOVE)], [8, 8]);
-    assert.deepEqual([count(at(1300), g.CARRY), count(at(1300), g.MOVE)], [8, 8]);
+    assert.deepEqual([count(at(1300), g.CARRY), count(at(1300), g.MOVE)], [13, 13]);
+    assert.deepEqual([count(at(2300), g.CARRY), count(at(2300), g.MOVE)], [16, 16]);
     assert.deepEqual(at(150), [g.CARRY, g.MOVE]);
 });
 

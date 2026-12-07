@@ -161,6 +161,19 @@ var spawn_BuildCreeps5 = {
         // after the defenders and the room's essentials (the order below).
         const wallRepair = this.wallRepairDue(thisRoom, repairCapped);
         if (wallRepair) repairMax = Math.max(repairMax, ATTACK_REPAIRERS);
+        // Their size counts the energy the shard's other rooms could send it (system.energyAid.donorSpare): the
+        // aid comes once its stores run low, so it is sized for the fight, not for what it holds alone.
+        // Bigger than the room's own tiers: not halved as lean either (lean is its stores falling, which
+        // the aid answers).
+        let aidedRepair = false;
+        if (wallRepair) {
+            const own = repairWork || this.repairWork(thisRoom);
+            const aided = this.repairWork(thisRoom, require('system.energyAid').donorSpare(thisRoom));
+            if (aided > own) {
+                repairWork = aided;
+                aidedRepair = true;
+            }
+        }
         const controllerUpkeep = lowCpu.controllerUpkeep;
         const surplusUpgrade = lowCpu.surplusUpgrade;
             let bareMinConfig = [MOVE, WORK, WORK, CARRY];
@@ -584,7 +597,7 @@ var spawn_BuildCreeps5 = {
                         repairConfig = [WORK, WORK, WORK, WORK, WORK, WORK, WORK, WORK, WORK, CARRY, CARRY, CARRY, CARRY, CARRY, CARRY, CARRY, CARRY, CARRY, MOVE, MOVE, MOVE, MOVE, MOVE, MOVE, MOVE, MOVE, MOVE];
                     }
                     // Lean (system.energyFlow.lean): half the usual repairer while the stores recover.
-                    if (lean) repairConfig = [WORK, WORK, CARRY, CARRY, MOVE, MOVE];
+                    if (lean && !aidedRepair) repairConfig = [WORK, WORK, CARRY, CARRY, MOVE, MOVE];
                     let configCost = calculateConfigCost(repairConfig);
                     if (configCost <= Memory.CurrentRoomEnergy[energyIndex]) {
                         Memory.CurrentRoomEnergy[energyIndex] = Memory.CurrentRoomEnergy[energyIndex] - configCost;
@@ -1008,9 +1021,10 @@ Object.assign(spawn_BuildCreeps5, {
         return [[16, 3300], [12, 2700], [9, 1800], [4, 800]].filter(([, cost]) => cap >= cost).map(([work]) => work);
     },
 
-    // WORK parts of the repairer this room would spawn now (the repair body below).
-    repairWork: function(room) {
-        const energy = room.storage ? room.storage.store[RESOURCE_ENERGY] || 0 : 0;
+    // WORK parts of the repairer this room would spawn now (the repair body below). extra: energy counted
+    // on top of its storage (other rooms' aid, under attack).
+    repairWork: function(room, extra = 0) {
+        const energy = (room.storage ? room.storage.store[RESOURCE_ENERGY] || 0 : 0) + extra;
         if (energy >= 450000 && room.energyCapacityAvailable >= 3300) return 16;
         if (energy >= 450000 && room.energyCapacityAvailable >= 3000) return 12;
         if (energy >= 300000 && room.energyCapacityAvailable >= 1800) return 9;

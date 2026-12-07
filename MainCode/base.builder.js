@@ -1079,8 +1079,11 @@ function buildRoom(room, plan) {
     const towersAllowed = Math.min((CONTROLLER_STRUCTURES[STRUCTURE_TOWER] || {})[rcl] || 0, (plan.structures.tower || []).length);
     const order = labsUrgent(room) ? LABS_FIRST : ORDER;
     let kinds = order;
+    const storageFirst = storageRebuild(room, plan, rcl, coreUp, built);
     if (fortified) kinds = built(STRUCTURE_TOWER) < towersAllowed ? ['tower'] : [];   // no spawn first either
     else if (built(STRUCTURE_SPAWN) === 0 && (plan.structures.spawn || []).length) kinds = ['spawn'];
+    // The storage first; the usual order only follows if no storage site could go down (refused tile, under fire).
+    else if (storageFirst && built(STRUCTURE_TOWER) >= Math.min(1, towersAllowed)) kinds = ['storage', ...order.filter(k => k !== 'storage')];
     else if (built(STRUCTURE_TOWER) < towersAllowed) kinds = ['tower'];
     else if (towerless) kinds = [];
 
@@ -1132,8 +1135,9 @@ function buildRoom(room, plan) {
         // Sites of this kind still to build (placed now or before): the kinds after it wait, and their
         // sites not yet started go (started ones are finished).
         if ((counts[type] || 0) > built(type)) {
-            if (kinds === order) {
-                const later = new Set(order.slice(order.indexOf(kind) + 1).map(k => TYPES[k]));
+            if (kinds === order || (storageFirst && kind === 'storage')) {
+                // Storage first in a wiped room (storageRebuild): every other kind waits.
+                const later = new Set(kinds.slice(kinds.indexOf(kind) + 1).map(k => TYPES[k]));
                 for (const s of runtimeCache.find(room, FIND_MY_CONSTRUCTION_SITES)) {
                     if (s.progress === 0 && later.has(s.structureType)) s.remove();
                 }
@@ -1676,6 +1680,17 @@ function coreStands(room, plan) {
         if (have(type) < before) return false;
     }
     return true;
+}
+
+// A wiped room (coreStands false) that has lost its storage (RCL5+): after one spawn and one
+// tower, the storage goes up before the other towers, extensions and everything else. shardX E27N39,
+// rebuilding at RCL7, put up all its towers and extensions first and its storage last: energy had
+// nowhere to be kept, and the rebuild crawled.
+function storageRebuild(room, plan, rcl, coreUp, built) {
+    if (coreUp || !(plan.structures.storage || []).length) return false;
+    // The level below allowed one too: it had a storage (a room just reaching RCL4 builds its extensions first).
+    if (!((CONTROLLER_STRUCTURES[STRUCTURE_STORAGE] || {})[rcl - 1] > 0)) return false;
+    return built(STRUCTURE_STORAGE) === 0;
 }
 
 // Is this tile on the room's outer rampart ring? Per room per tick. Not while a wiped room puts its

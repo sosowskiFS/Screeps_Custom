@@ -591,4 +591,4 @@ function run(creep) {
     fight(members);
     travel(members);
 }
-module.exports = { duel, survival, stagingRoom, groups, engagement, run, grid, assembled, formationMove, nearestAnchor, snake, combat, range, OFFSETS, STEPS };
+module.exports = { duel, survival, stagingRoom, groups, engagement, run, grid, assembled, formationMove, nearestAnchor, snake, combat, range, breach, depth, OFFSETS, STEPS };

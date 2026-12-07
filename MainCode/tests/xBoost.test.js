@@ -3,6 +3,9 @@ const assert = require('node:assert/strict');
 const { harness, plain } = require('./harness');
 
 const UP = 'RESOURCE_CATALYZED_GHODIUM_ACID', RA = 'RESOURCE_CATALYZED_KEANIUM_ALKALIDE';
+const TO = 'RESOURCE_CATALYZED_GHODIUM_ALKALIDE', MO = 'RESOURCE_CATALYZED_ZYNTHIUM_ALKALIDE', HE = 'RESOURCE_CATALYZED_LEMERGIUM_ALKALIDE';
+const DI = 'RESOURCE_CATALYZED_ZYNTHIUM_ACID';
+const QUAD_FULL = { [TO]: 5000, [MO]: 5000, [HE]: 5000, [DI]: 5000 };
 
 function store(contents = {}, free = 100000) {
     return Object.assign({}, contents, { getFreeCapacity: () => free });
@@ -43,11 +46,12 @@ function room(g, name, { level = 7, labs = 1, storage = {}, terminal = {}, noTer
     return r;
 }
 
-test('a shardX room with a lab, quiet, asks for XGH2O below RCL8 and XKHO2 at any level, up to 5,000 each', () => {
+test('a shardX room with a lab, quiet, asks for XGH2O below RCL8 and the quad boosts at any level, up to 5,000 each', () => {
     const { g, xb } = setup();
-    assert.deepEqual(plain(xb.needs(room(g, 'W1N9', { storage: { [UP]: 1000 }, terminal: { [RA]: 4000 } }))), { [UP]: 4000, [RA]: 1000 });
-    assert.deepEqual(plain(xb.needs(room(g, 'W2N9', { level: 8 }))), { [RA]: 5000 }, 'RCL8: no upgrade boost, ranged still');
-    assert.equal(xb.needs(room(g, 'W3N9', { storage: { [UP]: 5000 }, terminal: { [RA]: 5000 } })), null, 'stocked');
+    assert.deepEqual(plain(xb.needs(room(g, 'W1N9', { storage: Object.assign({ [UP]: 1000 }, QUAD_FULL), terminal: { [RA]: 4000 } }))), { [UP]: 4000, [RA]: 1000 });
+    assert.deepEqual(plain(xb.needs(room(g, 'W2N9', { level: 8 }))), { [TO]: 5000, [RA]: 5000, [MO]: 5000, [HE]: 5000, [DI]: 5000 }, 'RCL8: no upgrade boost, the quad boosts (and dismantle) still');
+    assert.deepEqual(plain(xb.needs(room(g, 'W6N9', { level: 8, storage: { [TO]: 1200, [MO]: 4500, [HE]: 5000, [RA]: 5000, [DI]: 5000 } }))), { [TO]: 3800, [MO]: 500 }, 'only the short ones');
+    assert.equal(xb.needs(room(g, 'W3N9', { storage: Object.assign({ [UP]: 5000 }, QUAD_FULL), terminal: { [RA]: 5000 } })), null, 'stocked');
     assert.equal(xb.needs(room(g, 'W4N9', { labs: 0 })), null, 'no lab built');
     assert.equal(xb.needs(room(g, 'W5N9'), true), null, 'armed players in it, or camped');
     assert.equal(xb.needs(undefined), null, 'out of sight');
@@ -426,4 +430,24 @@ test('a ranged load goes into the ranged lab whatever tier is best on hand once 
     r.terminal.store[KHO2] = 0;   // picked up: the room's best tier reads XKHO2 now
     boost.loadLab(creep);
     assert.deepEqual(plain(calls.pop()), ['transfer', 'E28N31lab0', KHO2]);
+});
+
+test('a trip carries tough first, then ranged, move and heal; XGH2O keeps half when it is short too', () => {
+    const { g, xb } = setup({ shard: 'shard2' });
+    const home = room(g, 'E1N1', { level: 8, storage: { [UP]: 9000, [RA]: 9000, [TO]: 9000, [MO]: 9000, [HE]: 9000 } });
+    // 25 pairs: 1,250.
+    assert.deepEqual(plain(xb.loadFor(home, { [TO]: 3800, [MO]: 500, [HE]: 200 }, 5600)), { [TO]: 1250 }, 'tough first');
+    assert.deepEqual(plain(xb.loadFor(home, { [TO]: 800, [MO]: 500, [HE]: 200 }, 5600)), { [TO]: 800, [MO]: 450 }, 'then move');
+    assert.deepEqual(plain(xb.loadFor(home, { [TO]: 300, [RA]: 300, [MO]: 300, [HE]: 300 }, 5600)), { [TO]: 300, [RA]: 300, [MO]: 300, [HE]: 300 });
+    assert.deepEqual(plain(xb.loadFor(home, { [UP]: 4000, [TO]: 5000, [HE]: 5000 }, 5600)), { [UP]: 625, [TO]: 625 }, 'half for the upgrade boost');
+    // The sponsor short of tough: what it has, then the next in line.
+    home.storage.store[TO] = 400;
+    assert.deepEqual(plain(xb.loadFor(home, { [TO]: 3800, [MO]: 3000 }, 5600)), { [TO]: 400, [MO]: 850 });
+});
+
+test('a creep carrying any of the boosts over the portal is taken for a boost hauler', () => {
+    const { g, xb } = setup();
+    for (const res of [UP, TO, RA, MO, HE, DI]) assert.ok(xb.BOOSTS().includes(res), res);
+    assert.deepEqual(plain(xb.ATTACK_BOOSTS()), [TO, RA, MO, HE, DI], 'dismantle last');
+    void g;
 });

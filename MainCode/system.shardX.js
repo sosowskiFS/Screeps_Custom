@@ -302,7 +302,7 @@ function inferMemory(creep, remote) {
     if (creep.getActiveBodyparts(WORK) && target) return { priority: 'helper', destination: target.r, homeRoom: home, xTarget: 1, previousPriority: 'helper' };
     // Carrying boosts: a boost hauler (creep.xBoostHauler), not a scout to wander off with them.
     const xBoost = require('system.xBoost');
-    if (target && creep.store && (creep.store[xBoost.UPGRADE()] > 0 || creep.store[xBoost.RANGED()] > 0)) {
+    if (target && creep.store && xBoost.BOOSTS().some(res => creep.store[res] > 0)) {
         return { priority: 'xBoostHauler', destination: target.r, homeRoom: home, xTarget: 1, loaded: 1 };
     }
     return { priority: 'xScout' };

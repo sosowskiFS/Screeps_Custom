@@ -753,8 +753,11 @@ function handleBoosting(creep, intel) {
         return false;
     }
     const unboosted = creep.body.filter(part => part.type == RANGED_ATTACK && !part.boost).length;
-    if (!unboosted) {
+    // Only fresh from the spawn (BOOST_FRESH_TICKS into its life): a boost costs the same whatever life is
+    // left, and an older defender sent back to the lab used it for a fraction of that, some about to die.
+    if (!unboosted || !freshForBoost(creep)) {
         delete creep.memory.boostParts;
+        if (unboosted) creep.memory.needBoosts = false;
         return false;
     }
     if (creep.memory.boostParts === undefined || Game.time % 10 == 0) {
@@ -788,6 +791,15 @@ function handleBoosting(creep, intel) {
     }
     if (lab.boostCreep(creep, can(lab)) === OK) creep.memory.boostParts = 0;
     return true;
+}
+
+// Fresh enough to boost: in its first BOOST_FRESH_TICKS ticks (the walk to the lab and a wait for the lab
+// worker to load it). Still spawning (no ticksToLive yet) counts as fresh.
+const BOOST_FRESH_TICKS = 200;
+function freshForBoost(creep) {
+    if (typeof creep.ticksToLive !== 'number') return true;
+    const life = typeof CREEP_LIFE_TIME === 'number' ? CREEP_LIFE_TIME : 1500;
+    return creep.ticksToLive >= life - BOOST_FRESH_TICKS;
 }
 
 // A defender spawned with 1 MOVE per 4 parts (spawn.BuildCreeps5.buildOptimalDefender, only with
@@ -848,6 +860,8 @@ creep_combat.skirmish = skirmish;
 creep_combat.notePostProgress = notePostProgress;
 creep_combat.POST_STUCK = POST_STUCK;
 creep_combat.handleBoosting = handleBoosting;
+creep_combat.freshForBoost = freshForBoost;
+creep_combat.BOOST_FRESH_TICKS = BOOST_FRESH_TICKS;
 creep_combat.exposedTicks = exposedTicks;
 creep_combat.postRisk = postRisk;
 

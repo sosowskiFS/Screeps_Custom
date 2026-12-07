@@ -61,6 +61,7 @@ const MIN_TOWERS_LEFT = 2;
 
 const MOVABLE = ['container', 'extension', 'observer', 'link', 'lab', 'tower', 'spawn', 'factory', 'powerSpawn', 'terminal'];
 const EXPENDABLE = new Set(['extension', 'link', 'observer', 'lab', 'container']);
+const MINER_FLAGS = ['storageMiner', 'upgradeMiner'];
 const EVACUATE = new Set(['terminal', 'factory', 'lab']);
 const IMPORTANT = new Set(['spawn', 'tower', 'terminal', 'factory', 'powerSpawn']);
 const PASSABLE = new Set(['road', 'rampart']);
@@ -97,8 +98,15 @@ function chooseStep(s) {
         if (!PASSABLE.has(b.kind)) solid.set(b.tile, b.kind);
         counts[b.kind] = (counts[b.kind] || 0) + 1;
     }
+    // The miners' work tiles (storageMiner, upgradeMiner flags) are where a miner stands, and before its
+    // link (RCL5) it harvests into a container under it: a container there is not in the way. Taken
+    // down, the harvester put it back and it went again, energy left on the floor each time
+    // (shardSeason E18S22 at RCL4, the upgrade miner's tile). Its link up, system.rooms
+    // (clearSourceContainers) removes it.
+    const minerTiles = new Set(MINER_FLAGS.map(name => (s.plan.flags || {})[name]).filter(t => t !== undefined));
+    const pathTiles = new Set([].concat(s.plan.paths || [], s.plan.lane || []));
     const misplaced = s.built.filter(b => MOVABLE.includes(b.kind) && planned.get(b.tile) !== b.kind &&
-        (b.kind !== 'container' || planned.has(b.tile) || mustBeClear.has(b.tile)));
+        (b.kind !== 'container' || planned.has(b.tile) || (mustBeClear.has(b.tile) && (!minerTiles.has(b.tile) || pathTiles.has(b.tile)))));
     s.misplaced = misplaced.length;
     if (!misplaced.length || s.hostiles || s.globalSites >= SITE_HEADROOM) return null;
 

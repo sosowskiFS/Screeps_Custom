@@ -58,7 +58,9 @@ function trackIdle(creep) {
         if (creep.memory.idle !== undefined) delete creep.memory.idle;
         return;
     }
-    const idle = room.energyAvailable >= room.energyCapacityAvailable && creep.store.getUsedCapacity(RESOURCE_ENERGY) > 0 ? 1 : 0;
+    // Hauling to the controller container (creep.workV2.haulToUpgrade) is work.
+    const hauling = typeof creep.memory.upHaul === 'number' && Game.time - creep.memory.upHaul <= 1;
+    const idle = !hauling && room.energyAvailable >= room.energyCapacityAvailable && creep.store.getUsedCapacity(RESOURCE_ENERGY) > 0 ? 1 : 0;
     const prev = typeof creep.memory.idle === 'number' ? creep.memory.idle : 1;
     creep.memory.idle = Math.round((prev + (idle - prev) * IDLE_ALPHA) * 1000) / 1000;
 }
@@ -73,7 +75,31 @@ function recycle(creep) {
     return true;
 }
 
+// A load on its way to the upgrader link is delivered before the distributor turns back to refill
+// the spawns and extensions. The link run only happens with them full, and the choice was made
+// again every tick: in E18S22 (RCL6) a spawn started as it neared the link, and it turned round
+// with the load, again and again, and the link never got it. Only a room under attack, a full or
+// missing link, or an empty creep ends the trip early. Returns true when it acted this tick.
+function upLinkTrip(creep) {
+    const id = creep.memory.upLink;
+    if (!id) return false;
+    const link = Game.getObjectById(id);
+    if (!link || (creep.store[RESOURCE_ENERGY] || 0) <= 0 || (Memory.roomsUnderAttack || []).indexOf(creep.room.name) !== -1 ||
+        link.store.getFreeCapacity(RESOURCE_ENERGY) <= 0) {
+        delete creep.memory.upLink;
+        return false;
+    }
+    const result = creep.transfer(link, RESOURCE_ENERGY);
+    if (result === ERR_NOT_IN_RANGE) {
+        creep.travelTo(link);
+        return true;
+    }
+    delete creep.memory.upLink;
+    return result === OK;
+}
+
 module.exports = {
+    upLinkTrip,
     servicePowerSpawn,
     trackIdle,
     recycle,
@@ -133,6 +159,7 @@ module.exports = {
                 return;
             }
             creep.memory.structureTarget = undefined;
+            delete creep.memory.upLink;
             //Get from storage
             //Look for dropped energy to use
             let locatedTarget = false;
@@ -201,6 +228,8 @@ module.exports = {
                     }
                 }
             }
+        } else if (upLinkTrip(creep)) {
+            // finishing the run to the upgrader link
         } else if (creep.room.energyAvailable < creep.room.energyCapacityAvailable) {
             if (creep.memory.previousPriority == 'labWorker' && !creep.memory.hasDistributed) {
                 creep.memory.hasDistributed = true;
@@ -267,7 +296,7 @@ module.exports = {
                 creep.memory.hasDistributed = true;
             }
             var upLink = require('system.links').upgradeLink(creep.room);
-            transferEnergy(creep, upLink);
+            if (transferEnergy(creep, upLink)) creep.memory.upLink = upLink.id;   // committed: upLinkTrip
         } else if (_.sum(creep.carry) < creep.carryCapacity && !creep.memory.recycle) {
             if (creep.memory.previousPriority == 'labWorker' && !creep.memory.hasDistributed) {
                 creep.memory.hasDistributed = true;

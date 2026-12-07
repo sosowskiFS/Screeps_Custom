@@ -43,6 +43,11 @@ function handleRoomOperations(thisRoom) {
     const hopRoom = Game.time % 20 !== 0 && Memory.observerList[roomName] && Memory.observerList[roomName].length > 0 &&
         require('defense.hopper').observeRequest(roomName);
     if (hopRoom) operateObserver(roomName, hopRoom);
+    // An attack order's target (system.attackQuads): every INTEL_EVERY ticks, every tick while its squad
+    // waits next door. Not on the sweep's tick.
+    const attackRoom = !hopRoom && Game.time % 20 !== 0 && Memory.observerList[roomName] && Memory.observerList[roomName].length > 0 &&
+        require('system.attackQuads').observeRequest(roomName);
+    if (attackRoom) operateObserver(roomName, attackRoom);
 
     // Operate observers every 20 ticks
     if (Game.time % 20 === 0 && observationPointer && Memory.observerList[roomName] && Memory.observerList[roomName].length > 0) {

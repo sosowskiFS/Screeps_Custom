@@ -128,3 +128,33 @@ test('a defender boosts from a lab holding KO when that is the ranged boost ther
     assert.equal(combat.handleBoosting(creep, {}), true);
     assert.deepEqual(boosts, [5], '150 KO: five parts, not none for want of the full ten');
 });
+
+// Defenders well into their lives walked back to the lab for the ranged boost, some about to die: the
+// boost costs the same and was used for a fraction of a life. Only fresh ones boost now.
+test('only a defender fresh from the spawn goes for the ranged boost; an older one fights as it is', () => {
+    const s = setup();
+    const { g } = s;
+    g.LAB_BOOST_MINERAL = 30; g.LAB_BOOST_ENERGY = 20; g.CREEP_LIFE_TIME = 1500;
+    const room = g.Game.rooms.W1N9;
+    room.controller.level = 7;
+    const boosts = [];
+    const lab = { id: 'x', structureType: g.STRUCTURE_LAB, mineralType: g.RESOURCE_CATALYZED_KEANIUM_ALKALIDE, mineralAmount: 3000, energy: 2000, store: store({ [g.RESOURCE_CATALYZED_KEANIUM_ALKALIDE]: 3000 }),
+        boostCreep: (c, n) => { boosts.push([c.name, n]); return g.OK; } };
+    room.find = type => (type === g.FIND_MY_STRUCTURES ? [lab] : []);
+    s.h.load('defense.staffing').boostShortfall = () => 20;
+    const combat = s.h.load('creep.combat');
+    const defender = (name, ticksToLive) => ({ name, room, ticksToLive, memory: { priority: 'defender', boostParts: 5 },
+        body: Array.from({ length: 10 }, () => ({ type: g.RANGED_ATTACK })), pos: { isNearTo: () => true }, travelTo() {} });
+
+    const old = defender('old', 1500 - combat.BOOST_FRESH_TICKS - 1);
+    assert.equal(combat.handleBoosting(old, {}), false, 'past its first ticks: no trip to the lab');
+    assert.equal(old.memory.needBoosts, false);
+    assert.equal(old.memory.boostParts, undefined, 'claims no parts of the shortfall');
+    const dying = defender('dying', 80);
+    assert.equal(combat.handleBoosting(dying, {}), false, 'about to die: certainly not');
+
+    g.Game.time++;
+    assert.equal(combat.handleBoosting(defender('fresh', 1450), {}), true);
+    assert.equal(combat.handleBoosting(defender('spawning', undefined), {}), true, 'still spawning counts as fresh');
+    assert.deepEqual(boosts.map(b => b[0]), ['fresh', 'spawning']);
+});

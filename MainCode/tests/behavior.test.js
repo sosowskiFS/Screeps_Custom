@@ -24,7 +24,7 @@ test('all role aliases match legacy dispatch across bucket, war, RCL, HEAL and s
     }
     const before = setup(true), after = setup(false);
     // Roles added after the legacy dispatcher have nothing to compare against.
-    const NEW_ROLES = new Set(['retireHauler', 'xScout', 'xBait', 'xNuisance', 'supportHauler', 'claimHunter', 'roomGuard', 'xBoostHauler', 'linkRaider']);
+    const NEW_ROLES = new Set(['retireHauler', 'xScout', 'xBait', 'xNuisance', 'supportHauler', 'claimHunter', 'roomGuard', 'xBoostHauler', 'linkRaider', 'attackQuad', 'attackCamper', 'attackDeclaimer']);
     const roleNames = Object.keys(after.load('creep.registry').roles).filter(r => !NEW_ROLES.has(r)).concat(['mule', 'builder', 'harvester', 'distributor', 'mineralMiner', 'unknown', undefined]);
     let scenarios = 0;
     // Low-bucket odd-tick throttling was replaced by the CPU governor (tests/governor.test.js);
@@ -335,4 +335,41 @@ test('a lab worker on loan goes back to its labs once the spawns and extensions 
     creep.store = { energy: 0 }; creep.carry = { energy: 0 };
     d.run(creep);
     assert.equal(creep.memory.priority, 'labWorker', 'empty: back to the labs');
+});
+
+test('a distributor on its way to the upgrader link delivers before turning back to refill (E18S22 RCL6)', () => {
+    const h = harness(), g = h.context, calls = [];
+    h.load('runtime.memory').ensureInitialized();
+    g.RESOURCE_ENERGY = 'energy';
+    const pos = { x: 25, y: 25, roomName: 'A', lookFor: () => [], findInRange: () => [], getRangeTo: () => 2, inRangeTo: () => true, isNearTo: () => false };
+    const storage = { id: 'storage', store: { energy: 100000, getFreeCapacity: () => 100000 }, pos };
+    const link = { id: 'upLink', store: { energy: 0, getFreeCapacity: () => 800 }, pos };
+    const room = { name: 'A', storage, controller: { level: 6, my: true }, energyAvailable: 2300, energyCapacityAvailable: 2300, find: () => [] };
+    g.Game.rooms.A = room;
+    g.Game.getObjectById = id => (id === 'upLink' ? link : null);
+    h.load('system.links').upgradeLink = () => link;
+    h.load('base.migrate').evacuationEnergy = () => null;
+    let linkResult = g.ERR_NOT_IN_RANGE;
+    const creep = { name: 'd', room, pos, ticksToLive: 1000, body: [], memory: { priority: 'distributor', deathWarn: 50 },
+        store: { energy: 500, getUsedCapacity: () => 500 }, carry: { energy: 500 }, carryCapacity: 500 };
+    creep.transfer = (t, r) => { calls.push(['transfer', t.id]); return t === link ? linkResult : g.ERR_NOT_IN_RANGE; };
+    creep.travelTo = t => { calls.push(['travelTo', t.id]); return g.OK; };
+    for (const m of ['withdraw', 'say', 'move']) creep[m] = () => g.ERR_NOT_IN_RANGE;
+    const d = h.load('creep.distributor');
+    d.run(creep);
+    assert.equal(creep.memory.upLink, 'upLink', 'spawns and extensions full: off to the upgrader link');
+    room.energyAvailable = 1500;   // a spawn starts as it nears the link
+    calls.length = 0;
+    d.run(creep);
+    assert.deepEqual(plain(calls), [['transfer', 'upLink'], ['travelTo', 'upLink']], 'keeps going to the link');
+    linkResult = g.OK;
+    calls.length = 0;
+    d.run(creep);
+    assert.deepEqual(plain(calls), [['transfer', 'upLink']], 'delivered');
+    assert.equal(creep.memory.upLink, undefined, 'trip over: the refill comes next');
+    // Under attack the trip is dropped at once.
+    creep.memory.upLink = 'upLink';
+    g.Memory.roomsUnderAttack = ['A'];
+    assert.equal(d.upLinkTrip(creep), false);
+    assert.equal(creep.memory.upLink, undefined);
 });

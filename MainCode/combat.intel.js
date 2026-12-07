@@ -10,7 +10,7 @@ const COMBAT_ROLES = new Set([
     'highwayPatrol', 'highwayPatrolNearDeath', 'defender', 'roomGuard', 'claimHunter',
     'assattacker', 'assattackerNearDeath', 'assranger', 'assrangerNearDeath', 'asshealer', 'asshealerNearDeath',
     'powerAttack', 'powerAttackNearDeath', 'powerHeal', 'powerHealNearDeath',
-    'harasser', 'harasserNearDeath', 'linkRaider',
+    'harasser', 'harasserNearDeath', 'linkRaider', 'attackQuad', 'attackCamper',
 ]);
 // One side must be this much faster at killing the other to call the fight won/lost.
 const DECISIVE = 1.3;

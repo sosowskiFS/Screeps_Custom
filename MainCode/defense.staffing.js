@@ -106,7 +106,12 @@ function beatHealing(target, intel) {
 // stood: the cap of 8 (44,800 energy at RCL7, about all a shardX room's storage held) against a quad
 // parked by a corner that one rampart reaches, while the repairers waited for them to spawn.
 // Harabi with his speech trusted (combat.harabi): the whole force works his committed squad, and what
-// moves it is a burst of BURST_MIN on one member, not out-healing it, so that is the need.
+// moves it is what sticks past its healing on one member: a push under his retreat line within a few ticks,
+// or a BURST_MIN burst (moveNeed; a hit it heals the same tick moves nothing), so that is the need. Sized for
+// the burst alone, every corner one rampart reaches was out of reach, so shardX E28N31 held and boosted
+// nothing while his quad wore 14,29 down from one of them.
+// In hold, the defenders that reach where it stands are still boosted if that beats it there: pushed off
+// its spot it has to go elsewhere, and the posts by that spot keep it from coming straight back.
 // No closed ring (young rooms), or an enemy inside it: the old rule, every defender on the easiest target.
 const REGION = 10;
 const HOLD_DEFENDERS = 2;
@@ -158,14 +163,14 @@ function buildSpots(room) {
 }
 
 // Enemy groups: threats off the exit tiles within GROUP_LINK of one another. Against Harabi with his speech
-// trusted, his committed squad alone (the whole force goes there), its need a BURST_MIN burst.
+// trusted, his committed squad alone (the whole force goes there), its need what moves it (moveNeed) past its healing.
 function groupsOf(room, intel) {
     const harabi = require('combat.harabi');
     const o = harabi.observe(room);
     if (o && o.trusted) {
         const squad = harabi.commitSquad(room, o);
         const members = squad ? squad.members.filter(t => !combatIntel.onExit(t.pos)) : [];
-        if (members.length) return [{ members, burst: harabi.BURST_MIN }];
+        if (members.length) return [{ members, move: harabi.moveNeed }];
     }
     const threats = (intel.threats || []).filter(t => !combatIntel.onExit(t.pos));
     const root = threats.map((_, i) => i);
@@ -187,7 +192,7 @@ function groupsOf(room, intel) {
 function groupPlan(group, intel, table, towers, each, gain, stock) {
     let target = null, need = Infinity;
     for (const m of group.members) {
-        const n = group.burst ? rawNeeded(m, group.burst) : beatHealing(m, intel);
+        const n = group.move ? rawNeeded(m, group.move(m) + combatIntel.supportHealing(m, intel)) : beatHealing(m, intel);
         if (n < need) { need = n; target = m; }
     }
     if (!target) return { mode: 'deny', defenders: 0, parts: 0 };
@@ -216,7 +221,13 @@ function groupPlan(group, intel, table, towers, each, gain, stock) {
     let here = null;
     for (const s of region) if (!here || rangeBetween(s, target.pos) < rangeBetween(here, target.pos)) here = s;
     const now = here ? Math.max(0, need - towersOn(towers, here)) : Infinity;
-    const k = here && now <= Math.min(here.posts, HOLD_MAX) * each ? Math.ceil(now / each) : 0;
+    const cap = here ? Math.min(here.posts, HOLD_MAX) : 0;
+    const k = here && now <= cap * each ? Math.ceil(now / each) : 0;
+    // Boosted, the posts there beat it where it stands: those defenders, and the boosted parts it takes.
+    if (here && cap && gain > 0 && now > cap * each) {
+        const extra = Math.ceil((now - cap * each) / gain);
+        if (extra <= cap * perPart && extra <= stock) return { mode, defenders: Math.max(HOLD_DEFENDERS, cap), parts: extra };
+    }
     return { mode, defenders: Math.max(HOLD_DEFENDERS, Math.min(HOLD_MAX, k)), parts: 0 };
 }
 

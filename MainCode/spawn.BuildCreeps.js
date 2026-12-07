@@ -734,11 +734,12 @@ function getMinerConfig(energyCap, numRoomCreeps, numHarvesters) {
 }
 
 function getDistributorConfig(energyCap, numRoomCreeps, numHarvesters) {
-    // CARRY/MOVE 1:1: full speed loaded on unpaved ground. Sized to the energy on hand, up to 8 pairs
-    // (400 per trip); it used to stay at 150 carried (5 parts) whatever the room could afford, so
-    // an RCL3-4 room needed 6-9 slow trips per refill.
+    // CARRY/MOVE 1:1: full speed loaded on unpaved ground. Sized to the energy on hand, up to 16 pairs
+    // (800 per trip); it used to stay at 150 carried (5 parts) whatever the room could afford, so
+    // an RCL3-4 room needed 6-9 slow trips per refill. Past 8 pairs for the controller container
+    // it tops up in its downtime (creep.workV2.haulToUpgrade).
     if (energyCap < 200) return [CARRY, MOVE];
-    const pairs = Math.min(8, Math.floor(energyCap / 100));
+    const pairs = Math.min(16, Math.floor(energyCap / 100));
     return Array(pairs).fill(CARRY).concat(Array(pairs).fill(MOVE));
 }
 

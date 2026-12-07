@@ -13,6 +13,8 @@
 //    before giving up: long winding paths no longer end in a partial path walked back and forth
 //  - stuck behind one of our own creeps that is not moving and not parked at a work spot: swap
 //    places with it (head-on deadlocks in 1-wide corridors)
+//  - distributors never plan a path out of their room to a target inside it (ROOM_BOUND)
+//  - creeps repairing or building in place answer a stuck creep asking for their tile (giveWay)
 //  - a repath around creeps that cannot reach the target is discarded: the creep waits and
 //    pushes instead of walking away from its goal and back again
 //  - a forced replan (options.repath) keeps the stuck count, so creeps replanned every tick
@@ -46,6 +48,14 @@ class Traveler {
                 return ERR_BUSY;
             }
             destination = this.normalizePos(destination);
+            // Base-bound roles (ROOM_BOUND) never plan out of the room for a target in it. Without a room
+            // limit a stuck replan (creeps as obstacles) or a route round hostiles could go out one exit and
+            // back in another: shardX E28N31 under attack, a distributor briefly blocked headed out the north
+            // exit to come back in from the west.
+            if (!doFlee && options.maxRooms === undefined && creep.memory && ROOM_BOUND.has(creep.memory.priority) &&
+                creep.pos && destination.roomName === creep.pos.roomName) {
+                options.maxRooms = 1;
+            }
             // manage case where creep is nearby destination
             let rangeToDestination = creep.pos.getRangeTo(destination);
             // Waiting near a spot (range > 1, e.g. idle by the spawn), just swapped out of someone's way
@@ -260,6 +270,10 @@ class Traveler {
             const blocker = next.lookFor(LOOK_CREEPS)[0];
             if (!blocker || !blocker.my || blocker.spawning || blocker.fatigue > 0 || Traveler.movedThisTick(blocker)) return false;
             const memory = blocker.memory || {};
+            // An attack quad member moves only with its squad (creep.attackQuad): a swap breaks the 2x2. At home
+            // (boosting, waiting for the rest) it is swapped like anyone: never swapped, members waiting there for
+            // their boosts jammed E19N44's base.
+            if (memory.attackSquad && blocker.room && blocker.room.name !== memory.homeRoom) return false;
             // A worker of a parked role still on its way to its tile (atSpot false) can be swapped: a
             // miner short of its tile blocked the only way to it (E29N43's storage corridor).
             // Likewise one walking to its flag (ignoreTravel set on the way, atSpot only on arrival).
@@ -279,6 +293,39 @@ class Traveler {
             if (blocker.move(blocker.pos.getDirectionTo(creep.pos)) !== OK) return false;
             Traveler._pushed[blocker.name] = Game.time;
             return true;
+        }
+        /**
+         * a creep working in place (repairing, building) answers one of ours beside it that asks for its
+         * tile (a stuck creep says the tile it is stepping onto, "x;y"): it steps onto the asker's tile while
+         * the asker steps onto its own, a swap. fits(x, y): the asker's tile is still within reach of its
+         * work. A fellow worker (WORK_PEERS) is answered only then: two workers in a line to one job used to
+         * trade places with the one behind always out of range. Never onto a tile in an armed hostile's
+         * reach. shardX E23N31: builders and repairers on the new ramparts stood in the base's roads and the
+         * traffic asking them to move waited (builders never answered, repairers only every 5th tick).
+         * Returns true when it is moving.
+         */
+    static giveWay(creep, fits = () => true) {
+            if (!creep || !creep.pos || typeof creep.pos.findInRange !== 'function' || creep.fatigue > 0 ||
+                creep.spawning || Traveler.movedThisTick(creep)) return false;
+            const asksHere = other => {
+                if (!other || other.id === creep.id || typeof other.saying !== 'string') return false;
+                const m = /^(\d+);(\d+)$/.exec(other.saying);
+                return !!m && +m[1] === creep.pos.x && +m[2] === creep.pos.y;
+            };
+            let askers = creep.pos.findInRange(FIND_MY_CREEPS, 1, { filter: asksHere }) || [];
+            if (typeof FIND_MY_POWER_CREEPS !== 'undefined') {
+                askers = askers.concat(creep.pos.findInRange(FIND_MY_POWER_CREEPS, 1, { filter: asksHere }) || []);
+            }
+            for (const asker of askers) {
+                const priority = asker.memory && asker.memory.priority;
+                if (WORK_PEERS.has(priority) && !fits(asker.pos.x, asker.pos.y)) continue;
+                if (require('combat.tactics').unsafeFor(creep, asker.pos.x, asker.pos.y)) continue;
+                if (creep.move(creep.pos.getDirectionTo(asker.pos)) !== OK) continue;
+                Traveler.markMoved(creep);
+                if (typeof creep.say === 'function') creep.say("💦", true);
+                return true;
+            }
+            return false;
         }
     static wasPushed(creep) {
             const at = Traveler._pushed[creep.name];
@@ -936,7 +983,11 @@ Traveler._moved = Object.create(null);
 // Creeps working from a fixed tile: never pushed out of the way.
 const PARKED_ROLES = new Set(['supplier', 'supplierNearDeath', 'miner', 'minerNearDeath', 'mineralMiner',
     'mineralMinerNearDeath', 'farMiner', 'farMinerNearDeath']);
-const FIGHTERS = new Set(['defender', 'roomGuard', 'guardQuad', 'ranger', 'farGuard', 'PowerGuard']);   // pushBlocker: no danger check
+// travelTo: roles that work only inside their room; a trip to a target in their room never leaves it.
+const ROOM_BOUND = new Set(['distributor', 'distributorNearDeath']);
+const FIGHTERS = new Set(['defender', 'roomGuard', 'guardQuad', 'ranger', 'farGuard', 'PowerGuard', 'attackQuad', 'attackCamper']);   // pushBlocker: no danger check
+// giveWay: workers that want the same work tiles; one gives way to another only when it stays in reach.
+const WORK_PEERS = new Set(['builder', 'builderNearDeath', 'upgrader', 'upgraderNearDeath', 'repair', 'repairNearDeath', 'helper']);
 Traveler._structureMatrixCache = {};
 Traveler._edges = {};               // heap: room -> non-wall edge tiles (terrain never changes)
 Traveler._creepMatrixCache = {};

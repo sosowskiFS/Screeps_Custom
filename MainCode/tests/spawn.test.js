@@ -179,3 +179,14 @@ test('repairers come right after the defenders while a player attacks the walls,
     room.controller.safeMode = 500;
     assert.equal(spawns.wallRepairDue(room, false), false, 'safe mode');
 });
+
+test('repairer size under attack counts the energy other rooms could send', () => {
+    const { room, spawns } = setup();
+    room.energyCapacityAvailable = 5600;
+    room.storage = { store: { energy: 90000 } };
+    assert.equal(spawns.repairWork(room), 4, 'its own 90k: the small body');
+    assert.equal(spawns.repairWork(room, 250000), 9, '340k with the aid');
+    assert.equal(spawns.repairWork(room, 400000), 16, '490k with the aid: the full body');
+    room.energyCapacityAvailable = 1300;
+    assert.equal(spawns.repairWork(room, 400000), 4, 'never more than the room can spawn');
+});

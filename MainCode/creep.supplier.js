@@ -1,7 +1,8 @@
 // Tower supplier: stands on the room's Supply tile (centre of the core) and keeps the towers
 // filled from the storage, then the spawn(s) beside the tile: two intents a refill, where a
 // distributor walks there and back (a move intent a step, and its pathing) for each 300 a spawn takes. Without a usable Supply tile (no flag, or base migration has not
-// cleared it yet) it does the same job on foot, so towers never go unfed.
+// cleared it yet) it does the same job on foot, so towers never go unfed. Up to RCL6, not under
+// attack, it also fills the room's other spawns and extensions (fillSinks).
 const BLOCKED_RECHECK = 50;   // ticks between re-checking a Supply tile that had a structure on it
 const SPAWN_RECHECK = 1000;   // ticks between looking again for spawns beside the Supply tile
 
@@ -78,6 +79,49 @@ function lockedOut(creep, flag) {
     return true;
 }
 
+// Rooms up to RCL6 (HELP_MAX_RCL): with the towers fed and the spawns beside its tile full, the
+// supplier fills the other spawns and extensions as well, from the storage (the empty branch), where
+// it used to stand on its tile with nothing to do most of the time. Not under attack: then it keeps
+// to its tile and the towers. Never the controller container (the distributor's).
+const HELP_MAX_RCL = 6;
+function underAttack(room) {
+    return (Memory.roomsUnderAttack || []).indexOf(room.name) !== -1;
+}
+function helps(room) {
+    const c = room.controller;
+    return !!(c && c.my && c.level <= HELP_MAX_RCL && !underAttack(room));
+}
+// The nearest spawn or extension with room for energy, not one another creep is already taking
+// energy to (a distributor's structureTarget). True when it took the tick.
+function fillSinks(creep) {
+    const room = creep.room;
+    if (!helps(room) || room.energyAvailable >= room.energyCapacityAvailable) { delete creep.memory.fillTarget; return false; }
+    const runtimeCache = require('runtime.cache');
+    let target = creep.memory.fillTarget && Game.getObjectById(creep.memory.fillTarget);
+    if (!target || target.store.getFreeCapacity(RESOURCE_ENERGY) <= 0) {
+        const claimed = new Set();
+        for (const c of runtimeCache.find(room, FIND_MY_CREEPS)) {
+            if (c !== creep && c.memory && c.memory.structureTarget) claimed.add(c.memory.structureTarget);
+        }
+        const open = runtimeCache.find(room, FIND_MY_STRUCTURES).filter(st =>
+            (st.structureType === STRUCTURE_EXTENSION || st.structureType === STRUCTURE_SPAWN) &&
+            st.store.getFreeCapacity(RESOURCE_ENERGY) > 0 && !claimed.has(st.id));
+        target = open.length ? creep.pos.findClosestByRange(open) : null;
+    }
+    if (!target) { delete creep.memory.fillTarget; return false; }
+    creep.memory.fillTarget = target.id;
+    const result = creep.transfer(target, RESOURCE_ENERGY);
+    if (result === ERR_NOT_IN_RANGE) creep.travelTo(target, { range: 1, maxRooms: 1 });
+    else delete creep.memory.fillTarget;   // done (or refused): the next one next tick
+    return true;
+}
+// Off its tile with nothing to do: back to it (storage and the core towers in reach without a step).
+function backToSpot(creep, flag, spot) {
+    if (!flag || creep.memory.spot !== spot || (creep.pos.x === flag.pos.x && creep.pos.y === flag.pos.y)) return;
+    if (Game.time < (creep.memory.spotBlockedUntil || 0) || !standable(flag.pos)) return;
+    creep.travelTo(flag);
+}
+
 var creep_supplier = {
 
     /** @param {Creep} creep **/
@@ -140,8 +184,15 @@ var creep_supplier = {
                 }
             }
         } else if (!(Memory.towerNeedEnergy[creep.room.name] && Memory.towerNeedEnergy[creep.room.name].length)) {
+            // Under attack: towers only, waiting on its tile.
+            if (underAttack(creep.room)) {
+                delete creep.memory.fillTarget;
+                backToSpot(creep, flag, spot);
+                return;
+            }
             // Towers fed: the spawn(s) beside the Supply tile (looked up per tile, again every
             // SPAWN_RECHECK ticks for one built since).
+            let fed = false;
             if (creep.memory.atSpot) {
                 if (!creep.memory.spawns || Game.time - (creep.memory.spawnsAt || 0) >= SPAWN_RECHECK) {
                     creep.memory.spawns = creep.room.find(FIND_MY_SPAWNS).filter(sp => creep.pos.isNearTo(sp)).map(sp => sp.id);
@@ -149,9 +200,11 @@ var creep_supplier = {
                 }
                 const hungry = creep.memory.spawns.map(id => Game.getObjectById(id))
                     .find(sp => sp && sp.store.getFreeCapacity(RESOURCE_ENERGY) > 0);
-                if (hungry) creep.transfer(hungry, RESOURCE_ENERGY);
+                if (hungry) { creep.transfer(hungry, RESOURCE_ENERGY); fed = true; }
                 else if (creep.memory.spawns.some(id => !Game.getObjectById(id))) delete creep.memory.spawns;   // one gone
             }
+            // Young rooms: the other spawns and extensions too, then back to its tile.
+            if (!fed && !fillSinks(creep)) backToSpot(creep, flag, spot);
         } else {
             // Those it can reach from where it stands first: stray towers off the core must not walk it
             // past the ones beside it (shard2 E26N32: five towers empty, its supplier out of reach of them).
@@ -174,3 +227,5 @@ module.exports = creep_supplier;
 module.exports.freeSpot = freeSpot;
 module.exports.lockedOut = lockedOut;
 module.exports.enclosure = enclosure;
+module.exports.fillSinks = fillSinks;
+module.exports.HELP_MAX_RCL = HELP_MAX_RCL;

@@ -648,6 +648,9 @@ test('below RCL8 no labs, factory or extractor: unstarted sites go, the extracto
         const { g, room, builder } = s;
         builder.planRoom(room);
         buildCore(g, builder, room, existing);
+        // Its storage stands (a wiped room without one builds that first: storageRebuild).
+        const st = builder.planOf(room.name).structures.storage[0];
+        existing.push({ structureType: g.STRUCTURE_STORAGE, my: true, pos: { x: X(st), y: Y(st), roomName: room.name, lookFor: () => [] } });
         const removed = [];
         const labSite = { structureType: g.STRUCTURE_LAB, progress: 0, pos: { x: 1, y: 1 }, remove: () => removed.push('lab') };
         const startedFactory = { structureType: g.STRUCTURE_FACTORY, progress: 500, pos: { x: 2, y: 1 }, remove: () => removed.push('factory') };
@@ -998,7 +1001,7 @@ test('a room wiped at its level puts its core back before its ring: no ring site
     assert.ok(removed.length > 0, 'the unstarted ring site goes');
     const ringSite = ([x, y, type]) => ringAll.has(x * 50 + y) && (type === g.STRUCTURE_RAMPART || type === g.STRUCTURE_ROAD);
     assert.ok(!sites.some(ringSite), 'no ring ramparts or roads (the controller walls stay): ' + sites.filter(ringSite));
-    assert.ok(sites.some(([, , type]) => type === g.STRUCTURE_TOWER), 'the towers come first');
+    assert.ok(sites.some(([, , type]) => type === g.STRUCTURE_STORAGE), 'a spawn and a tower stand: the storage comes next');
     assert.equal(builder.onRing(room, ring.r[0]), false, 'ring ramparts are not repaired to its cap meanwhile');
 
     // Everything the level below had stands again: the ring comes back.
@@ -1010,6 +1013,55 @@ test('a room wiped at its level puts its core back before its ring: no ring site
     room.find = find;
     builder.buildRoom(room);
     assert.ok(sites.some(([x, y, type]) => type === g.STRUCTURE_RAMPART && ring.r.includes(x * 50 + y)), 'ring sites');
+});
+
+// shardX E27N39, rebuilding at RCL7: its storage went up last, after every tower and extension.
+test('a wiped room rebuilds a spawn, one tower, then its storage before the other towers and extensions', () => {
+    const existing = [];
+    const { g, room, sites, builder } = builderRoom(7, existing);
+    builder.planRoom(room);
+    const plan = builder.planOf(room.name);
+    const at = (kind, i) => ({ x: X(plan.structures[kind][i]), y: Y(plan.structures[kind][i]), roomName: room.name, lookFor: () => [] });
+    const stand = (kind, type, i = 0) => existing.push({ id: kind + i, structureType: type, my: true, hits: 1000, pos: at(kind, i) });
+    const types = list => sites.map(([, , type]) => type).filter(t => list.includes(t));
+    const pass = () => { sites.length = 0; g.Memory.baseBuild = {}; g.Game.time++; builder.buildRoom(room); };
+
+    // Nothing stands: the spawn alone; then a spawn: one tower.
+    pass();
+    assert.deepEqual([...new Set(types([g.STRUCTURE_SPAWN, g.STRUCTURE_TOWER, g.STRUCTURE_STORAGE, g.STRUCTURE_EXTENSION]))], [g.STRUCTURE_SPAWN]);
+    stand('spawn', g.STRUCTURE_SPAWN);
+    pass();
+    assert.ok(types([g.STRUCTURE_TOWER]).length > 0, 'a tower next');
+    assert.equal(types([g.STRUCTURE_STORAGE, g.STRUCTURE_EXTENSION]).length, 0);
+
+    // One tower stands: the storage, before the second tower and the extensions; their unstarted sites go.
+    stand('tower', g.STRUCTURE_TOWER);
+    const removed = [];
+    const old = (type, kind, progress) => ({ structureType: type, progress, pos: at(kind, 1), remove: () => removed.push(type + progress) });
+    const oldSites = [old(g.STRUCTURE_TOWER, 'tower', 0), old(g.STRUCTURE_EXTENSION, 'extension', 0), old(g.STRUCTURE_LINK, 'link', 500)];
+    const find = room.find;
+    room.find = (type, opts) => (type === g.FIND_MY_CONSTRUCTION_SITES ? oldSites : find(type, opts));
+    pass();
+    room.find = find;
+    assert.deepEqual(types([g.STRUCTURE_TOWER, g.STRUCTURE_STORAGE, g.STRUCTURE_EXTENSION, g.STRUCTURE_LINK]), [g.STRUCTURE_STORAGE]);
+    assert.deepEqual(removed.sort(), [g.STRUCTURE_EXTENSION + 0, g.STRUCTURE_TOWER + 0].sort(), 'a started site is finished');
+
+    // The storage stands: the rebuild carries on as usual, towers first.
+    stand('storage', g.STRUCTURE_STORAGE);
+    pass();
+    assert.ok(types([g.STRUCTURE_TOWER]).length > 0, 'the other towers');
+    assert.equal(types([g.STRUCTURE_STORAGE]).length, 0);
+});
+
+// (RCL4, which never had a storage, keeps extensions first: 'build priority: no storage ...'.)
+test('a wiped RCL5 room puts its storage back before its extensions', () => {
+    const existing = [];
+    const { g, room, sites, builder } = builderRoom(5, existing);
+    builder.planRoom(room);
+    buildCore(g, builder, room, existing);
+    builder.buildRoom(room);
+    const types = sites.map(([, , type]) => type);
+    assert.ok(types.includes(g.STRUCTURE_STORAGE) && !types.includes(g.STRUCTURE_EXTENSION), types.join());
 });
 
 test('a ring three-quarters built is finished whatever the storage holds; a new one, or a finished one, is not', () => {

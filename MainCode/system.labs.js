@@ -7,7 +7,9 @@
 // reactions whose inputs are already in their own terminal so less has to be shipped around.
 //
 // Boosts are made in PRIORITY order: ranged, move, heal, tough, dismantle, repair, attack, upgrade, then
-// ghodium; the upgrade boost only once every boost ahead of it is stocked.
+// ghodium; the upgrade boost only once every boost ahead of it is stocked. The first four, the quads' boosts,
+// go scarcest first among themselves (QUAD: in quads' worth of a running attack order's body), and a room
+// on one of them moves to a much scarcer one after MIN_RUN (leaveLine), without flip-flopping on ties.
 //
 // Every target met (or rooms left over once the shortages are covered): profit mode (profitList). Rooms
 // make what pays most per tick on this shard's market: its price less its inputs' (median of the
@@ -70,6 +72,66 @@ const PRIORITY = [
     RESOURCE_CATALYZED_UTRIUM_ACID,        // attack
     RESOURCE_CATALYZED_GHODIUM_ACID,       // upgrade
 ];
+// The quads' boosts (attack and guard quads: TOUGH, RANGED_ATTACK, MOVE, HEAL, all T3): made scarcest first
+// among themselves, not in PRIORITY order with each made until stocked. An attack drains them unevenly: on
+// shardX (2026-12-06) E17N43's quads had taken the tough boost down to 5,300 (under 3 quads' worth) while
+// E19N44 made heal (56,000 in stock) for its full run, ranged still ahead of tough in line.
+// Supply is counted in units: a quad's worth for the running attack orders' bodies (each part 30 compound,
+// 4 members), else a tenth of the target. A line (the boost and every reaction only its recipe tree has)
+// in production counts QUAD_STICKY units scarcer, so ties don't flip; a room leaves its line only for one
+// QUAD_SWITCH units scarcer, and only after MIN_RUN.
+const QUAD = [RESOURCE_CATALYZED_KEANIUM_ALKALIDE, RESOURCE_CATALYZED_ZYNTHIUM_ALKALIDE,
+    RESOURCE_CATALYZED_LEMERGIUM_ALKALIDE, RESOURCE_CATALYZED_GHODIUM_ALKALIDE];
+const QUAD_STICKY = 1;
+const QUAD_SWITCH = 3;
+// The dismantle boost (XZH2O) joins them while an attack order's quads are dismantlers (combat.defenseProfile).
+const DISMANTLE = () => RESOURCE_CATALYZED_ZYNTHIUM_ACID;
+function quadList() {
+    const orders = Object.values((Memory.attackQuads && Memory.attackQuads.orders) || {});
+    return orders.some(o => o.phase === 'assault' && o.body && o.body.work > 0) ? QUAD.concat(DISMANTLE()) : QUAD;
+}
+function quadUnits(goal) {
+    const per = {};
+    const perPart = typeof LAB_BOOST_MINERAL === 'number' ? LAB_BOOST_MINERAL : 30;
+    for (const o of Object.values((Memory.attackQuads && Memory.attackQuads.orders) || {})) {
+        if (o.phase !== 'assault' || !o.body) continue;
+        const parts = { [RESOURCE_CATALYZED_GHODIUM_ALKALIDE]: o.body.tough, [RESOURCE_CATALYZED_KEANIUM_ALKALIDE]: o.body.ranged,
+            [RESOURCE_CATALYZED_ZYNTHIUM_ALKALIDE]: o.body.move, [RESOURCE_CATALYZED_LEMERGIUM_ALKALIDE]: o.body.heal, [DISMANTLE()]: o.body.work };
+        for (const r in parts) per[r] = Math.max(per[r] || 0, (parts[r] || 0) * 4 * perPart);
+    }
+    const out = {};
+    for (const r of quadList()) out[r] = per[r] > 0 ? per[r] : Math.max(1, (goal[r] || 0) / 10);
+    return out;
+}
+function quadSupply(stock, goal) {
+    const unit = quadUnits(goal), out = {};
+    for (const r in unit) out[r] = (stock[r] || 0) / unit[r];
+    return out;
+}
+// The quad boost whose recipe tree alone holds `product` (the boost itself, or e.g. GO for tough); null for
+// shared ones (OH, the catalyst) and everything else.
+let lines;
+function lineOf(product) {
+    if (!lines) {
+        lines = {};
+        const seen = {};
+        const walk = (p, line, depth) => {
+            if (depth > 6 || (seen[p] && seen[p].has(line))) return;
+            (seen[p] || (seen[p] = new Set())).add(line);
+            const r = recipeOf(p);
+            if (r) { walk(r[0], line, depth + 1); walk(r[1], line, depth + 1); }
+        };
+        for (const q of QUAD.concat(DISMANTLE())) walk(q, q, 0);
+        for (const p in seen) lines[p] = seen[p].size === 1 && recipeOf(p) ? [...seen[p]][0] : null;
+    }
+    return lines[product] || null;
+}
+// Lines a lab room is on now.
+function producing() {
+    const out = new Set();
+    for (const name in Memory.labJobs || {}) { const l = lineOf(Memory.labJobs[name].p); if (l) out.add(l); }
+    return out;
+}
 function rank(res) {
     const i = PRIORITY.indexOf(res);
     return i < 0 ? PRIORITY.length : i;
@@ -206,9 +268,14 @@ function candidates(stock, goal, surplus, avail = stock) {
     const guardNeed = require('system.guardBoosts').empireNeed();
     // Boosts a squad is waiting for, then PRIORITY order; lowest stock (relative to its target) first
     // only among products outside it.
+    // The quads' boosts among themselves: scarcest first (QUAD), the line in production a little ahead.
+    const supply = quadSupply(stock, goal), live = producing();
+    const quadKey = res => supply[res] - (live.has(res) ? QUAD_STICKY : 0);
     const demands = Object.keys(goal)
         .map(res => ({ res, ratio: (stock[res] || 0) / goal[res], urgent: (guardNeed[res] || 0) > (stock[res] || 0), combat: COMBAT.has(res) }))
-        .sort((x, y) => Number(y.urgent) - Number(x.urgent) || rank(x.res) - rank(y.res) || x.ratio - y.ratio);
+        .sort((x, y) => Number(y.urgent) - Number(x.urgent) ||
+            (supply[x.res] !== undefined && supply[y.res] !== undefined ? quadKey(x.res) - quadKey(y.res) : 0) ||
+            rank(x.res) - rank(y.res) || x.ratio - y.ratio);
     const combatShort = demands.some(d => d.combat && d.ratio < 1);
     for (const { res, ratio } of demands) {
         if (ratio < 1 && !(combatShort && AFTER_COMBAT.has(res))) want(res, goal[res], 0);
@@ -344,6 +411,25 @@ function plan() {
     const affords = c => !c.profit || ((virtual[c.a] || 0) >= PROFIT_BATCH && (virtual[c.b] || 0) >= PROFIT_BATCH);
     const setAside = c => { if (c.profit) { virtual[c.a] -= PROFIT_BATCH; virtual[c.b] -= PROFIT_BATCH; } };
 
+    // A room on a quad boost's line, its MIN_RUN done, while another quad boost is QUAD_SWITCH units scarcer
+    // and has a reaction open for this room: it moves over.
+    const supply = quadSupply(stock, goal);
+    const lineIn = product => { const l = lineOf(product); return l && supply[l] !== undefined ? l : null; };
+    const scarcest = room => {
+        let best = null;
+        for (const c of list) {
+            const l = lineIn(c.p);
+            if (!l || !(slots[c.p] > 0) || dryUntil(room.name, c.p) > Game.time) continue;
+            if (best === null || supply[l] < supply[best]) best = l;
+        }
+        return best;
+    };
+    const leaveLine = (room, job) => {
+        const line = lineIn(job.p);
+        if (!line || Game.time - (job.since || 0) < MIN_RUN) return false;
+        const to = scarcest(room);
+        return !!to && to !== line && supply[line] - supply[to] > QUAD_SWITCH;
+    };
     const idle = [];
     for (const room of rooms) {
         const name = room.name;
@@ -354,7 +440,10 @@ function plan() {
             continue;
         }
         const job = jobs[name];
-        if (job && slots[job.p] > 0) {
+        if (job && slots[job.p] > 0 && leaveLine(room, job)) {
+            delete jobs[name];
+            idle.push(room);
+        } else if (job && slots[job.p] > 0) {
             slots[job.p]--;
             if (spareSlots[job.p] > 0) spareSlots[job.p]--;
         } else if (job && !list.some(c => slots[c.p] > 0) && spareSlots[job.p] > 0) {
@@ -378,8 +467,13 @@ function plan() {
     function choose(room, l, open) {
         let best;
         let bestScore = Infinity;
+        // Not onto a quad boost's line while another is QUAD_SWITCH units scarcer and open here (local
+        // reagents could otherwise outrank it, and the room would be back where leaveLine took it from).
+        const low = scarcest(room);
         l.forEach((c, rank) => {
             if (!(open[c.p] > 0) || dryUntil(room.name, c.p) > Game.time || !affords(c)) return;
+            const line = lineIn(c.p);
+            if (line && low && line !== low && supply[line] - supply[low] > QUAD_SWITCH) return;
             // Two inputs already in this terminal are worth skipping a few priority places.
             const score = rank - 2 * localScore(room, c);
             if (score < bestScore) {
@@ -442,4 +536,4 @@ function sellable() {
     return SELLABLE.concat(Object.keys(Memory.labForSale || {}).filter(res => !SELLABLE.includes(res)));
 }
 
-module.exports = { PRIORITY, targetPerRoom, MIN_RUN, sellable, profitList, freeStock, sellLine, PROFIT_CAP, PROFIT_KEEP, DRY_TICKS, DRY_COOLDOWN, run, plan, jobFor, surplus, recipeOf, candidates, targets, empireStock, stockCached, labRooms, SELLABLE, TARGET_PER_ROOM, COMBAT, AFTER_COMBAT };
+module.exports = { PRIORITY, QUAD, QUAD_SWITCH, quadSupply, lineOf, targetPerRoom, MIN_RUN, sellable, profitList, freeStock, sellLine, PROFIT_CAP, PROFIT_KEEP, DRY_TICKS, DRY_COOLDOWN, run, plan, jobFor, surplus, recipeOf, candidates, targets, empireStock, stockCached, labRooms, SELLABLE, TARGET_PER_ROOM, COMBAT, AFTER_COMBAT };

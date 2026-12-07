@@ -237,3 +237,24 @@ test('exit tiles cost more in every path search; terrain walls and set costs are
     assert.equal(m.get(20, 49), 0xff, 'an obstacle there stays');
     assert.equal(m.get(25, 25), 0, 'inside: unchanged');
 });
+
+// shardX E28N31 under attack: a distributor briefly blocked replanned around creeps out the north
+// exit, to come back in from the west. Trips inside its room stay inside it.
+test('a distributor never plans out of its room for a target in it; other roles and other rooms are unchanged', () => {
+    const { g, Traveler } = setup();
+    const searched = [];
+    g.PathFinder.search = (origin, goal, opts) => { searched.push(opts.maxRooms); return { path: [new g.RoomPosition(11, 10, 'W1N1')], incomplete: false }; };
+    const creepOf = priority => ({ name: priority, fatigue: 0, pos: new g.RoomPosition(10, 10, 'W1N1'),
+        memory: { priority }, move: () => g.OK, say: () => {} });
+    Traveler.travelTo(creepOf('distributor'), new g.RoomPosition(30, 10, 'W1N1'));
+    Traveler.travelTo(creepOf('distributorNearDeath'), new g.RoomPosition(30, 10, 'W1N1'));
+    Traveler.travelTo(creepOf('mule'), new g.RoomPosition(30, 10, 'W1N1'));
+    assert.deepEqual(searched, [1, 1, undefined]);
+
+    // Stuck: the replan around creeps keeps the limit.
+    searched.length = 0;
+    const dist = creepOf('distributor');
+    dist.memory._trav = { path: '3', state: [10, 10, 1, 0, 30, 10, 'W1N1'] };
+    Traveler.travelTo(dist, new g.RoomPosition(30, 10, 'W1N1'), { stuckValue: 2 });
+    assert.ok(searched.length > 0 && searched.every(m => m === 1), 'replanned within the room');
+});

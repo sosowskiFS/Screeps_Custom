@@ -100,6 +100,10 @@ var creep_baseOp = {
             case 'FILL_POWER':
                 completed = handlePowerFillJob(creep);
                 break;
+            case 'BOOST_LABS':
+                completed = handleBoostLabJob(creep);
+                usedPower = !!creep._usedPower;
+                break;
             default:
                 handleBusyWork(creep);
                 break;
@@ -176,7 +180,7 @@ function setupCreepMemory(creep) {
 }
 
 function powerReady(creep, power, ops) {
-    const info = creep.powers[power];
+    const info = creep.powers && creep.powers[power];
     return !!info && info.cooldown <= 0 && ops >= (POWER_INFO[power].ops || 0);
 }
 
@@ -191,14 +195,18 @@ function findNeededWork(creep, totalOps) {
     const workChecks = [
         // Defence first: a boosted tower matters more than anything else during an attack.
         ['OPERATE_TOWER', ops => underAttack && powerReady(creep, PWR_OPERATE_TOWER, ops) && getNeededTower(creep)],
-        ['OPERATE_EXTENSION', ops => powerReady(creep, PWR_OPERATE_EXTENSION, ops) && room.storage &&
-            room.energyAvailable < room.energyCapacityAvailable - 900],
+        ['OPERATE_EXTENSION', ops => extensionPowerWanted(creep, ops)],
         // Level 5 OPERATE_EXTENSION fills every extension; spawns still need hand filling.
         ['FILL_SPAWNS', () => creep.powers[PWR_OPERATE_EXTENSION] && creep.powers[PWR_OPERATE_EXTENSION].level >= 5 &&
             spawnDeficit(room) > 0],
-        // Spawns only with ops to spare (600 carried): not a reason to fetch.
-        ['OPERATE_SPAWN', ops => powerReady(creep, PWR_OPERATE_SPAWN, ops) &&
-            (Game.flags[room.name + "RunningAssault"] || totalOps >= 600) && totalOps >= 100 && getNeededSpawn(creep)],
+        // Spawns only with ops to spare (600 carried): not a reason to fetch. Ahead of the boost labs: an attack
+        // squad's members spawn faster, and the labs are loaded between uses (BOOST_LABS fires both powers
+        // in range and gives way to them otherwise).
+        ['OPERATE_SPAWN', ops => spawnPowerWanted(creep, ops, totalOps)],
+        // Boost labs leased for quads (system.guardBoosts: the attack's, the guards'): load their compounds
+        // and energy, take a wrong mineral out, beside the lab worker, so members boost and leave sooner.
+        ['BOOST_LABS', () => (boostCarry(creep) >= 50 || Object.keys(creep.store).some(r => r !== RESOURCE_OPS && creep.store[r] > 0)) &&
+            !!require('system.guardBoosts').labTask(room)],
         // Not while the storage is overflowing anyway: level 5 regen adds ~17 a tick per source, and
         // shard1 E19N59 sat at 1.07M stored with half its income from it.
         ['REGEN_SOURCE', ops => powerReady(creep, PWR_REGEN_SOURCE, ops) && regenWanted(room) && getNeededSource(creep)],
@@ -219,6 +227,16 @@ function findNeededWork(creep, totalOps) {
         if (canFetch && POWER_JOBS.has(job) && condition(Infinity)) return 'FETCH_OPS';
     }
     return undefined;
+}
+
+// The extension and spawn powers' conditions, shared by the job search and BOOST_LABS.
+function extensionPowerWanted(creep, ops) {
+    const room = creep.room;
+    return powerReady(creep, PWR_OPERATE_EXTENSION, ops) && !!room.storage && room.energyAvailable < room.energyCapacityAvailable - 900;
+}
+function spawnPowerWanted(creep, ops, carried = creep.store[RESOURCE_OPS] || 0) {
+    return powerReady(creep, PWR_OPERATE_SPAWN, ops) && (require('system.attackQuads').spawningFrom(creep.room.name) || carried >= 600) &&
+        carried >= 100 && getNeededSpawn(creep);
 }
 
 function spawnDeficit(room) {
@@ -382,6 +400,49 @@ function handlePowerFillJob(creep) {
         return false; // Still moving to target
     }
     return transferResult == OK || transferResult == ERR_FULL;
+}
+
+// What the operator can carry for the boost labs: its free space, less what it keeps for ops.
+function boostCarry(creep) {
+    const ops = creep.store[RESOURCE_OPS] || 0;
+    return creep.store.getFreeCapacity() - Math.max(0, RESERVED_FOR_OPS - ops);
+}
+// BOOST_LABS: one leg of the next lab task a tick (system.guardBoosts.labTask). Anything it carries
+// besides ops goes to the task's lab when that is what the lab wants, else back to the terminal or storage
+// (energy from busywork included). Done when there is nothing left to do or carry.
+function handleBoostLabJob(creep) {
+    const room = creep.room;
+    // The extension and spawn powers keep going while it hauls: one in range (3) is used this tick on the
+    // way (one power a tick); one out of range ends the job, and the job search puts the power first.
+    const ops = creep.store[RESOURCE_OPS] || 0;
+    const powers = [[PWR_OPERATE_EXTENSION, extensionPowerWanted(creep, ops) && room.storage], [PWR_OPERATE_SPAWN, spawnPowerWanted(creep, ops)]];
+    for (const [power, target] of powers) {
+        if (!target) continue;
+        if (!creep.pos.inRangeTo(target, 3)) return true;
+        if (creep.usePower(power, target) === OK) creep._usedPower = true;
+        break;
+    }
+    const task = require('system.guardBoosts').labTask(room);
+    const carried = Object.keys(creep.store).find(r => r !== RESOURCE_OPS && creep.store[r] > 0);
+    if (carried) {
+        if (task && task.kind === 'fill' && task.resource === carried) {
+            const result = creep.transfer(task.lab, carried, Math.min(creep.store[carried], task.lab.store.getFreeCapacity(carried) || creep.store[carried]));
+            if (result === ERR_NOT_IN_RANGE) creep.travelTo(task.lab, { range: 1, maxRooms: 1, ignoreRoads: true });
+            return false;
+        }
+        const back = [room.terminal, room.storage].find(s => s && s.store.getFreeCapacity(carried) > 0);
+        if (!back) return true;
+        if (creep.transfer(back, carried) === ERR_NOT_IN_RANGE) creep.travelTo(back, { range: 1, maxRooms: 1, ignoreRoads: true });
+        return false;
+    }
+    if (!task) return true;
+    const space = boostCarry(creep);
+    if (space < 50) return true;
+    const from = task.kind === 'flush' ? task.lab : task.from;
+    const result = creep.withdraw(from, task.resource, Math.min(space, task.amount));
+    if (result === ERR_NOT_IN_RANGE) creep.travelTo(from, { range: 1, maxRooms: 1, ignoreRoads: true });
+    else if (result !== OK) return true;
+    return false;
 }
 
 function handleBusyWork(creep) {
@@ -652,6 +713,9 @@ function operatorPresent(roomName) {
 creep_baseOp.operatorPresent = operatorPresent;
 creep_baseOp.regenWanted = regenWanted;
 
+creep_baseOp.handleBoostLabJob = handleBoostLabJob;   // for tests
+creep_baseOp.extensionPowerWanted = extensionPowerWanted;
+creep_baseOp.spawnPowerWanted = spawnPowerWanted;
 module.exports = creep_baseOp;
 module.exports.findNeededWork = findNeededWork;
 module.exports.generateOps = generateOps;

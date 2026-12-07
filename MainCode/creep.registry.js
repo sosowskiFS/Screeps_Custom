@@ -164,6 +164,18 @@ register(['asshealer', 'asshealerNearDeath', 'targetlessHealer'], (creep, isRoom
     return;
 });
 
+// Attack quads (system.attackQuads): system.creeps runs them by memory.attackSquad; this keeps the role known.
+register(['attackQuad'], (creep, isRoomAt5) => {
+    require('creep.attackQuad').run(creep);
+    return;
+});
+
+// An attack order's camp phase: campers holding the room, the declaimer (creep.attackCamp).
+register(['attackCamper', 'attackDeclaimer'], (creep, isRoomAt5) => {
+    require('creep.attackCamp').run(creep);
+    return;
+});
+
 register(['powerAttack', 'powerAttackNearDeath'], (creep, isRoomAt5) => {
     creep_powerAttack.run(creep);
     return;
@@ -243,7 +255,7 @@ tier(['repair', 'repairNearDeath'], creep => underAttack(creep) ||
     (creep.room.controller && creep.room.controller.level < 5 && require('system.claimDefense').controllerWalls(creep.room).length) ? ESSENTIAL : OPTIONAL);
 tier(['labWorker', 'labWorkerNearDeath'], creep => {
     const home = creep.memory.homeRoom || creep.room.name;
-    return require('system.guardBoosts').roomState(home) || Game.flags[home + 'WarBoosts'] || Game.flags[home + 'RunningAssault'] ? ESSENTIAL : OPTIONAL;
+    return require('system.guardBoosts').roomState(home) || Game.flags[home + 'WarBoosts'] ? ESSENTIAL : OPTIONAL;
 });
 tier(['upSupplier', 'upSupplierNearDeath'], creep => {
     const controller = creep.room.controller;
@@ -269,9 +281,15 @@ tier(['xNuisance'], OPTIONAL);
 // Everything else (miners, upgraders, mules, distributors, suppliers, defenders, guards, claimers,
 // assault/power/ranger roles, young-room workers) is essential.
 
+// A room running an attack order (system.attackQuads, assault or camp) is exempt from CPU shedding: all its
+// creeps run every tick, its lab worker, distributors, haulers and remotes included. Thinned, the lab worker
+// and the distributors loading the boost labs and spawns slow every squad's departure.
+function attackHome(creep) {
+    return require('system.attackQuads').homes().has(creep.memory.homeRoom || (creep.room && creep.room.name));
+}
 function tierOf(creep) {
     const value = TIERS[creep.memory.priority];
-    if (!value) return ESSENTIAL;
+    if (!value || attackHome(creep)) return ESSENTIAL;
     const tierValue = typeof value === 'function' ? value(creep) : value;
     return tierValue === ESSENTIAL || !inDanger(creep) ? tierValue : ESSENTIAL;
 }

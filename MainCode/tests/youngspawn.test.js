@@ -484,3 +484,23 @@ test('young-room distributor: spawn and extensions before the tower; the tower o
     assert.deepEqual(run({ energyAvailable: 600 }).sent, ['tw'], 'spawn and extensions full: the tower');
     assert.deepEqual(run({ energyAvailable: 100, attacked: true }).sent, ['tw'], 'under attack: the tower as before');
 });
+
+// E18S22 at RCL4: the container at the source by the controller was destroyed and its harvester
+// kept the dead id as storageUnit, so it never looked for or built another and mined onto the floor.
+test('a harvester whose container is gone forgets it and puts a new container site on its tile', () => {
+    const { h, g } = load();
+    g.Game.time = 400;   // a container check tick (every 4)
+    const source = { id: 'src', energy: 3000, pos: { x: 18, y: 36, findInRange: () => [] } };
+    g.Game.getObjectById = id => (id === 'src' ? source : null);
+    const sites = [];
+    const room = { name: 'NEW', storage: { id: 'st' }, controller: { my: true, level: 4 }, getTerrain: () => ({ get: () => 0 }),
+        find: () => [], createConstructionSite: (x, y, type) => { sites.push([x, y, type]); return g.OK; } };
+    const creep = { name: 'miner', room, memory: { priority: 'harvester', homeRoom: 'NEW', sourceLocation: 'src', storageUnit: 'gone', onContainer: true, travel: 89, deathWarn: 131 },
+        ticksToLive: 900, carry: { energy: 50, [g.RESOURCE_ENERGY]: 50 }, store: { energy: 50, getFreeCapacity: () => 0, getUsedCapacity: () => 50 }, getActiveBodyparts: t => (t === 'carry' || t === 'CARRY' ? 1 : 5),
+        pos: { x: 19, y: 35, inRangeTo: () => true, isNearTo: () => true, isEqualTo: () => false, lookFor: () => [], findInRange: () => [] },
+        harvest: () => g.OK, travelTo: () => g.OK, repair: () => g.OK, transfer: () => g.OK };
+    h.load('creep.workV2').run(creep, 25);
+    assert.equal(creep.memory.storageUnit, undefined, 'the dead id is dropped');
+    assert.equal(creep.memory.onContainer, undefined);
+    assert.deepEqual(sites[0], [19, 35, g.STRUCTURE_CONTAINER], 'a new container site where it stands, the same tick');
+});

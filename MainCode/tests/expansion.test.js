@@ -318,3 +318,38 @@ test('Seasonal World: support ends once the new room has RCL3, a spawn and a tow
     // On the MMO the same room is supported until its terminal.
     assert.equal(setup().expansion.onOwn(room), false);
 });
+
+test('Seasonal World: rooms with a highway exit near a crossroads rank above rooms with more remotes', () => {
+    const { g, expansion } = seasonSetup();
+    const t = g.Game.time;
+    // shardSeason around E18S22 / E15S21 (2026-12-04), with the rooms' real exits: E21S22 has 3 free
+    // remote sources but no west exit onto the E20 highway; E21S19 exits south onto E21S20 and is 1
+    // from the E20S20 crossroads; E19S19 exits onto two highways and sits diagonal to E20S20.
+    Object.assign(g.Memory.expandIntel, {
+        E21S21: { t, n: 1 }, E21S23: { t, n: 2 }, E18S19: { t, n: 1 },
+    });
+    const all = g.Game.map.describeExits;
+    const only = { E21S22: ['1', '3', '5'], E21S19: ['1', '3', '5'] };
+    g.Game.map.describeExits = name => {
+        const exits = all(name);
+        if (only[name]) for (const dir of Object.keys(exits)) if (!only[name].includes(dir)) delete exits[dir];
+        return exits;
+    };
+    const mine = ['E18S22', 'E15S21'];
+    const top = expansion.score('E19S19', mine);
+    assert.deepEqual([top.highway, top.corner, top.score], [true, 1, 3 + 1 + 3 + 6]);
+    const south = expansion.score('E21S19', mine);
+    assert.deepEqual([south.highway, south.corner, south.score], [true, 1, 3 + 0 + 3 + 6]);
+    const walled = expansion.score('E21S22', mine);
+    assert.deepEqual([walled.highway, walled.corner, walled.score], [false, 2, 3 + 3], 'no highway exit: no crossroads bonus either');
+    assert.ok(top.score > south.score && south.score > walled.score);
+    assert.equal(expansion.cornerDistance('W1N9'), 1);
+    assert.equal(expansion.cornerDistance('E15S15'), 5);
+});
+
+test('persistent world: no highway or crossroads bonus', () => {
+    const { expansion } = setup();
+    const s = expansion.score('E19S19', ['E18S22']);
+    assert.equal(s.corner, undefined);
+    assert.equal(s.score, 3, "distance 3 only");
+});

@@ -111,3 +111,20 @@ test('a safe-moded room with no terminal puts no shard on watch; one with no ter
     delete donor.terminal;                         // and a room with none cannot send
     assert.equal(watch.extraReserve(donor), 0);
 });
+
+// Repairers in an attacked room are sized for the aid it will get (spawn.BuildCreeps5), not its stores alone.
+test('donorSpare: what the shard\'s other rooms could send, above their floors and less the transfer cost', () => {
+    const { g, aid } = setup();
+    g.Game.rooms.E5N5 = Object.assign({}, g.Game.rooms.E23N31, { name: 'E5N5', storage: { store: store({ energy: 300000 }) }, terminal: { cooldown: 0, store: store({ energy: 50000 }) } });
+    // E23N31: 128,432 - 50,000 floor; E5N5: 350,000 - 50,000; E19N44 under its floor; W1N9 itself.
+    // Cost 550 on every 1,000 sent: 1,000 of 1,550 arrives.
+    const expected = Math.floor(78432 * 1000 / 1550) + Math.floor(300000 * 1000 / 1550);
+    assert.equal(aid.donorSpare(g.Game.rooms.W1N9), expected);
+    g.Game.time++;
+    g.Memory.roomsUnderAttack.push('E5N5');
+    g.Game.rooms.E5N5.find = type => (type === g.FIND_HOSTILE_CREEPS ? [{ owner: { username: 'Harabi' } }] : []);
+    assert.equal(aid.donorSpare(g.Game.rooms.W1N9), Math.floor(78432 * 1000 / 1550), 'a room under attack itself gives nothing');
+    g.Game.time++;
+    const noTerminal = Object.assign({}, g.Game.rooms.W1N9, { terminal: undefined });
+    assert.equal(aid.donorSpare(noTerminal), 0, 'no terminal: nothing can arrive');
+});

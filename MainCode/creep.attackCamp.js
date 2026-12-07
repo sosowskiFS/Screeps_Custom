@@ -1,0 +1,114 @@
+// creep.attackCamp — the camp phase of an attack order (system.attackQuads): unboosted campers that hold
+// a room whose structures are gone, and the declaimer that runs its controller down.
+//
+// Camper (combat.bodies.roomGuard: a full-speed ranger with some HEAL), in the target room:
+//   - hostiles there: the shared fight (combat.tactics.fight). Beaten (the fight is lost, or under 35%
+//     of its hits) it is driven out, and the order ends (system.attackQuads.pushedOut).
+//   - else its construction sites: stepped on (a hostile site is destroyed by walking onto it);
+//   - else anything of its rebuilt: shot;
+//   - else parked: the first camper within 3 of the controller (no upgrading there), the others where his
+//     spawns stood (where he would rebuild first), else the room's middle.
+// Declaimer (CLAIM/MOVE): to the controller, attackController once the last attack's block is over, then it
+// is done (suicide: a CLAIM creep can't attack again within its life). It keeps out of reach of armed hostiles.
+// Paths in the target room never cross a rampart (open or not: it can shut behind us).
+const attack = require('system.attackQuads');
+const siege = require('combat.siege');
+const tactics = require('combat.tactics');
+const intel = require('combat.intel');
+
+const LOW_HITS = 0.35;
+const PARK_RANGE = 3;
+
+function pos(x, y, room) { return new RoomPosition(x, y, room); }
+// Target room paths: every rampart and structure blocks.
+function noRamparts(room) {
+    const v = siege.viewOf(room);
+    if (v._noRamparts) return v._noRamparts;
+    const m = new PathFinder.CostMatrix();
+    for (let k = 0; k < 2500; k++) {
+        const [x, y] = siege.XY(k);
+        m.set(x, y, siege.standable(v, k) ? (v.terrain[k] === 2 ? 10 : 2) : 255);
+    }
+    return (v._noRamparts = m);
+}
+function go(creep, target, range) {
+    const room = creep.room;
+    const inTarget = room.name === creep.memory.destination;
+    creep.travelTo(target, Object.assign({ range }, inTarget ? { roomCallback: name => name === room.name ? noRamparts(room).clone() : undefined } : {}));
+}
+function healSelf(creep) {
+    if (creep.hits < creep.hitsMax && creep.getActiveBodyparts(HEAL)) creep.heal(creep);
+}
+function hostiles(room) {
+    const white = Memory.whiteList || [];
+    return room.find(FIND_HOSTILE_CREEPS).filter(h => !(h.owner && white.includes(h.owner.username)));
+}
+
+function camper(creep, o) {
+    const target = o.target;
+    if (creep.room.name !== target) {
+        // On the way: fight only what comes close, then carry on.
+        if (!tactics.fight(creep, { transit: true })) go(creep, pos(25, 25, target), 20);
+        healSelf(creep);
+        return;
+    }
+    const room = creep.room;
+    if (hostiles(room).length) {
+        tactics.fight(creep);
+        const verdict = intel.roomIntel(room).verdict;
+        if (creep.hits < creep.hitsMax * LOW_HITS || (verdict === 'lose' && intel.roomIntel(room).threats.length)) {
+            attack.pushedOut(target, creep.name);
+        }
+        return;
+    }
+    healSelf(creep);
+    const ramparts = new Set(room.find(FIND_STRUCTURES).filter(s => s.structureType === STRUCTURE_RAMPART).map(s => s.pos.x * 50 + s.pos.y));
+    const sites = room.find(FIND_HOSTILE_CONSTRUCTION_SITES).filter(s => !ramparts.has(s.pos.x * 50 + s.pos.y));
+    // Each camper takes the site nearest to it; two campers on one site is fine (it's gone either way).
+    if (sites.length) { go(creep, creep.pos.findClosestByRange(sites).pos, 0); return; }
+    const rebuilt = room.find(FIND_HOSTILE_STRUCTURES).filter(s => s.structureType !== STRUCTURE_CONTROLLER &&
+        s.structureType !== STRUCTURE_RAMPART && s.structureType !== STRUCTURE_WALL && s.hits);
+    if (rebuilt.length) {
+        const s = creep.pos.findClosestByRange(rebuilt);
+        if (creep.pos.getRangeTo(s) > 3) go(creep, s.pos, 3);
+        else creep.rangedAttack(s);
+        return;
+    }
+    const spot = parkSpot(creep, o, room);
+    if (spot && creep.pos.getRangeTo(spot) > PARK_RANGE) go(creep, spot, PARK_RANGE);
+}
+function parkSpot(creep, o, room) {
+    const others = attack.campers(o).filter(c => c.name && c.name !== creep.name).map(c => c.name).sort();
+    const first = others.every(n => n > creep.name);
+    if (first && room.controller) return room.controller.pos;
+    const core = o.camp && o.camp.core;
+    if (core) return pos(core[0], core[1], room.name);
+    return pos(25, 25, room.name);
+}
+
+function declaimer(creep, o) {
+    const target = o.target;
+    if (creep.memory.attackDone) { creep.suicide(); return; }
+    const threats = creep.room.name === target ? intel.roomIntel(creep.room).threats : [];
+    if (threats.some(t => creep.pos.getRangeTo(t) <= 5) && tactics.escape(creep)) return;
+    const c = o.intel.controller;
+    if (!c) { go(creep, pos(25, 25, target), 20); return; }
+    const at = pos(c[0], c[1], target);
+    if (creep.room.name !== target || creep.pos.getRangeTo(at) > 1) { go(creep, at, 1); return; }
+    const controller = creep.room.controller;
+    if (!controller || !controller.owner || controller.safeMode || controller.upgradeBlocked) return;   // wait beside it
+    const result = creep.attackController(controller);
+    if (result === OK) {
+        creep.memory.attackDone = 1;
+        attack.attacked(target);
+    }
+}
+
+function run(creep) {
+    const o = attack.order(creep.memory.destination);
+    if (!o || creep.memory.attackRecall) return require('creep.recall').recall(creep);
+    if (creep.memory.attackRole === 'declaimer') return declaimer(creep, o);
+    return camper(creep, o);
+}
+
+module.exports = { run, camper, declaimer, parkSpot };

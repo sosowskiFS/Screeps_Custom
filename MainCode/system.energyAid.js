@@ -97,4 +97,28 @@ function aid(room) {
     return 0;
 }
 
-module.exports = { aid, emergency, emergencies, energy, watchTargets, CRITICAL, DONOR_FLOOR, BATCH, CHECK_EVERY, WATCH_EVERY };
+// Energy the shard's other rooms could send this room (repairer sizing under attack, spawn.BuildCreeps5):
+// each of ours with a terminal that aid() would let give (not itself attacked, retiring or on watch), its
+// storage + terminal above its floor (DONOR_FLOOR, or its usual reserve when higher), less the transfer
+// cost. 0 without a terminal here: nothing can arrive.
+const COST_PROBE = 1000;
+let spareCache = { t: -1, rooms: Object.create(null) };
+function donorSpare(target) {
+    if (!target || !target.terminal) return 0;
+    if (spareCache.t !== Game.time) spareCache = { t: Game.time, rooms: Object.create(null) };
+    if (spareCache.rooms[target.name] !== undefined) return spareCache.rooms[target.name];
+    const flow = require('system.energyFlow');
+    let total = 0;
+    for (const name in Game.rooms) {
+        const room = Game.rooms[name];
+        if (name === target.name || !room.controller || !room.controller.my || !room.terminal) continue;
+        if (playerAttack(room) || require('system.retire').retiring(name) || require('system.siegeWatch').watched(name)) continue;
+        const spare = energy(room) - Math.max(DONOR_FLOOR, flow.RESERVE(room.controller.level || 0));
+        if (spare <= 0) continue;
+        const cost = Game.market.calcTransactionCost(COST_PROBE, name, target.name) || 0;
+        total += Math.floor(spare * COST_PROBE / (COST_PROBE + cost));
+    }
+    return (spareCache.rooms[target.name] = total);
+}
+
+module.exports = { aid, emergency, emergencies, energy, watchTargets, donorSpare, CRITICAL, DONOR_FLOOR, BATCH, CHECK_EVERY, WATCH_EVERY };

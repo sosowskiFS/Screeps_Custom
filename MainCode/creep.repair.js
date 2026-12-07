@@ -141,9 +141,13 @@ function findNewTarget(creep, creepEnergy, repairRange) {
                             // Repairing from beside the storage or terminal: on to a free tile still in reach of it
                             // (room.chokepoints.clearTile). One sat on E19N44's storage miner's tile for 100+ ticks.
                             const reach = repairRange || 1;
-                            if (require('room.chokepoints').clearTile(creep, (x, y) => Math.max(Math.abs(x - thisStructure.pos.x), Math.abs(y - thisStructure.pos.y)) <= reach)) {
+                            const inReach = (x, y) => Math.max(Math.abs(x - thisStructure.pos.x), Math.abs(y - thisStructure.pos.y)) <= reach;
+                            if (require('room.chokepoints').clearTile(creep, inReach)) {
                                 // moving off
-                            } else if (Game.time % 5 == 0 && !nudgeBlockingUnits(creep, true)) {
+                            } else if (require('traveler').Traveler.giveWay(creep, inReach)) {
+                                // A stuck creep asked for this tile: swapped (every tick; it used to listen
+                                // only every 5th, and shardX E23N31's base roads jammed behind repairers).
+                            } else if (Game.time % 5 == 0) {
                                 creep.travelTo(thisStructure, {
                                     maxRooms: 1,
                                     range: repairRange
@@ -160,10 +164,9 @@ function findNewTarget(creep, creepEnergy, repairRange) {
                 creep.memory.structureTarget = undefined;
             }
         }
-    } else {
-        assignRepairTargetAndAct(creep, repairRange);
     }
 
+    // Carrying energy with no target (also the case the if/else above skips): pick one, or upgrade.
     if (!creep.memory.structureTarget && creepEnergy > 0) {
         assignRepairTargetAndAct(creep, repairRange);
     }
@@ -190,44 +193,32 @@ function assignRepairTargetAndAct(creep, repairRange) {
         } else if (!closestDamagedStructure || closestDamagedStructure.hits == closestDamagedStructure.hitsMax) {
             Memory.repairTarget[creep.room.name] = undefined;
         }
-    } else {
-        // No repair target found, listen for other creeps needing to move
-        if (Game.time % 5 == 0) {
-            nudgeBlockingUnits(creep, false);
-        }
+    } else if (!upgradeIdle(creep)) {
+        // No repair target found: out of the way of creeps asking for this tile.
+        require('traveler').Traveler.giveWay(creep);
     }
 }
 
-function nudgeBlockingUnits(creep, includePowerCreeps) {
-    let talkingCreeps = creep.pos.findInRange(FIND_MY_CREEPS, 1, {
-        filter: (thisCreep) => (creep.id != thisCreep.id && thisCreep.saying)
-    });
-    if (talkingCreeps.length) {
-        let coords = talkingCreeps[0].saying.split(";");
-        if (talkingCreeps[0].memory.priority != 'repair' && coords.length == 2 && creep.pos.x == parseInt(coords[0]) && creep.pos.y == parseInt(coords[1])) {
-            let thisDirection = creep.pos.getDirectionTo(talkingCreeps[0].pos);
-            creep.move(thisDirection);
-            creep.say("\uD83D\uDCA6", true);
-            return true;
-        }
+// Nothing to repair: the energy carried goes into the controller instead of standing idle (young
+// rooms cap their ramparts, so E18S22's repairers sat by the storage with 200-450 energy each).
+// Below RCL8 only (RCL8's 15 a tick is the upgraders' and upkeep's), not while the room is under
+// attack (stay by the defences), and not when the room has nothing to spare (energyFlow budget < 0).
+// The next refill comes from the storage as for repairs; a repair target, once picked, comes first.
+function upgradeIdle(creep) {
+    const controller = creep.room.controller;
+    if (!controller || !controller.my || controller.level >= 8 || controller.upgradeBlocked) return false;
+    if (getEnergyCarry(creep) <= 0 || (Memory.roomsUnderAttack || []).indexOf(creep.room.name) !== -1) return false;
+    const spare = require('system.energyFlow').budget(creep.room);
+    if (spare !== null && spare < 0) return false;
+    const result = creep.upgradeController(controller);
+    if (result === ERR_NOT_IN_RANGE) {
+        creep.travelTo(controller, { maxRooms: 1, range: 3 });
+    } else if (result === OK) {
+        require('traveler').Traveler.giveWay(creep, (x, y) => Math.max(Math.abs(x - controller.pos.x), Math.abs(y - controller.pos.y)) <= 3);
+    } else {
+        return false;
     }
-
-    if (includePowerCreeps && Game.flags[creep.room.name + "RoomOperator"]) {
-        talkingCreeps = creep.pos.findInRange(FIND_MY_POWER_CREEPS, 1, {
-            filter: (thisCreep) => (creep.id != thisCreep.id && thisCreep.saying)
-        });
-        if (talkingCreeps.length) {
-            let powerCoords = talkingCreeps[0].saying.split(";");
-            if (powerCoords.length == 2 && creep.pos.x == parseInt(powerCoords[0]) && creep.pos.y == parseInt(powerCoords[1])) {
-                let powerDirection = creep.pos.getDirectionTo(talkingCreeps[0].pos);
-                creep.move(powerDirection);
-                creep.say("\uD83D\uDCA6", true);
-                return true;
-            }
-        }
-    }
-
-    return false;
+    return true;
 }
 
 function getUsedCarry(creep) {
@@ -247,4 +238,5 @@ function getEnergyCarry(creep) {
 creep_repair.playerAttack = playerAttack;
 creep_repair.BOOST_MIN_LIFE = BOOST_MIN_LIFE;
 creep_repair.fireTarget = fireTarget;
+creep_repair.upgradeIdle = upgradeIdle;
 module.exports = creep_repair;

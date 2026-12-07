@@ -33,7 +33,8 @@
 // RCL3 (no storage needed) and keep scanning ahead while GCL is still short, so the claim goes out
 // the moment GCL allows; RCL4 rooms with 10k stored sponsor; half the area known is enough (or
 // 5,000 ticks of scanning); scouts every 300 ticks, evaluations every 100, a GCL refusal backs off 1,000; nearer
-// candidates are not ranked below farther ones past 3 rooms; and support for a new room ends once it
+// candidates are not ranked below farther ones past 3 rooms, while rooms with an exit onto a highway and
+// rooms near a crossroads (trader terminal) rank higher; and support for a new room ends once it
 // stands on its own (RCL3, a spawn and a tower), not at its terminal, so the next claim follows.
 const roomCpu = require('runtime.roomCpu');
 const reachability = require('system.reachability');
@@ -72,6 +73,8 @@ const REMOTE_WEIGHT = 1;
 const SEASON = {
     SCOUT_RCL: 3, SPONSOR_RCL: 4, SPONSOR_ENERGY: 10000, COVERAGE: 0.5, SCAN_PATIENCE: 5000,
     EVAL_EVERY: 100, GCL_BACKOFF: 1000, DISTANCE_CAP: 3, ON_OWN_RCL: 3, SCOUT_EVERY: 300,
+    // Ranking bonus: an exit onto a highway, and nearness to a crossroads (1 room: 6, 2 rooms: 3).
+    HIGHWAY_BONUS: 3, CORNER_RANGE: 2, CORNER_WEIGHT: 3,
 };
 
 function season() {
@@ -392,12 +395,45 @@ function myName() {
     return undefined;
 }
 
+// Highway room by name (either coordinate a multiple of 10).
+function highway(name) {
+    const m = /^[WE](\d+)[NS](\d+)$/.exec(name);
+    return !!m && (Number(m[1]) % 10 === 0 || Number(m[2]) % 10 === 0);
+}
+
+// Rooms to the nearest highway crossroads (both coordinates multiples of 10).
+function cornerDistance(name) {
+    const m = /^[WE](\d+)[NS](\d+)$/.exec(name);
+    if (!m) return Infinity;
+    const axis = n => Math.min(n % 10, 10 - n % 10);
+    return Math.max(axis(Number(m[1])), axis(Number(m[2])));
+}
+
+// Seasonal World: a room with an exit onto a highway, and one near a crossroads (where the trader
+// terminal that scores sits), is where we want to be: those highway nodes need constant upkeep
+// (units sent out to clear the highway keepers). The crossroads only counts with a highway exit:
+// E21S22 borders the E20 highway but has no west exit, so its units would go round through others.
+function seasonBonus(name) {
+    const exits = Game.map.describeExits(name) || {};
+    const onHighway = Object.keys(exits).some(dir => highway(exits[dir]));
+    const corner = cornerDistance(name);
+    const near = onHighway && corner <= SEASON.CORNER_RANGE ? SEASON.CORNER_WEIGHT * (SEASON.CORNER_RANGE + 1 - corner) : 0;
+    return { highway: onHighway, corner, bonus: (onHighway ? SEASON.HIGHWAY_BONUS : 0) + near };
+}
+
 function score(name, mine) {
     let distance = Infinity;
     for (const own of mine) distance = Math.min(distance, linear(own, name));
     if (!isFinite(distance)) distance = 0;
     const remote = remotePotential(name);
-    return { distance, remote, score: DISTANCE_WEIGHT * Math.min(distance, setting('DISTANCE_CAP', SEARCH_RANGE)) + REMOTE_WEIGHT * remote };
+    const out = { distance, remote, score: DISTANCE_WEIGHT * Math.min(distance, setting('DISTANCE_CAP', SEARCH_RANGE)) + REMOTE_WEIGHT * remote };
+    if (season()) {
+        const extra = seasonBonus(name);
+        out.highway = extra.highway;
+        out.corner = extra.corner;
+        out.score += extra.bonus;
+    }
+    return out;
 }
 
 // Can the base planner lay out a full base here? Terrain needs no vision.
@@ -762,6 +798,7 @@ function report(limit = 10) {
     lines.push('Candidates (' + list.filter(c => !c.reason).length + ' valid of ' + list.length + ' with a free controller):');
     for (const c of list.slice(0, limit)) {
         lines.push('  ' + c.room + ': ' + (c.reason ? c.reason : 'score ' + c.score + ' (distance ' + c.distance + ', remote sources ' + c.remote +
+            (c.corner !== undefined ? ', highway exit ' + (c.highway ? 'yes' : 'no') + ', crossroads ' + c.corner + ' away' : '') +
             (Memory.expandIntel[c.room].p === undefined ? ', plan not checked yet' : '') + ')'));
     }
     console.log(lines.join('\n'));
@@ -769,7 +806,7 @@ function report(limit = 10) {
 }
 
 module.exports = {
-    run, budget, sponsors, sponsorFit, scoutFit, scoutHomes, coverage, pickSponsor, candidates, invalidReason, score, remotePotential, planCheck,
+    run, budget, sponsors, sponsorFit, scoutFit, scoutHomes, coverage, pickSponsor, candidates, invalidReason, score, remotePotential, planCheck, seasonBonus, cornerDistance,
     record, observe, observeRequest, scoutTargets, spawnOrder, claimed, claimFailed, pruneIntel, report, supplyWanted,
     onOwn, SEASON, parse, format, linear, around, HARASSER_KEY, CPU_MARGIN, HELPERS, HAULERS, COVERAGE, SCAN_PATIENCE, SPACING,
 };

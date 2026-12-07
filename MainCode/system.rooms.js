@@ -56,6 +56,9 @@ function clearSourceContainers(room) {
     // Only once the room runs on link miners (system.state RoomsAt5: RCL5, storage, 2+ links): before
     // that its harvesters (spawn.BuildCreeps) use the containers and would put them back.
     if (!(Memory.RoomsAt5 || []).includes(room.name)) return 0;
+    // The young rooms' controller container (room.upgradeContainer) goes with them: upgraders feed
+    // from the upgrade link now.
+    const removedController = require('room.upgradeContainer').remove(room) ? 1 : 0;
     const links = runtimeCache.find(room, FIND_MY_STRUCTURES, { filter: { structureType: STRUCTURE_LINK } });
     const containers = runtimeCache.find(room, FIND_STRUCTURES, { filter: { structureType: STRUCTURE_CONTAINER } });
     const minerals = runtimeCache.find(room, FIND_MINERALS);
@@ -70,12 +73,14 @@ function clearSourceContainers(room) {
             }
         }
     }
-    return removed;
+    return removed + removedController;
 }
 
 function manageRoomStructures(thisRoom) {
     const roomName = thisRoom.name;
     if ((Game.time + roomName.length * 37) % 500 === 0) clearSourceContainers(thisRoom);
+    // Young rooms: the container by the controller (room.upgradeContainer), placed and kept.
+    if ((Game.time + roomName.length * 13) % 50 === 0) require('room.upgradeContainer').run(thisRoom);
 
     // Empty lists are valid cached results, not a request to rescan every tick.
     const needsStructureRefresh = !Memory.linkList[roomName] ||

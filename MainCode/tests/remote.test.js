@@ -498,3 +498,20 @@ test('a room worth mining that a player off the whitelist reserves is contested 
     assert.deepEqual(Object.keys(g.Memory.remoteLost), ['E5N6']);
     assert.deepEqual(plain(g.Memory.remotePlan.E5N5.list).map(e => e.id), ['inv']);
 });
+
+test('a hands-off room (shardSeason E14S21, left to QzarSTB) is never planned; only on that shard', () => {
+    const { g, home, intel, remote } = world();
+    home.name = 'E15S21';
+    home.storage.pos.roomName = 'E15S21';
+    intel('E14S21', [['q', 22, 40]]);
+    intel('E16S21', [['p', 20, 20]]);
+    g.Game.shard = { name: 'shardSeason' };
+    remote.planHome(home);
+    const rooms = g.Memory.remotePlan.E15S21.list.map(e => e.r);
+    assert.ok(rooms.includes('E16S21'), JSON.stringify(rooms));
+    assert.ok(!rooms.includes('E14S21'), 'E14S21 left alone on shardSeason');
+    g.Game.shard = { name: 'shard2' };
+    g.Memory.remoteTrips = {};
+    remote.planHome(home);
+    assert.ok(g.Memory.remotePlan.E15S21.list.some(e => e.r === 'E14S21'), 'other shards unaffected');
+});

@@ -356,9 +356,18 @@ function contestable(intel) {
     return playerReserved(intel) && !require('system.harass').white(intel.r);
 }
 
+// Rooms left to a neighbour by agreement, per shard: never planned as remotes (so never contested or
+// harassed either). Creeps may still path through them. shardSeason E14S21: QzarSTB's future remote.
+const HANDS_OFF = { shardSeason: ['E14S21'] };
+function handsOff(roomName) {
+    const list = HANDS_OFF[Game.shard && Game.shard.name];
+    return !!list && list.includes(roomName);
+}
+
 // contesting: a player reservation we would contest doesn't rule the room out (planHome sorts it out).
 function eligibleRoom(roomName, intel, homeName, contesting) {
     if (!intel || !intel.c || !intel.s.length) return false;
+    if (handsOff(roomName)) return false;
     if (intel.o) return false;                                   // owned by anyone (us included: that's a home)
     if (playerReserved(intel) && !(contesting && contestable(intel))) return false; // reserved by a player
     if (intel.k || intel.tw) return false;                       // keeper rooms and towers need other roles

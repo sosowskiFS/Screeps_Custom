@@ -208,7 +208,7 @@ test('shardX keeps double the T3 boost target (not ghodium) and makes nothing fo
     assert.equal(labs.targets(1)[R('CATALYZED_KEANIUM_ALKALIDE')], 30000, 'Memory.settings.t3StockFactor overrides it');
 });
 
-test('production order: ranged, move, heal, tough, dismantle, repair, attack, then upgrade once all of those are stocked', () => {
+test('production order: the quad boosts (ranged, move, heal, tough) scarcest first, then dismantle, repair, attack, then upgrade once all of those are stocked', () => {
     const { labs } = world({ A: {} });
     const T3 = ['CATALYZED_KEANIUM_ALKALIDE', 'CATALYZED_ZYNTHIUM_ALKALIDE', 'CATALYZED_LEMERGIUM_ALKALIDE', 'CATALYZED_GHODIUM_ALKALIDE',
         'CATALYZED_ZYNTHIUM_ACID', 'CATALYZED_LEMERGIUM_ACID', 'CATALYZED_UTRIUM_ACID', 'CATALYZED_GHODIUM_ACID'].map(R);
@@ -220,7 +220,80 @@ test('production order: ranged, move, heal, tough, dismantle, repair, attack, th
     stock[R('CATALYZED_UTRIUM_ACID')] = 0;
     stock[R('CATALYZED_KEANIUM_ALKALIDE')] = 9e6;
     const order = plain(labs.candidates(stock, goal, false).list).map(c => c.p).filter(p => T3.includes(p));
-    assert.deepEqual(order, T3.slice(0, 7), 'fixed order whatever the stock; upgrade waits');
+    assert.deepEqual(order, [T3[1], T3[2], T3[3], T3[0], T3[4], T3[5], T3[6]],
+        'ranged (90% stocked) after the other quad boosts (empty, tied: in PRIORITY order); the rest in fixed order whatever the stock; upgrade waits');
     for (const p of T3.slice(0, 7)) stock[p] = 2e7;
     assert.deepEqual(plain(labs.candidates(stock, goal, false).list).map(c => c.p).filter(p => T3.includes(p)), [T3[7]]);
+});
+
+// shardX, 2026-12-06: E17N43's quads drained the tough boost; heal and move were plentiful.
+const QB = { tough: R('CATALYZED_GHODIUM_ALKALIDE'), ranged: R('CATALYZED_KEANIUM_ALKALIDE'), move: R('CATALYZED_ZYNTHIUM_ALKALIDE'), heal: R('CATALYZED_LEMERGIUM_ALKALIDE') };
+const attackBody = { tough: 16, ranged: 11, move: 10, heal: 13 };   // per member: a quad takes 1,920 / 1,320 / 1,200 / 1,560
+function attacking(g) { g.Game.shard.name = 'shardX'; g.Memory.attackQuads = { orders: { E17N43: { phase: 'assault', body: attackBody } } }; }
+
+test('quad boosts in quads\' worth of the running attack: the scarcest first, its whole recipe tree', () => {
+    const { g, labs } = world({ A: {} });
+    attacking(g);
+    const stock = { [QB.tough]: 5320, [QB.ranged]: 30659, [QB.heal]: 55985, [QB.move]: 52390,
+        [R('CATALYST')]: 17000, [R('HYDROXIDE')]: 80000, [R('GHODIUM')]: 5000, [R('OXYGEN')]: 20000,
+        [R('LEMERGIUM_ALKALIDE')]: 3220, [R('KEANIUM_OXIDE')]: 5000 };
+    const supply = plain(labs.quadSupply(stock, labs.targets(3)));
+    assert.equal(Math.round(supply[QB.tough] * 10) / 10, 2.8, 'tough: under 3 quads');
+    const goal = labs.targets(3);
+    const list = plain(labs.candidates(stock, goal, false).list).map(c => c.p);
+    assert.equal(list[0], R('GHODIUM_OXIDE'), 'tough\'s line first (GO, for GHO2): ' + JSON.stringify(list));
+    assert.ok(list.indexOf(R('KEANIUM_ALKALIDE')) < list.indexOf(R('CATALYZED_LEMERGIUM_ALKALIDE')), 'then ranged, before heal');
+    assert.equal(labs.lineOf(R('GHODIUM_OXIDE')), QB.tough);
+    assert.equal(labs.lineOf(R('HYDROXIDE')), null, 'OH feeds every line: none');
+});
+
+test('a tie never flips production: the line in production stays ahead', () => {
+    const { g, labs } = world({ A: {} });
+    attacking(g);
+    // Exactly as many quads of tough as of ranged.
+    const stock = { [QB.tough]: 1920 * 5, [QB.ranged]: 1320 * 5, [QB.heal]: 1560 * 40, [QB.move]: 1200 * 40,
+        [R('CATALYST')]: 1e5, [R('GHODIUM_ALKALIDE')]: 1e5, [R('KEANIUM_ALKALIDE')]: 1e5 };
+    const goal = labs.targets(1);
+    const first = () => plain(labs.candidates(stock, goal, false).list).map(c => c.p).find(p => p === QB.tough || p === QB.ranged);
+    g.Memory.labJobs = { A: { p: QB.tough, a: R('CATALYST'), b: R('GHODIUM_ALKALIDE'), since: 1 } };
+    assert.equal(first(), QB.tough);
+    g.Memory.labJobs = { A: { p: QB.ranged, a: R('CATALYST'), b: R('KEANIUM_ALKALIDE'), since: 1 } };
+    assert.equal(first(), QB.ranged);
+    // Making ranged, tough a little scarcer (under QUAD_STICKY): still ranged.
+    stock[QB.tough] = 1920 * 4.5;
+    assert.equal(first(), QB.ranged);
+});
+
+test('a room on a plentiful quad boost moves to a much scarcer one after its minimum run, and not for a small gap', () => {
+    const { g, labs } = world({ A: { [R('CATALYST')]: 50000, [R('LEMERGIUM_ALKALIDE')]: 50000, [R('GHODIUM_ALKALIDE')]: 50000 } });
+    attacking(g);
+    const store = g.Game.rooms.A.terminal.store;
+    store[QB.heal] = 1560 * 10; store[QB.tough] = 1920 * 8; store[QB.ranged] = 1320 * 30; store[QB.move] = 1200 * 30;
+    g.Memory.labJobs = { A: { p: QB.heal, a: R('CATALYST'), b: R('LEMERGIUM_ALKALIDE'), since: 1 } };
+    g.Game.time = labs.MIN_RUN + 100;
+    assert.equal(plain(labs.plan()).A.p, QB.heal, 'tough only 2 quads scarcer: heal kept');
+    store[QB.tough] = 1920 * 3;
+    g.Game.time = 100 + labs.MIN_RUN - 50;
+    g.Memory.labJobs.A.since = 200;
+    assert.equal(plain(labs.plan()).A.p, QB.heal, 'young: kept');
+    g.Game.time = 200 + labs.MIN_RUN;
+    assert.equal(plain(labs.plan()).A.p, QB.tough, '7 quads scarcer, run done: over to tough');
+    // Tough made up to just past heal: no switch back.
+    store[QB.tough] = 1920 * 10.4;
+    g.Game.time += labs.MIN_RUN;
+    assert.equal(plain(labs.plan()).A.p, QB.tough);
+});
+
+test('the dismantle boost joins the scarcest-first quad boosts while an attack order sends dismantlers, and only then', () => {
+    const { g, labs } = world({ A: {} });
+    attacking(g);
+    const DI = R('CATALYZED_ZYNTHIUM_ACID');
+    const stock = { [QB.tough]: 1920 * 20, [QB.ranged]: 1320 * 20, [QB.heal]: 1560 * 20, [QB.move]: 1200 * 20, [DI]: 0 };
+    const goal = labs.targets(3);
+    assert.equal(plain(labs.quadSupply(stock, goal))[DI], undefined, 'ranged quads: not one of them');
+    g.Memory.attackQuads.orders.E17N43.body = { tough: 10, ranged: 1, work: 18, move: 10, heal: 11 };
+    assert.equal(plain(labs.quadSupply(stock, goal))[DI], 0, 'dismantlers: in quads\' worth (18 x 30 x 4 a quad)');
+    stock[DI] = 18 * 30 * 4 * 2;
+    assert.equal(plain(labs.quadSupply(stock, goal))[DI], 2);
+    assert.equal(labs.lineOf(R('ZYNTHIUM_ACID')), DI, 'its line');
 });

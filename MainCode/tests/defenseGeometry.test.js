@@ -103,8 +103,14 @@ test('Harabi-level healing by a corner it can step round: hold (the old rule ord
     const s = setup({ stock: 3000, hostiles: quad });
     const p = s.staffing.plan(s.room, 320);
     assert.equal(p.mode, 'hold');
-    assert.equal(p.parts, 0);
-    assert.ok(p.defenders >= 2 && p.defenders <= s.staffing.HOLD_MAX);
+    assert.equal(p.defenders, s.staffing.HOLD_MAX, 'four ramparts reach where it stands');
+    assert.equal(p.parts, 65, 'boosted, those four beat it there: pushed off, not left on the wall');
+    // Short of that stock: no boosts, as before.
+    const short = setup({ stock: 1000, hostiles: quad });
+    const q = short.staffing.plan(short.room, 320);
+    assert.equal(q.mode, 'hold');
+    assert.equal(q.parts, 0);
+    assert.ok(q.defenders >= 2 && q.defenders <= short.staffing.HOLD_MAX);
     // The same room without a closed ring (no geometry): every defender on the easiest target, the cap.
     const open = setup({ stock: 3000, hostiles: quad });
     delete open.room.getTerrain;
@@ -112,19 +118,52 @@ test('Harabi-level healing by a corner it can step round: hold (the old rule ord
     assert.equal(open.staffing.needed(open.room, 320), 8);
 });
 
-test('Harabi with his speech trusted: his committed squad only, sized for a 1,000 burst, not to out-heal it', () => {
+test('Harabi with his speech trusted: his committed squad only, sized for what moves it past its healing', () => {
+    const trusted = quad => {
+        const s = setup({ stock: 3000, hostiles: quad });
+        const harabi = s.h.load('combat.harabi');
+        const intel = s.h.load('combat.intel').roomIntel(s.room);
+        harabi.observe = () => ({ trusted: true, speakers: [], his: intel.threats });
+        harabi.commitSquad = () => ({ members: intel.threats });
+        return s;
+    };
     const { g } = setup();
-    const quad = members(g, [[12, 18], [11, 18], [12, 19]], { healerHeal: 32 });
-    const s = setup({ stock: 3000, hostiles: quad });
+    // No healing: the towers alone land ~1,035+ on any spot by these walls, the floor of 1.
+    let s = trusted(members(g, [[12, 18], [11, 18], [12, 19]], { healerHeal: 0, rangerHeal: 0 }));
+    let p = s.staffing.plan(s.room, 320);
+    assert.equal(p.mode, 'deny');
+    assert.equal(p.parts, 0);
+    assert.equal(s.staffing.needed(s.room, 320), 1);
+    // 3,312 healing on each member: a push past it is out of reach by the corner, a hold; boosted, the four
+    // ramparts by where it stands beat it there. It used to ask for the 1,000 raw alone and fire the towers
+    // into healing that cancelled them.
+    s = trusted(members(g, [[12, 18], [11, 18], [12, 19]], { healerHeal: 32 }));
+    p = s.staffing.plan(s.room, 320);
+    assert.equal(p.mode, 'hold');
+    assert.equal(p.defenders, s.staffing.HOLD_MAX);
+    assert.equal(p.parts, 47);
+});
+
+// shardX E28N31 (2026-12-04): his quad (two 40-RANGED T3 members, two hybrids of 20 RANGED and 20 XLHO2
+// HEAL; no TOUGH) parked by a corner one rampart reaches and wore it down. Sized for a 1,000 burst past
+// its 1,920 healing, that corner (and 17 like it) was out of reach: hold, nothing boosted.
+test('Harabi by a corner one rampart reaches: sized for a push, one boosted defender there beats it', () => {
+    const { g } = setup();
+    const hybrid = (id, x, y) => ({ id, x, y, body: [].concat(part(g.RANGED_ATTACK, 20, 'XKHO2'), part(g.MOVE, 10), part(g.HEAL, 20, 'XLHO2')) });
+    const shooter = (id, x, y) => ({ id, x, y, body: [].concat(part(g.RANGED_ATTACK, 40, 'XKHO2'), part(g.MOVE, 10)) });
+    // Diagonal off the ring's north-west corner (15,15): only the corner rampart is within 3 of 12,12.
+    const quad = [shooter('a', 12, 12), shooter('b', 12, 11), hybrid('c', 11, 12), hybrid('d', 11, 11)];
+    const s = setup({ stock: 3000, towersAt: [[22, 22], [23, 22], [22, 23]], hostiles: quad });
     const harabi = s.h.load('combat.harabi');
     const intel = s.h.load('combat.intel').roomIntel(s.room);
     harabi.observe = () => ({ trusted: true, speakers: [], his: intel.threats });
     harabi.commitSquad = () => ({ members: intel.threats });
+    assert.equal(harabi.moveNeed(intel.threats.find(t => t.id === 'a')), 434, 'a full 5,000-hit member: under 3,700 in 3 ticks');
     const p = s.staffing.plan(s.room, 320);
-    // The towers alone land ~1,035+ on any spot by these walls: no defender needed for the burst, the floor of 1.
-    assert.equal(p.mode, 'deny');
-    assert.equal(p.parts, 0);
-    assert.equal(s.staffing.needed(s.room, 320), 1);
+    assert.equal(p.mode, 'boost', 'every spot beaten, boosted');
+    assert.ok(p.parts > 0 && p.parts <= 32, 'one defender at the corner, boosted: ' + p.parts);
+    s.staffing.needed(s.room, 320);
+    assert.equal(s.staffing.boostShortfall(s.room), p.parts);
 });
 
 test('an enemy inside the ring: the old rule (every defender on it)', () => {

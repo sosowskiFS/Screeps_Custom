@@ -1,4 +1,4 @@
-// creep.xBoostHauler — carries T3 boosts (XGH2O, XKHO2) from a shardX room's sponsor to the room
+// creep.xBoostHauler — carries T3 boosts (XGH2O and the quads' XGHO2, XKHO2, XZHO2, XLHO2) from a shardX room's sponsor to the room
 // (system.xBoost). CARRY+MOVE only: its cargo is worth far more than its body, so it never fights.
 //   Home shard: loads memory.load from the home's terminal/storage (homeStep, called by
 //     system.shardX.portalStep), then walks to the corner portal, kiting anything armed on the way
