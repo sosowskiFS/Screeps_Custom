@@ -421,6 +421,41 @@ test('after a border hop it waits longer when it cannot see the room it left, an
     assert.equal(waits(), false);
 });
 
+test('blind after a hop it backs off from where it came in before waiting; with sight of the room it left it does not', () => {
+    const { h, g } = setup();
+    const tactics = h.load('combat.tactics');
+    h.load('combat.intel').assess = () => ({ heal: 0, dps: 0 });
+    g.Game.map.findRoute = () => ({});
+    const searches = [];
+    g.PathFinder = {
+        CostMatrix: function () { this.set = () => {}; },
+        search: (from, goals, opts) => { searches.push({ goals, opts }); return { path: [{ x: from.x + 1, y: from.y }] }; },
+    };
+    g.RoomPosition = function (x, y, roomName) { Object.assign(this, { x, y, roomName }); };
+    const moves = [];
+    // Fled west out of R1 (crossed at 0,12): it came into R0 at 49,12, and stands 2 inside.
+    const creep = { name: 'hz', hits: 800, hitsMax: 800, body: [], room: { name: 'R0' }, memory: { hop: { r: 'R1', x: 0, y: 12, t: g.Game.time } },
+        pos: { x: 47, y: 12, getDirectionTo: () => 7 }, move: d => moves.push(d) };
+    assert.deepEqual(plain(tactics.hopArrival(creep.memory.hop)), { x: 49, y: 12 });
+    assert.equal(tactics.hopWait(creep), true);
+    assert.deepEqual(moves, [7], 'steps away from the crossing');
+    assert.equal(searches[0].opts.flee, true);
+    assert.equal(searches[0].goals[0].range, tactics.BLIND_GAP);
+    assert.deepEqual([searches[0].goals[0].pos.x, searches[0].goals[0].pos.y], [49, 12]);
+    // BLIND_GAP away: it only waits.
+    creep.pos.x = 49 - tactics.BLIND_GAP;
+    moves.length = 0;
+    assert.equal(tactics.hopWait(creep), true);
+    assert.deepEqual(moves, [], 'far enough: holds there');
+    // It can see R1 (nothing armed by the crossing): no back-off, and back in after the short wait.
+    creep.pos.x = 47;
+    h.load('combat.intel').roomIntel = () => ({ threats: [] });
+    g.Game.rooms.R1 = { name: 'R1', find: () => [] };
+    g.Game.time += tactics.HOP_WAIT;
+    assert.equal(tactics.hopWait(creep), false);
+    assert.deepEqual(moves, []);
+});
+
 test('E19N44 harassers beat two of Kalgen\'s 5 RANGED_ATTACK + 5 HEAL guards; other homes keep the cheap body', () => {
     const { g, harass } = setup();
     const strong = plain(harass.body(12900, 'E19N44'));
@@ -517,4 +552,40 @@ test('a decoy of ours held by their armed guard gets guards sized to beat it, ga
     hostiles = [{ owner: { username: 'Kalgen' }, body: part('ranged_attack', 1) }];
     harass.observe(decoy);
     assert.equal(g.Memory.remoteLost.D, undefined);
+});
+
+test('standing orders: on shardSeason E18S22 keeps one cheap harasser on each of Shylo132 three southern remotes, E15S21 on E15S19', () => {
+    const { g, harass } = setup();
+    g.Game.shard = { name: 'shardSeason' };
+    g.Memory.remotePlan = {};
+    g.Game.rooms.E18S22 = { name: 'E18S22', controller: { my: true }, energyCapacityAvailable: 2300 };
+    g.Game.rooms.E15S21 = { name: 'E15S21', controller: { my: true }, energyCapacityAvailable: 1800 };
+    assert.deepEqual(plain(harass.orderedRooms('E18S22')), ['E16S23', 'E15S23', 'E15S22']);
+    assert.deepEqual(plain(harass.orderedRooms('E15S21')), ['E15S19']);
+    const first = harass.spawnOrder('E18S22');
+    assert.equal(first.room, 'E16S23');
+    assert.equal(first.memory.destination, 'E16S23');
+    assert.deepEqual(plain(first.body).sort(), ['heal', 'move', 'move', 'move', 'move', 'ranged_attack', 'ranged_attack', 'ranged_attack'], 'the usual 900-energy body');
+    harass.spawned('E16S23', 'harasser');
+    g.Game.creeps = { a: { memory: { priority: 'harasser', destination: 'E16S23' } } };
+    assert.equal(harass.spawnOrder('E18S22').room, 'E15S23');
+    harass.spawned('E15S23', 'harasser');
+    g.Game.creeps.b = { memory: { priority: 'harasser', destination: 'E15S23' } };
+    assert.equal(harass.spawnOrder('E18S22').room, 'E15S22');
+    harass.spawned('E15S22', 'harasser');
+    g.Game.creeps.c = { memory: { priority: 'harasser', destination: 'E15S22' } };
+    assert.equal(harass.spawnOrder('E18S22'), null, 'one out per room');
+    assert.equal(harass.spawnOrder('E15S21').room, 'E15S19', 'E15S21: its one room');
+    harass.spawned('E15S19', 'harasser');
+    assert.equal(harass.spawnOrder('E15S21'), null, 'none again before the gap');
+    g.Game.creeps = {};
+    g.Game.time += harass.HARASS_GAP;
+    assert.equal(harass.spawnOrder('E18S22').room, 'E16S23');
+    // E15S23 is also E15S21's contested remote: under E18S22's order, E15S21 leaves it alone.
+    g.Memory.remoteLost = { E15S23: { h: 'E15S21', n: 0, c: 1, p: g.Game.time, by: 'Shylo132', res: 1, t: g.Game.time } };
+    g.Memory.harassOrders.E15S19 = g.Game.time + 100;
+    assert.equal(harass.spawnOrder('E15S21'), null, 'not E15S23: E18S22 harasses it');
+    assert.equal(harass.spawnOrder('H'), null, 'other homes: no orders');
+    g.Game.shard = { name: 'shard2' };
+    assert.deepEqual(plain(harass.orderedRooms('E18S22')), [], 'other shards: none');
 });

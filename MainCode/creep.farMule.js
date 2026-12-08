@@ -21,8 +21,11 @@ let creep_farMule = {
             creep.memory.storing = false;
         }
 
-        // Stay out of fights our guards are not winning; only the outbound trip targets the remote room.
+        // Its remote on alert (everyone waits at home): whatever it has picked up comes home and is delivered.
         const workRoom = targetFlag ? targetFlag.pos.roomName : creep.memory.destination;
+        if (!creep.memory.storing && carryUsed > 0 && workRoom && remoteMining.isDisabled(workRoom)) creep.memory.storing = true;
+
+        // Stay out of fights our guards are not winning; only the outbound trip targets the remote room.
         if (combat.avoidDanger(creep, creep.memory.storing ? null : workRoom)) {
             return;
         }

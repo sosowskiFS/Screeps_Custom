@@ -95,7 +95,7 @@ test('a base room panel shows its Room CPU and its share of the shard', () => {
     assert.ok(texts.some(([value]) => value === '3.5 (35%)'), 'the rounded room average and its share of the shard (10)');
 });
 
-test('map cards for rooms we know of: other players first, then our remotes (off when disabled), reserved, keeper, scouted', () => {
+test('map cards for rooms we know of: other players first, then our remotes (alert shown), reserved, keeper, scouted', () => {
     const { g, h } = setup();
     g.Memory.settings = { visuals: true };
     g.Game.time = 100000;
@@ -118,7 +118,7 @@ test('map cards for rooms we know of: other players first, then our remotes (off
     assert.equal(cards[0].name, 'RIVAL', 'other players first');
     assert.ok(by.RIVAL.main.includes('Harabi') && by.RIVAL.side.includes('3'));
     assert.ok(by.MINE.main.includes('2/2') && by.MINE.main.includes('HOME'));
-    assert.ok(by.DOWN.side.includes('OFF') && by.DOWN.alarm, 'disabled and attacked');
+    assert.ok(by.DOWN.side.includes('ALERT x2') && by.DOWN.alarm, 'on alert and attacked');
     assert.ok(by.RES.main.includes('Someone'));
     assert.equal(by.SK.main, 'SK');
     assert.ok(by.FAR.faint && by.FAR.main === '2 src' && by.FAR.age === '50k ago');

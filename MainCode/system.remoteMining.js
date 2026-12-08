@@ -17,10 +17,14 @@
 //         to them.
 //         A room another player reserves (off the whitelist) whose sources would make the plan is
 //         contested instead: system.harass sends the home's harassers and a reserver to take it over.
-// Safety: player attacks register strikes per room (Memory.remoteStatus). A struck room
-//         stops spawning for an escalating back-off, and only resumes after it has been
-//         seen clear (observer, passing creep, or scout) once the back-off has passed.
-//         Strikes expire after STRIKE_DECAY quiet ticks once the back-off is over, seen or not.
+// Safety: an armed player creep in a remote we can't beat there raises an alert for the room
+//         (Memory.remoteStatus). While it lasts the room's workers wait at home (combat.tactics.avoidDanger)
+//         and nothing new is spawned for it; a scout (or the home's observer) keeps the room in sight,
+//         and the alert ends once the room has been seen clear HOLD ticks after their last sighting.
+//         HOLD starts at HOLD_BASE and doubles with each alert within RECENT ticks of the one
+//         before, MAX_HOLD at most. The room is never dropped from the plan: the old strikes backed a
+//         room off for up to 50,000 ticks and dropped it after 4, so a rival's guard walking through
+//         now and then kept it shut (shardSeason: E18S22 and E15S21 lost every remote to Shylo132).
 //         A shardX decoy of ours is always in sight, and the cheapest remote there is (no reservation
 //         to pay for): DECOY_QUIET ticks with no attack and it is back in the plan, whatever its
 //         strikes. shardX E22N31, reclaimed, had 8,700 ticks of back-off left 39,000 ticks after its
@@ -52,11 +56,10 @@ const TRIP_TTL = 50000;            // cached round trips (terrain paths barely c
 const PATHS_PER_PLAN = 10;         // new path searches per tick; a big first plan spreads out
 const SLOTS = ['', '2', '3', '4', '5', '6', '7', '8', '9'];
 // Disable system
-const INCIDENT_GAP = 100;          // events closer than this are one incident
-const BASE_BACKOFF = 1500;         // first strike: about one creep lifetime
-const MAX_BACKOFF = 50000;
-const STRIKE_DECAY = 30000;        // quiet this long: strikes reset
-const MAX_STRIKES = 4;             // planner drops the room until strikes decay
+const INCIDENT_GAP = 100;          // sightings closer than this are one alert
+const HOLD_BASE = 50;              // a first alert: clear this long after their last sighting
+const MAX_HOLD = 400;
+const RECENT = 3000;               // alerts this close together lengthen the hold; quiet this long: forgotten
 const DECOY_QUIET = 500;
 const DECOY_LOOK = 10;             // ticks between looks at decoys for armed visitors (system.harass)           // a decoy of ours with no attack for this long is mined again
 
@@ -134,53 +137,56 @@ function status(roomName) {
     return mem('remoteStatus')[roomName];
 }
 
-// Strikes expire by time alone: a room quiet for STRIKE_DECAY ticks, with its back-off over, is
-// forgotten whether or not anyone sees it. They used to reset only when the room was seen clear,
-// and a room dropped at MAX_STRIKES is no longer mined or looked at, so its strikes never reset
-// (shard2: E28N18 still on 99 strikes 61,000 ticks after its last incident).
+// Alerts are forgotten RECENT ticks after their last sighting, seen clear or not, and holds from before
+// the switch to alerts (back-offs of up to 50,000 ticks) are cut to MAX_HOLD. Every 100 ticks.
 function expireStrikes() {
     const all = mem('remoteStatus');
     for (const name of Object.keys(all)) {
         const st = all[name];
-        if (Game.time - st.last > STRIKE_DECAY && Game.time >= st.until) delete all[name];
+        if (st.until > st.last + MAX_HOLD) st.until = st.last + MAX_HOLD;
+        if (Game.time - st.last > RECENT && Game.time >= st.until) delete all[name];
     }
 }
 
-function backoff(strikes) {
-    return Math.min(BASE_BACKOFF * Math.pow(2, Math.max(0, strikes - 1)), MAX_BACKOFF);
+// How long after their last sighting the room must be seen clear, for the strikes-th alert in a row.
+function hold(strikes) {
+    return Math.min(HOLD_BASE * Math.pow(2, Math.max(0, strikes - 1)), MAX_HOLD);
 }
 
-// Register a hostile incident. Repeats within INCIDENT_GAP extend the current one; a new
-// incident adds a strike and doubles the back-off.
+// An armed player creep seen in the remote (or a miner attacked, or the room taken). Sightings within
+// INCIDENT_GAP of the last are the same alert and keep the hold running from now; a new alert within
+// RECENT of the last doubles it (strikes: alerts in a row), a later one starts again at HOLD_BASE.
 function noteIncident(roomName, reason) {
     const all = mem('remoteStatus');
     let st = all[roomName];
     if (!st) st = all[roomName] = { strikes: 0, last: -Infinity, until: 0 };
     const continuing = Game.time - st.last < INCIDENT_GAP;
     if (!continuing) {
-        if (Game.time - st.last > STRIKE_DECAY) st.strikes = 0;
+        if (Game.time - st.last > RECENT) st.strikes = 0;
         st.strikes++;
-        const message = Game.time + ' : remote ' + roomName + ' disabled (' + reason + '), strike ' + st.strikes +
-            ', ' + backoff(st.strikes) + ' ticks';
+        const message = Game.time + ' : remote ' + roomName + ' alert (' + reason + '), ' + st.strikes +
+            ' in a row, clear ' + hold(st.strikes) + ' ticks after their last sighting';
         Memory.LastNotification = message;
         console.log(message);
     }
     st.last = Game.time;
     st.reason = reason;
-    st.until = Math.max(st.until, Game.time + backoff(st.strikes));
+    st.until = Math.min(Math.max(st.until, Game.time + hold(st.strikes)), Game.time + MAX_HOLD);
     delete st.clear;
 }
 
-// Disabled while backing off, and afterwards until the room has been seen clear.
+// On alert: from the first sighting until the room is seen clear once its hold has run. Its workers wait
+// at home meanwhile (combat.tactics.avoidDanger) and nothing new is spawned for it.
 function isDisabled(roomName) {
     const st = status(roomName);
     if (!st) return false;
     return Game.time < st.until || !(st.clear >= st.until);
 }
 
+// On alert and out of sight: a scout goes to watch it (creep.farScout stays there until the all-clear),
+// or the home's observer looks.
 function needsProbe(roomName) {
-    const st = status(roomName);
-    return !!st && Game.time >= st.until && !(st.clear >= st.until);
+    return isDisabled(roomName) && !Game.rooms[roomName];
 }
 
 // Can our creeps work this room at all? Not while another player owns or reserves its controller:
@@ -206,10 +212,12 @@ function inspectRoom(room) {
         noteIncident(room.name, 'claimed by ' + controller.owner.username);
         return;
     }
+    // Armed player creeps (not healers alone, not Invaders: the guards handle those) our side there doesn't beat.
     const intel = combatIntel.roomIntel(room);
-    if (intel.players && intel.verdict !== 'win') {
-        const owner = intel.threats.find(c => c.owner.username !== 'Invader').owner.username;
-        noteIncident(room.name, 'attacked by ' + owner);
+    const armed = intel.players && intel.verdict !== 'win' &&
+        intel.threats.find(c => c.owner.username !== 'Invader' && combatIntel.assess(c).dps > 0);
+    if (armed) {
+        noteIncident(room.name, 'attacked by ' + armed.owner.username);
         return;
     }
     const st = status(room.name);
@@ -222,12 +230,12 @@ function inspectRoom(room) {
         return;
     }
     if (st && Game.time >= st.until && !(st.clear >= st.until)) {
-        st.clear = Game.time; // back-off over and seen clear: resume
-        const message = Game.time + ' : remote ' + room.name + ' re-enabled after strike ' + st.strikes;
+        st.clear = Game.time; // hold over and seen clear: back to work
+        const message = Game.time + ' : remote ' + room.name + ' clear (' + (Game.time - st.last) + ' ticks after their last sighting)';
         Memory.LastNotification = message;
         console.log(message);
     }
-    if (st && st.clear >= st.until && Game.time - st.last > STRIKE_DECAY) {
+    if (st && st.clear >= st.until && Game.time - st.last > RECENT) {
         delete mem('remoteStatus')[room.name];
     }
 }
@@ -357,8 +365,8 @@ function contestable(intel) {
 }
 
 // Rooms left to a neighbour by agreement, per shard: never planned as remotes (so never contested or
-// harassed either). Creeps may still path through them. shardSeason E14S21: QzarSTB's future remote.
-const HANDS_OFF = { shardSeason: ['E14S21'] };
+// harassed either). Creeps may still path through them. shardSeason E14S21 and E13S21: QzarSTB's.
+const HANDS_OFF = { shardSeason: ['E14S21', 'E13S21'] };
 function handsOff(roomName) {
     const list = HANDS_OFF[Game.shard && Game.shard.name];
     return !!list && list.includes(roomName);
@@ -372,10 +380,7 @@ function eligibleRoom(roomName, intel, homeName, contesting) {
     if (playerReserved(intel) && !(contesting && contestable(intel))) return false; // reserved by a player
     if (intel.k || intel.tw) return false;                       // keeper rooms and towers need other roles
     if (Memory.blockedRooms && Memory.blockedRooms.indexOf(roomName) !== -1) return false;
-    // Struck out: not mined until the strikes decay. A contested room stays contested whatever its
-    // strikes: its harassers only come less often the more they are beaten (system.harass.harassGap).
-    const st = status(roomName);
-    if (st && st.strikes >= MAX_STRIKES && !(contesting && playerReserved(intel))) return false;
+    // Alerts never take a room out of the plan: only spawning for it waits (isDisabled).
     return require('room.status').accessible(homeName, roomName);
 }
 
@@ -572,8 +577,11 @@ function needsScout(home) {
 // list); otherwise the observer's normal sweep.
 function observeRequest(homeName) {
     if (!enabled(homeName)) return undefined;
-    for (const roomName of nearbyRooms(homeName)) {
-        if (needsProbe(roomName)) return roomName;
+    // A room on alert every other tick (the other ticks keep the normal sweep going while one is camped).
+    if (Game.time % 2 === 0) {
+        for (const roomName of nearbyRooms(homeName)) {
+            if (isDisabled(roomName)) return roomName;
+        }
     }
     return scoutTargets(homeName)[0];
 }
@@ -582,7 +590,7 @@ function observeRequest(homeName) {
 
 function run() {
     if (Game.time % 100 === 0) refreshVisibleIntel();
-    if (Game.time % 1000 === 0) expireStrikes();
+    if (Game.time % 100 === 0) expireStrikes();
     if (Game.time % APPLY_INTERVAL === 0) clearQuietAttacks();
 
     const seen = new Set();
@@ -638,7 +646,7 @@ function run() {
 }
 
 module.exports = { routeLength, SCOUT_ROUTE_MAX, expireStrikes, clearQuietAttacks, enabled,
-    run, recordIntel, noteIncident, isDisabled, workable, reachable, cutOff, needsProbe, needsScout, scoutTargets, observeRequest,
+    run, recordIntel, noteIncident, isDisabled, hold, HOLD_BASE, MAX_HOLD, RECENT, workable, reachable, cutOff, needsProbe, needsScout, scoutTargets, observeRequest,
     planHome, applyPlan, roundTrip, muleCapacity, inspectRoom, tripFor, SOURCE_RATE, nodes, target, nodeRef, guardRef, rescoutAge,
     haul, haulFor, netGain, worthMining, replanNear, contestable,
 };

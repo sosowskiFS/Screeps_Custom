@@ -17,9 +17,11 @@
 //             - Safe mode: the squad in the field is recalled; nothing spawns until it is about to end.
 //             - Ends: boosts dry (BOOSTS_DRY ticks unable to boost the next quad, none out), or too many
 //               losses (LOSS_SQUAD members of one squad, or LOSS_TOTAL over the order, killed).
-//   camp      once nothing of its is left but ramparts, walls and roads: unboosted campers (creep.attackCamp)
-//             sit in the room so nothing is rebuilt, and while the room is secure a declaimer is sent each
-//             time the controller can be attacked again, to run its downgrade timer down faster.
+//   camp      once nothing of its is left but ramparts, walls, roads and his storage and terminal (spared:
+//             combat.siege.spared): unboosted campers (creep.attackCamp) sit in the room so nothing is rebuilt,
+//             and while the room is secure a declaimer is sent each time the controller can be attacked again,
+//             to run its downgrade timer down faster, and looters (creep.attackLooter) while his storage,
+//             terminal and ruins hold anything: as many as carry it home within their lives, up to LOOTERS.
 //             - Ends: the controller is no longer owned (declaimed: done), or a camper is killed or driven
 //               out (the room isn't held: give it up before it drains our rooms).
 const siege = require('combat.siege');
@@ -41,6 +43,7 @@ const LOSS_SQUAD = 2;             // members of one squad killed: the plan is wr
 const LOSS_TOTAL = 4;             // members killed over the whole order
 const CAMPERS = 2;
 const SECURE_TICKS = 50;          // campers in the room and no armed hostile seen this long: secure
+const LOOTERS = 10;               // looters out at once at most
 const CLAIM_BLOCK = 1000;         // CONTROLLER_ATTACK_BLOCKED_UPGRADE: ticks between controller attacks
 const HISTORY = 20;
 const ROOM_NAME = /^[WE]\d+[NS]\d+$/;
@@ -76,7 +79,8 @@ function log(o, text) { console.log('[attack] ' + o.home + ' -> ' + o.target + '
 // The order is over: every creep of it goes home (quads unboost), and the result is kept.
 function end(o, result) {
     log(o, 'done: ' + result);
-    for (const c of members(o.target)) if (c.memory) c.memory.attackRecall = 1;
+    // Declaimed: the looters carry on while there is loot (creep.attackLooter); any other end recalls them too.
+    for (const c of members(o.target)) if (c.memory && !(result === 'declaimed' && role(c) === 'looter')) c.memory.attackRecall = 1;
     const s = state();
     s.done.unshift({ target: o.target, home: o.home, result, since: o.since, at: Game.time, lost: o.lost || 0, phase: o.phase });
     s.done.length = Math.min(s.done.length, HISTORY);
@@ -104,6 +108,7 @@ function members(target) { index(); return byTarget[target] || []; }
 function role(c) { return c.memory.attackRole || 'quad'; }
 function campers(o) { return members(o.target).filter(c => role(c) === 'camper'); }
 function declaimers(o) { return members(o.target).filter(c => role(c) === 'declaimer'); }
+function looters(o) { return members(o.target).filter(c => role(c) === 'looter'); }
 
 // Deaths: a creep of the order gone before its time (not recalled, not a declaimer done with its attack).
 function countLosses(o) {
@@ -133,8 +138,8 @@ function countLosses(o) {
         } else if (s.r === 'camper' && o.phase === 'camp') {
             end(o, 'a camper was killed: the room is not held');
             return false;
-        } else if (s.r === 'declaimer') {
-            log(o, 'declaimer ' + name + ' killed');
+        } else if (s.r === 'declaimer' || s.r === 'looter') {
+            log(o, s.r + ' ' + name + ' killed');
             if (o.camp) o.camp.hostileAt = Game.time;
         }
     }
@@ -202,7 +207,8 @@ function look(o) {
     }
     // No owner (any more): nothing left to take.
     if (!c || !c.owner) { end(o, o.phase === 'camp' ? 'declaimed' : 'the room is not claimed'); return; }
-    if (o.phase === 'assault' && !v.structures.length) { startCamp(o); return; }
+    // Nothing left to break (his storage and terminal are spared once their ramparts are gone: looted).
+    if (o.phase === 'assault' && !siege.toBreak(v).length) { startCamp(o); return; }
     if (o.phase === 'camp') { watchCamp(o, room, v); return; }
     if (o.avoid) liftAvoid(o, v);
     // The plan's first barrier broken: plan the next step now (a 2x2 gap may still need its neighbour).
@@ -421,7 +427,11 @@ function watchCamp(o, room, v) {
     if (v.hostiles.length) camp.hostileAt = Game.time;
     if (inside.length) { if (camp.inSince === undefined) camp.inSince = Game.time; }
     else delete camp.inSince;
-    if (v.structures.length) camp.rebuilt = v.structures.length; else delete camp.rebuilt;
+    const rebuilt = siege.toBreak(v).length;
+    if (rebuilt) camp.rebuilt = rebuilt; else delete camp.rebuilt;
+    // What is left to loot: his storage, terminal and ruins (creep.attackLooter.stores).
+    camp.loot = require('creep.attackLooter').stores(room).reduce((n, s) => n + s.store.getUsedCapacity(), 0);
+    camp.lootAt = Game.time;
     o.status = 'camping (' + inside.length + ' in' + (secure(o) ? ', secure' : '') +
         (o.intel.level !== undefined ? ', RCL ' + o.intel.level + ' downgrade ' + o.intel.downgrade : '') + ')';
 }
@@ -455,17 +465,22 @@ function travelTicks(o) {
 function lead(o) {
     return Math.ceil(4 / homeSpawns(o.home)) * SPAWN_TICKS + BOOST_TICKS + travelTicks(o) + LEAD_MARGIN;
 }
-function boostNeed(body, count = 4) {
-    const parts = siege.parts(body);
-    const need = require('system.guardBoosts').requirements(parts);
-    for (const r in need) need[r] *= count;
+// For the members in spawn slots `slots` (a count: the first that many): a split squad's (combat.siege
+// dismantler) front and back pairs differ.
+function boostNeed(body, slots = 4) {
+    const list = typeof slots === 'number' ? [0, 1, 2, 3].slice(0, slots) : slots;
+    const need = {};
+    for (const i of list) {
+        const one = require('system.guardBoosts').requirements(siege.parts(siege.memberBody(body, i)));
+        for (const r in one) need[r] = (need[r] || 0) + one[r];
+    }
     return need;
 }
 // Minerals for the next squad (or what its unboosted members still take), per home; for system.guardBoosts.
 function boostNeeds() {
     const out = [];
     for (const o of Object.values(orders())) {
-        if (o.phase !== 'assault' || !o.body || !o.body.ranged || !Game.rooms[o.home]) continue;
+        if (o.phase !== 'assault' || !o.body || !(o.body.ranged || o.body.work) || !Game.rooms[o.home]) continue;
         const forming = o.squads.find(q => !q.done);
         const need = forming ? remainingNeed(o, forming) : !blocked(o) ? boostNeed(o.body) : {};
         // Leased for the whole assault, not only once the next squad is due: the labs hold its compounds
@@ -478,7 +493,9 @@ function boostNeeds() {
 function remainingNeed(o, q) {
     const out = squadMembers(q.id);
     const missing = Math.max(0, 4 - out.length - (q.lost || 0));
-    const need = missing > 0 ? boostNeed(q.body || o.body, missing) : {};
+    // Its slots not out yet (the first `missing` of them: a lost one's slot isn't kept).
+    const have = new Set(out.map(c => c.memory.attackSlot || 0));
+    const need = missing > 0 ? boostNeed(q.body || o.body, [0, 1, 2, 3].filter(i => !have.has(i)).slice(0, missing)) : {};
     for (const c of out) if (!c.memory.guardBoostDone && c.body && c.body.length) {
         const left = require('system.guardBoosts').requirements(c.body);
         for (const r in left) need[r] = (need[r] || 0) + left[r];
@@ -496,6 +513,36 @@ function due(o) {
     if (!live.length) return true;
     const ttl = Math.max(...live.map(q => Math.min(...squadMembers(q.id).map(c => c.ticksToLive || 1500))));
     return ttl <= lead(o);
+}
+// Of `need`, a compound neither the home holds (above the guard quads' reserve) nor the rest of the shard can
+// send it (system.xBoost.donors, each keeping its own reserve: donorSpare; on cooldown or not). Only that is
+// "dry": in stock elsewhere it is on its way (supply). The order ended as dry with E19N44 at 96 XKHO2 while
+// E32N45 alone held 17,800 (2026-12-07).
+function empireShort(o, need) {
+    const boosts = require('system.guardBoosts'), xBoost = require('system.xBoost');
+    const room = Game.rooms[o.home];
+    const guard = (Memory.guardBoosts && Memory.guardBoosts.rooms[o.home] && Memory.guardBoosts.rooms[o.home].guardNeed) || {};
+    const donors = room ? xBoost.donors(room) : [];
+    for (const r in need) {
+        let have = boosts.stock(room, r) - (guard[r] || 0);
+        for (const d of donors) { if (have >= need[r]) break; have += xBoost.donorSpare(d, r); }
+        if (have < need[r]) return r;
+    }
+    return null;
+}
+// Every SUPPLY_EVERY ticks in the assault: the home asks the rest of the shard by terminal for SUPPLY_SQUADS
+// squads' compounds on top of its reservations (system.xBoost.gather: each donor keeping its own reserve).
+// The general mineral queue (market.FindBuyers) sent once per 100 ticks per donor, only from terminal stock
+// above 5,000, and stalled behind a queue head that had no terminal.
+const SUPPLY_EVERY = 10;
+const SUPPLY_SQUADS = 1;          // beyond the reserved (forming or next) squad: two squads' worth in all
+function supply(o) {
+    if (o.phase !== 'assault' || !o.body || Game.time % SUPPLY_EVERY) return;
+    const home = Game.rooms[o.home];
+    if (!home || !home.terminal) return;
+    const want = boostNeed(o.body);
+    for (const r in want) want[r] *= SUPPLY_SQUADS;
+    if (require('system.xBoost').gather(home, want, new Set(), ' attack on ' + o.target)) o.supplyAt = Game.time;
 }
 function stockShort(o, need) {
     const boosts = require('system.guardBoosts');
@@ -523,6 +570,28 @@ function declaimerDue(o) {
     const ahead = declaimerBody(o).length * 3 + travelTicks(o) + LEAD_MARGIN;
     return (o.intel.blockedUntil || 0) - Game.time <= ahead;
 }
+function looterBody(o) {
+    const pairs = Math.max(1, Math.min(25, Math.floor(capacity(o.home) / 100)));
+    return [].concat(Array(pairs).fill(CARRY), Array(pairs).fill(MOVE));
+}
+// Looters to send now: the room secure and out of safe mode, loot left (as last seen), and fewer out (with a
+// round trip of life left) than carry it home within their lives: each carries 50 a CARRY a round trip
+// (twice the walk, and a little to load and unload), as many round trips as its life holds.
+function lootersWanted(o) {
+    const camp = o.camp;
+    if (o.phase !== 'camp' || !camp || !(camp.loot > 0) || !secure(o) || safeModeLeft(o) > 0) return 0;
+    const trip = 2 * travelTicks(o) + 20;
+    const life = typeof CREEP_LIFE_TIME === 'number' ? CREEP_LIFE_TIME : 1500;
+    const trips = Math.max(1, Math.floor((life - looterBody(o).length * 3) / trip));
+    const carry = looterBody(o).filter(p => p === CARRY).length * 50;
+    return Math.min(LOOTERS, Math.ceil(camp.loot / (carry * trips)));
+}
+function looterDue(o) {
+    const want = lootersWanted(o);
+    if (!want) return false;
+    const trip = 2 * travelTicks(o) + 20;
+    return looters(o).filter(c => c.pending || c.spawning || (c.ticksToLive || 0) > trip).length < want;
+}
 // The wave a squad's member i spawns in, with n spawns at home.
 function waveOf(n) {
     const first = 4 - n * (Math.ceil(4 / n) - 1);
@@ -536,13 +605,14 @@ function spawnOrder(home) {
             const base = { homeRoom: home, destination: o.target };
             if (camperDue(o)) return { body: camperBody(o), memory: Object.assign({ priority: 'attackCamper', attackRole: 'camper' }, base), name: 'ac', order: o };
             if (declaimerDue(o)) return { body: declaimerBody(o), memory: Object.assign({ priority: 'attackDeclaimer', attackRole: 'declaimer' }, base), name: 'ad', order: o };
+            if (looterDue(o)) return { body: looterBody(o), memory: Object.assign({ priority: 'attackLooter', attackRole: 'looter' }, base), name: 'al', order: o };
             continue;
         }
         let q = o.squads.find(s => !s.done);
         if (!q) {
             if (!due(o)) continue;
             const short = stockShort(o, boostNeed(o.body));
-            if (short) { o.status = 'waiting for ' + short; continue; }
+            if (short) { o.status = 'waiting for ' + short + (empireShort(o, boostNeed(o.body)) ? '' : ' (on its way from our other rooms)'); continue; }
             // The squad keeps this body: a new plan only changes the next squad's.
             q = { id: 'aq' + (++state().serial).toString(36), created: Game.time, spawned: 0, body: Object.assign({}, o.body), defense: o.defense || 'unknown' };
             o.squads.push(q);
@@ -557,10 +627,14 @@ function spawnOrder(home) {
             o.status = 'spawning ' + q.id + ' (' + q.spawned + '/4): next wave waits for the first';
             continue;
         }
-        const sb = q.body || o.body;
+        // A split squad (dismantler): slots 0-1 the front pair, 2-3 the back (combat.siege.memberBody).
+        const sb = siege.memberBody(q.body || o.body, q.spawned);
         const body = siege.parts(sb);
         if (siege.bodyCost(sb) > capacity(home)) { o.status = 'body over the spawn energy'; continue; }
-        if (!require('system.guardBoosts').moveReady(home, body)) { o.status = 'waiting for the XZHO2 lab'; continue; }
+        // Spawned only once every compound it takes is in its lab here (with the energy to apply it), on top of
+        // what members already out of the spawn still take: its life starts when it can boost at once.
+        const notReady = require('system.guardBoosts').labsReady(home, body);
+        if (notReady) { o.status = 'spawning ' + q.id + ' (' + q.spawned + '/4): waiting for ' + notReady + ' in its lab'; continue; }
         const memory = { priority: 'attackQuad', homeRoom: home, destination: o.target, attackSquad: q.id,
             attackSlot: q.spawned, guardSlot: q.spawned, guardPhase: 'boosting' };
         return { body, memory, name: 'aq', order: o, squad: q };
@@ -606,6 +680,7 @@ function run() {
         }
         look(o);
         if (!order(o.target)) continue;
+        supply(o);
         if (o.phase === 'assault' && noProgress(o)) { end(o, 'no progress (' + PROGRESS_WINDOW + ' ticks with squads in: no wall damage, none of his boosts spent)'); continue; }
         for (const q of o.squads) {
             const out = squadMembers(q.id);
@@ -621,12 +696,12 @@ function run() {
         }
         // Squads with nobody left (spawning counts as somebody) are forgotten.
         o.squads = o.squads.filter(q => squadMembers(q.id).length || Game.time - q.created < 50 || (q.spawned < 4 && !q.done && Game.time - q.created < 1500));
-        // Boosts dry: what the forming squad still takes (or the next one, when it is due) isn't in the
-        // home's stock, for BOOSTS_DRY ticks, with no boosted quad out. Members waiting at home are
-        // recalled (they unboost what they have).
+        // Boosts dry: what the forming squad still takes (or the next one, when it is due) is neither in the
+        // home's stock nor to be had from our other rooms on the shard (empireShort), for BOOSTS_DRY ticks, with
+        // no boosted quad out. Members waiting at home are recalled (they unboost what they have).
         if (o.phase === 'assault') {
             const forming = o.squads.find(q => !q.done);
-            const short = forming ? stockShort(o, remainingNeed(o, forming)) : due(o) ? stockShort(o, boostNeed(o.body)) : null;
+            const short = forming ? empireShort(o, remainingNeed(o, forming)) : due(o) ? empireShort(o, boostNeed(o.body)) : null;
             if (!short) delete o.dryAt;
             else if (o.dryAt === undefined) { o.dryAt = Game.time; o.dryOf = short; }
             const out = members(o.target).some(c => role(c) === 'quad' && c.memory.guardBoostDone && c.room && c.room.name !== o.home);
@@ -646,7 +721,7 @@ function report() {
                 fallback: o.plan.fallback ? { side: o.plan.fallback.side, staging: o.plan.fallback.staging, barriers: o.plan.fallback.barriers.map(b => b[0] + ',' + b[1] + (b[2] ? ' hop' : '')) } : null } : o.plan,
             squads: o.squads.map(q => ({ id: q.id, phase: q.phase, route: q.route ? 'fallback ' + q.route : 'ideal', spawned: q.spawned, done: !!q.done, lost: q.lost || 0,
                 members: squadMembers(q.id).map(c => ({ name: c.name, room: c.room && c.room.name, hits: c.hits, ttl: c.ticksToLive })) })),
-            camp: o.camp && Object.assign({}, o.camp, { secure: secure(o),
+            camp: o.camp && Object.assign({}, o.camp, { secure: secure(o), looters: looters(o).length, lootersWanted: lootersWanted(o),
                 campers: campers(o).map(c => ({ name: c.name, room: c.room && c.room.name, hits: c.hits, ttl: c.ticksToLive })),
                 declaimers: declaimers(o).map(c => ({ name: c.name, room: c.room && c.room.name, ttl: c.ticksToLive })) }),
         })),
@@ -656,5 +731,5 @@ function report() {
 }
 
 module.exports = { state, orders, order, command, stop, end, run, spawningFrom, homes, remainingNeed, look, makePlan, shift, closeSide, spawnOrder, spawned, boostNeeds,
-    observeRequest, squadMembers, members, campers, declaimers, lead, due, waveOf, liftAvoid, defended, secure, camperDue, declaimerDue, pushedOut, attacked,
-    safeModeLeft, report, countLosses, startCamp, watchProgress, progressWindow, progressReport, noProgress, bodyIn, BODY_WAIT, PROGRESS_WINDOW, PROGRESS_EVERY };
+    observeRequest, squadMembers, members, campers, declaimers, looters, looterDue, lootersWanted, looterBody, travelTicks, lead, due, waveOf, liftAvoid, defended, secure, camperDue, declaimerDue, pushedOut, attacked,
+    safeModeLeft, report, countLosses, empireShort, supply, SUPPLY_EVERY, startCamp, watchProgress, progressWindow, progressReport, noProgress, bodyIn, BODY_WAIT, PROGRESS_WINDOW, PROGRESS_EVERY };

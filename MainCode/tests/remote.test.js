@@ -91,33 +91,46 @@ test('mining nodes come from the plan, with no flags; old auto flags are retired
     assert.equal(remote.isDisabled('E6N5'), true, 'removing a node backs the room off');
 });
 
-test('player attacks disable the room with escalating back-off and a safety check before resuming', () => {
+test('an armed player raises a short alert, cleared once the room is seen clear after the hold; alerts in a row hold longer, never past MAX_HOLD', () => {
     const { g, remote } = world();
     g.Game.time = 1000;
     remote.noteIncident('E6N5', 'miner attacked by rival');
     g.Game.time = 1050;
-    remote.noteIncident('E6N5', 'still here'); // same incident
+    remote.noteIncident('E6N5', 'still here'); // same alert: the hold runs from the last sighting
     let st = g.Memory.remoteStatus.E6N5;
     assert.equal(st.strikes, 1);
-    assert.equal(st.until, 1050 + 1500);
+    assert.equal(st.until, 1050 + remote.HOLD_BASE);
     assert.equal(remote.isDisabled('E6N5'), true);
+    assert.equal(remote.needsProbe('E6N5'), true, 'out of sight: a scout or the observer looks');
 
-    g.Game.time = 3000;
-    assert.equal(remote.isDisabled('E6N5'), true, 'back-off over but not yet seen clear');
-    assert.equal(remote.needsProbe('E6N5'), true);
-
-    // Seen with no hostiles: resume.
+    // In sight with no hostiles before the hold is over: still on alert.
     const room = { name: 'E6N5', controller: {}, find: () => [] };
     g.Game.rooms.E6N5 = room;
+    g.Game.time = 1060;
     remote.inspectRoom(room);
-    assert.equal(remote.isDisabled('E6N5'), false);
+    assert.equal(remote.isDisabled('E6N5'), true, 'clear, but only 10 ticks after their last sighting');
+    assert.equal(remote.needsProbe('E6N5'), false, 'in sight: nothing more to send');
+    g.Game.time = 1100;
+    remote.inspectRoom(room);
+    assert.equal(remote.isDisabled('E6N5'), false, 'seen clear after the hold: back to work');
 
-    // Attacked again later: second strike doubles the wait.
-    g.Game.time = 4000;
+    // Back soon after: a second alert in a row holds twice as long; then up to MAX_HOLD, no further.
+    g.Game.time = 1500;
     remote.noteIncident('E6N5', 'again');
     st = g.Memory.remoteStatus.E6N5;
     assert.equal(st.strikes, 2);
-    assert.equal(st.until, 4000 + 3000);
+    assert.equal(st.until, 1500 + 2 * remote.HOLD_BASE);
+    for (let n = 0; n < 6; n++) {
+        g.Game.time += 200;
+        remote.noteIncident('E6N5', 'again');
+    }
+    assert.equal(st.until - g.Game.time, remote.MAX_HOLD);
+    // A long quiet spell starts the count again.
+    g.Game.time += remote.RECENT + 1;
+    remote.noteIncident('E6N5', 'later');
+    assert.equal(g.Memory.remoteStatus.E6N5.strikes, 1);
+    // Never out of the plan for it.
+    assert.equal(remote.hold(99), remote.MAX_HOLD);
 });
 
 test('a room claimed by another player is disabled on sight', () => {
@@ -141,57 +154,59 @@ test('scouts are requested for unknown or due-for-check rooms, never for observe
     assert.equal(remote.needsScout(home), false, 'fresh intel everywhere');
 
     remote.noteIncident('E6N5', 'test');
-    g.Game.time = 100 + 1600;
-    assert.deepEqual(plain(remote.scoutTargets('E5N5')), ['E6N5'], 'disabled room due its check');
+    g.Game.time = 102;
+    assert.deepEqual(plain(remote.scoutTargets('E5N5')), ['E6N5'], 'a room on alert out of sight: watched at once');
 
     g.Memory.observerList = { E5N5: ['obs'] };
     assert.equal(remote.needsScout(home), false, 'observer homes check with the observer');
-    assert.equal(remote.observeRequest('E5N5'), 'E6N5');
+    assert.equal(remote.observeRequest('E5N5'), 'E6N5', 'every other tick');
 });
 
-test('a struck remote gets no new creeps but the ones out keep working it; one another player holds keeps them at home', () => {
+test('a remote on alert sends its workers home to wait and gets no new creeps; seen clear, it is staffed again', () => {
     const { h, g, remote } = world();
     const tactics = h.load('combat.tactics');
     g.Game.time = 50;
-    remote.noteIncident('E6N5', 'attacked by rival');
-    assert.equal(remote.isDisabled('E6N5'), true, 'spawning for it waits out the back-off');
     const moves = [];
     const creep = { room: { name: 'E5N6', find: () => [] }, pos: { x: 20, y: 20, roomName: 'E5N6' },
         memory: { homeRoom: 'E5N5' }, travelTo: target => moves.push(target.roomName || target.pos.roomName), move() {} };
     g.Game.rooms.E5N5 = { name: 'E5N5', storage: { pos: { x: 25, y: 25, roomName: 'E5N5' } } };
     g.Game.rooms.E5N6 = creep.room;
-    assert.equal(remote.workable('E6N5'), true);
-    assert.equal(tactics.avoidDanger(creep, 'E6N5'), false, 'it goes on to work it (it used to wait at home)');
-    assert.deepEqual(moves, []);
-    // Claimed, or reserved, by another player (last seen so): nothing to do there, it waits at home.
+    assert.equal(tactics.avoidDanger(creep, 'E6N5'), false, 'no alert: it goes on to work');
+    remote.noteIncident('E6N5', 'attacked by rival');
+    assert.equal(remote.isDisabled('E6N5'), true);
+    g.Game.time++;
+    assert.equal(tactics.avoidDanger(creep, 'E6N5'), true, 'on alert: home');
+    assert.deepEqual(moves, ['E5N5']);
+    // A reserver taking a contested room goes all the same.
+    moves.length = 0;
+    creep.memory.contest = 1;
+    assert.equal(tactics.avoidDanger(creep, 'E6N5'), false);
+    delete creep.memory.contest;
+    // Claimed, or reserved, by another player (last seen so): nothing to do there.
     for (const seen of [{ o: 'rival' }, { r: 'rival' }]) {
         g.Memory.remoteIntel = { E6N5: Object.assign({ t: 50, s: [], c: 1 }, seen) };
         assert.equal(remote.workable('E6N5'), false);
-        moves.length = 0;
-        g.Game.time++;
-        assert.equal(tactics.avoidDanger(creep, 'E6N5'), true);
-        assert.deepEqual(moves, ['E5N5']);
     }
     g.Memory.remoteIntel = { E6N5: { t: 50, s: [], c: 1, r: 'Invader' } };
     assert.equal(remote.workable('E6N5'), true, 'an Invader reservation is ours to break');
-    // In sight, its controller decides.
     g.Game.rooms.E6N5 = { name: 'E6N5', controller: { reservation: { username: 'rival' } }, find: () => [] };
     assert.equal(remote.workable('E6N5'), false);
     g.Game.rooms.E6N5.controller = { reservation: { username: 'Montblanc' } };
     assert.equal(remote.workable('E6N5'), true);
-    // Its miner died there and a mule is short: nothing new for it while its back-off runs, and not
-    // until it has been seen clear after that.
+    delete g.Game.rooms.E6N5;
+    // Its miner died there and a mule is short: nothing new for it while on alert.
     g.Memory.FarRoomsUnderAttack = []; g.Memory.FarClaimerNeeded = {};
     g.Memory.remotePlan = { E5N5: { t: 1, list: [{ r: 'E6N5', id: 'a', x: 10, y: 10, trip: 136 }] } };
     const far = h.load('spawn.BuildFarCreeps');
     const room = { name: 'E5N5', energyCapacityAvailable: 1300 };
     const out = [{ memory: { priority: 'farMule', homeRoom: 'E5N5', node: { id: 'a', r: 'E6N5' } } }];
-    assert.equal(far.nodeJob(room, out, false, false), null, 'struck: no miner, no more mules');
+    assert.equal(far.nodeJob(room, out, false, false), null, 'on alert: no miner, no more mules');
     g.Game.time = g.Memory.remoteStatus.E6N5.until;
-    assert.equal(far.nodeJob(room, out, false, false), null, 'back-off over, not yet seen clear');
-    delete g.Game.rooms.E6N5;
+    assert.equal(far.nodeJob(room, out, false, false), null, 'hold over, not yet seen clear');
     remote.inspectRoom({ name: 'E6N5', controller: { reservation: { username: 'Montblanc' } }, find: () => [] });
     assert.equal(far.nodeJob(room, out, false, false).role, 'farMiner', 'seen clear: staffed again');
+    moves.length = 0;
+    assert.equal(tactics.avoidDanger(creep, 'E6N5'), false, 'and its workers go back');
 });
 
 test('round trips are cached and a large first plan spreads its path searches over ticks', () => {
@@ -256,18 +271,23 @@ test('nodes are staffed without flags: a miner, the mules its trip needs, the re
     assert.equal(far.nodeJob(room, creeps, false, true) && far.nodeJob(room, creeps, false, true).role, 'farGuard', 'the first two nodes survive a 50mCap');
 });
 
-test('strikes expire by time alone: a room quiet for 30,000 ticks with its back-off over is forgotten, seen or not', () => {
+test('alerts are forgotten 3,000 quiet ticks on, seen or not; old long back-offs are cut to MAX_HOLD', () => {
     const h = harness(), g = h.context;
     h.load('runtime.memory').ensureInitialized();
     const remote = h.load('system.remoteMining');
     g.Game.time = 100000;
     g.Memory.remoteStatus = {
-        OLD: { strikes: 99, last: 60000, until: 95000 },        // quiet 40,000, back-off over: forgotten
-        LONG: { strikes: 6, last: 60000, until: 110000 },       // quiet, but its back-off still runs
-        RECENT: { strikes: 3, last: 90000, until: 92000 },      // only 10,000 quiet
+        OLD: { strikes: 99, last: 90000, until: 90200 },        // quiet 10,000: forgotten
+        LEGACY: { strikes: 12, last: 99500, until: 149500 },    // a 50,000-tick back-off from before
+        RECENT: { strikes: 3, last: 98000, until: 98400 },      // only 2,000 quiet
     };
     remote.expireStrikes();
-    assert.equal(Object.keys(g.Memory.remoteStatus).sort().join(), 'LONG,RECENT');
+    assert.equal(Object.keys(g.Memory.remoteStatus).sort().join(), 'LEGACY,RECENT');
+    assert.equal(g.Memory.remoteStatus.LEGACY.until, 99500 + remote.MAX_HOLD);
+    assert.equal(remote.isDisabled('LEGACY'), true, 'still needs seeing clear once');
+    g.Game.time = 99500 + remote.MAX_HOLD;
+    remote.inspectRoom({ name: 'LEGACY', controller: {}, find: () => [] });
+    assert.equal(remote.isDisabled('LEGACY'), false);
 });
 
 test('a node in a room of ours (a shardX decoy mined as a remote) is mined but gets no reserver', () => {
@@ -478,7 +498,7 @@ test('a far scout skips a target with no way there, and one it cannot reach in i
     assert.deepEqual(creep.memory.targets.slice(), [], 'out of time for B: skipped');
 });
 
-test('a room worth mining that a player off the whitelist reserves is contested (harassed), not planned, struck out or not; whitelisted ones are left alone', () => {
+test('a room worth mining that a player off the whitelist reserves is contested (harassed), not planned, on alert or not; whitelisted ones are left alone', () => {
     const { g, home, intel, remote } = world();
     g.Memory.whiteList = ['friend'];
     intel('E6N5', [['a', 10, 10]]);                                  // free
@@ -489,29 +509,83 @@ test('a room worth mining that a player off the whitelist reserves is contested 
     assert.deepEqual(plain(g.Memory.remotePlan.E5N5.list).map(e => e.id).sort(), ['a', 'inv']);
     assert.deepEqual(Object.keys(g.Memory.remoteLost), ['E5N6']);
     assert.deepEqual(plain(g.Memory.remoteLost.E5N6), { h: 'E5N5', n: 0, c: 1, p: g.Game.time, by: 'rival', res: 1, t: 7 });
-    // Struck out (4 strikes): still contested (its harassers just come less often, system.harass.harassGap),
-    // while a free room struck out is not planned.
+    // On alert, however many in a row: still contested, and a free room stays in the plan (only its spawning waits).
     g.Memory.remoteLost = {};
-    g.Memory.remoteStatus = { E5N6: { strikes: 4, last: g.Game.time, until: g.Game.time + 1000 },
-        E6N5: { strikes: 4, last: g.Game.time, until: g.Game.time + 1000 } };
+    g.Memory.remoteStatus = { E5N6: { strikes: 9, last: g.Game.time, until: g.Game.time + 400 },
+        E6N5: { strikes: 9, last: g.Game.time, until: g.Game.time + 400 } };
     remote.planHome(home);
     assert.deepEqual(Object.keys(g.Memory.remoteLost), ['E5N6']);
-    assert.deepEqual(plain(g.Memory.remotePlan.E5N5.list).map(e => e.id), ['inv']);
+    assert.deepEqual(plain(g.Memory.remotePlan.E5N5.list).map(e => e.id).sort(), ['a', 'inv']);
 });
 
-test('a hands-off room (shardSeason E14S21, left to QzarSTB) is never planned; only on that shard', () => {
+test('hands-off rooms (shardSeason E14S21 and E13S21, left to QzarSTB) are never planned; only on that shard', () => {
     const { g, home, intel, remote } = world();
     home.name = 'E15S21';
     home.storage.pos.roomName = 'E15S21';
     intel('E14S21', [['q', 22, 40]]);
+    intel('E13S21', [['q2', 25, 25]]);
     intel('E16S21', [['p', 20, 20]]);
     g.Game.shard = { name: 'shardSeason' };
     remote.planHome(home);
     const rooms = g.Memory.remotePlan.E15S21.list.map(e => e.r);
     assert.ok(rooms.includes('E16S21'), JSON.stringify(rooms));
-    assert.ok(!rooms.includes('E14S21'), 'E14S21 left alone on shardSeason');
+    assert.ok(!rooms.includes('E14S21') && !rooms.includes('E13S21'), 'E14S21 and E13S21 left alone on shardSeason');
     g.Game.shard = { name: 'shard2' };
     g.Memory.remoteTrips = {};
     remote.planHome(home);
     assert.ok(g.Memory.remotePlan.E15S21.list.some(e => e.r === 'E14S21'), 'other shards unaffected');
+    assert.ok(g.Memory.remotePlan.E15S21.list.some(e => e.r === 'E13S21'), 'E13S21 too');
+});
+
+test('only armed player creeps raise an alert: not a healer alone, not Invaders', () => {
+    const { h, g, remote } = world();
+    const intel = h.load('combat.intel');
+    const room = { name: 'E6N5', controller: {}, find: () => [] };
+    const healer = { owner: { username: 'rival' } }, ranger = { owner: { username: 'rival' } }, invader = { owner: { username: 'Invader' } };
+    intel.assess = c => ({ dps: c === healer ? 0 : 10 });
+    const view = threats => () => ({ threats, players: threats.some(c => c.owner.username !== 'Invader'), verdict: 'lose' });
+    intel.roomIntel = view([healer]);
+    remote.inspectRoom(room);
+    assert.equal(remote.isDisabled('E6N5'), false, 'a healer alone');
+    intel.roomIntel = view([invader]);
+    remote.inspectRoom(room);
+    assert.equal(remote.isDisabled('E6N5'), false, 'Invaders: the guards');
+    intel.roomIntel = () => ({ threats: [ranger], players: true, verdict: 'win' });
+    remote.inspectRoom(room);
+    assert.equal(remote.isDisabled('E6N5'), false, 'our guards there win');
+    intel.roomIntel = view([healer, ranger]);
+    remote.inspectRoom(room);
+    assert.equal(remote.isDisabled('E6N5'), true);
+    assert.match(g.Memory.remoteStatus.E6N5.reason, /attacked by rival/);
+});
+
+test('a scout sent to a remote on alert stays in it, kiting, until the all-clear, then goes on', () => {
+    const { h, g, remote } = world();
+    const tactics = h.load('combat.tactics');
+    let threatened = false;
+    tactics.escape = () => threatened;
+    h.load('system.badRooms').record = () => {};
+    const scout = h.load('creep.farScout');
+    g.Game.time = 500;
+    remote.noteIncident('E6N5', 'attacked by rival');
+    const moves = [];
+    const creep = { name: 's', room: { name: 'E6N5' }, pos: { x: 2, y: 20 }, memory: { homeRoom: 'E5N5', targets: ['E6N5', 'E7N5'] },
+        travelTo: target => moves.push([target.roomName, target.x]), suicide() {} };
+    remote.recordIntel = () => {};
+    scout.run(creep);
+    assert.deepEqual(plain(creep.memory.targets), ['E6N5', 'E7N5'], 'stays on it');
+    assert.deepEqual(moves, [['E6N5', 25]], 'in from the edge');
+    moves.length = 0;
+    creep.pos = { x: 20, y: 20 };
+    scout.run(creep);
+    assert.deepEqual(moves, [], 'in place: waits');
+    threatened = true;
+    scout.run(creep);
+    assert.deepEqual(moves, [], 'kited (escape) instead');
+    // All clear: on to the next room.
+    threatened = false;
+    g.Game.time = g.Memory.remoteStatus.E6N5.until;
+    g.Memory.remoteStatus.E6N5.clear = g.Game.time;
+    scout.run(creep);
+    assert.deepEqual(plain(creep.memory.targets), ['E7N5']);
 });

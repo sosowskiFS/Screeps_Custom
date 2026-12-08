@@ -95,9 +95,10 @@ function quadUnits(goal) {
     const perPart = typeof LAB_BOOST_MINERAL === 'number' ? LAB_BOOST_MINERAL : 30;
     for (const o of Object.values((Memory.attackQuads && Memory.attackQuads.orders) || {})) {
         if (o.phase !== 'assault' || !o.body) continue;
-        const parts = { [RESOURCE_CATALYZED_GHODIUM_ALKALIDE]: o.body.tough, [RESOURCE_CATALYZED_KEANIUM_ALKALIDE]: o.body.ranged,
-            [RESOURCE_CATALYZED_ZYNTHIUM_ALKALIDE]: o.body.move, [RESOURCE_CATALYZED_LEMERGIUM_ALKALIDE]: o.body.heal, [DISMANTLE()]: o.body.work };
-        for (const r in parts) per[r] = Math.max(per[r] || 0, (parts[r] || 0) * 4 * perPart);
+        const sq = require('combat.siege').squadParts(o.body);   // all four members (a dismantler's pairs differ)
+        const parts = { [RESOURCE_CATALYZED_GHODIUM_ALKALIDE]: sq.tough, [RESOURCE_CATALYZED_KEANIUM_ALKALIDE]: sq.ranged,
+            [RESOURCE_CATALYZED_ZYNTHIUM_ALKALIDE]: sq.move, [RESOURCE_CATALYZED_LEMERGIUM_ALKALIDE]: sq.heal, [DISMANTLE()]: sq.work };
+        for (const r in parts) per[r] = Math.max(per[r] || 0, (parts[r] || 0) * perPart);
     }
     const out = {};
     for (const r of quadList()) out[r] = per[r] > 0 ? per[r] : Math.max(1, (goal[r] || 0) / 10);

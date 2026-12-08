@@ -603,6 +603,74 @@ test('hardened shardX rooms (fortified before, RCL5+): an outer rampart ring rou
     assert.equal(needsRepair({ structureType: g.STRUCTURE_RAMPART, room, hits: 400000, hitsMax: 3000000 }), true);
 });
 
+// Two blocks of base (x 5..16) with terrain between them (x 5..wallEast, y 13..18): a notch east of the
+// terrain, between the ring's run down the upper block's side and the corner where the lower block juts out.
+function notchRing(wallEast = 15) {
+    const { harness } = require('./harness');
+    const h = harness();
+    h.load('runtime.memory').ensureInitialized();
+    const terrain = { get: (x, y) => (x >= 5 && x <= wallEast && y >= 13 && y <= 18 ? 1 : 0) };
+    const room = { name: 'X', controller: null, getTerrain: () => terrain, find: () => [] };
+    const tiles = [];
+    for (let x = 5; x <= 16; x++) for (let y = 8; y <= 26; y++) if (y <= 12 || y >= 19) tiles.push(x * 50 + y);
+    const plan = { anchor: 10 * 50 + 17, structures: { extension: tiles }, roads: [] };
+    return { ring: h.load('base.builder').ringTiles(room, plan), t: (x, y) => x * 50 + y };
+}
+
+test('a notch beside a corner that juts out is bridged: the ring runs straight across its mouth (shardX E29N36 17,18)', () => {
+    const { ring, t } = notchRing();
+    const has = (x, y) => ring.r.includes(t(x, y));
+    // Without the bridge it went 17,13 -> 16,13, round the notch (16,14..16,17 open), 16,18 -> 17,18:
+    // a spot in the notch reached 4 ring tiles, the corner 17,18 open to four tiles outside.
+    for (let y = 7; y <= 27; y++) assert.ok(has(17, y), 'straight down x 17: ' + y);
+    assert.ok(!has(16, 13) && !has(16, 18), 'the tiles behind the bridge drop out');
+    assert.ok(ring.d.includes(t(16, 13)) && ring.d.includes(t(16, 18)) && ring.d.includes(t(16, 15)), 'and are depth now, with the notch');
+    assert.deepEqual(Array.from(ring.b), [t(17, 14), t(17, 15), t(17, 16), t(17, 17)], 'the bridge');
+    assert.equal(ring.o.length, 0, 'nothing replaced lies beyond the depth');
+});
+
+test('a ring with no notch is left as it was; a slot too deep to fill is not bridged at its mouth', () => {
+    const { harness } = require('./harness');
+    const h = harness();
+    h.load('runtime.memory').ensureInitialized();
+    const room = { name: 'X', controller: null, getTerrain: () => ({ get: () => 0 }), find: () => [] };
+    const tiles = [];
+    for (let x = 20; x <= 30; x++) for (let y = 20; y <= 30; y++) tiles.push(x * 50 + y);
+    const ring = h.load('base.builder').ringTiles(room, { anchor: 25 * 50 + 25, structures: { extension: tiles }, roads: [] });
+    assert.equal(ring.r.length, 48, 'the 13x13 square round it');
+    assert.equal(ring.b.length, 0);
+    // A slot 7 deep (x 10..16, 4 rows): too much ground to wall off at its mouth (28 tiles).
+    const deep = notchRing(9).ring;
+    assert.ok(!deep.r.includes(17 * 50 + 15) && deep.r.includes(16 * 50 + 13), 'the slot stays outside');
+});
+
+test('ring tiles a bridge replaced stay off the stray cleanup until the bridge is as strong as they are', () => {
+    const { harness } = require('./harness');
+    const h = harness(), g = h.context;
+    h.load('runtime.memory').ensureInitialized();
+    g.Game.shard = { name: 'shard2' };
+    const t = (x, y) => x * 50 + y;
+    const gone = [];
+    const mk = (x, y, hits) => ({ structureType: g.STRUCTURE_RAMPART, my: true, pos: { x, y }, hits, destroy() { gone.push(x + ',' + y); return g.OK; } });
+    const ringList = [t(10, 10), t(10, 11), t(10, 12), t(10, 13), t(10, 14)];
+    const list = ringList.map(k => mk((k / 50) | 0, k % 50, 2000000));
+    const bridge = list[4];
+    bridge.hits = 1000;
+    const replaced = mk(8, 12, 600000);
+    list.push(replaced);
+    const room = { name: 'R', controller: { my: true, level: 7, pos: { x: 36, y: 36 } }, getTerrain: () => ({ get: () => 0 }), find: type => (type === g.FIND_MY_STRUCTURES || type === g.FIND_STRUCTURES ? list : []) };
+    g.Game.rooms.R = room;
+    const plan = { mode: 'fresh', migration: true, anchor: t(25, 25), flags: {}, roads: [], paths: [], structures: {},
+        ring: { r: ringList, w: [], d: [], o: [t(8, 12)], b: [t(10, 14)], n: 5, at: g.Game.time } };
+    const builder = h.load('base.builder');
+    builder.clearStrays(room, plan);
+    assert.deepEqual(gone, [], 'the bridge at 1,000 hits: the old ring tile still covers the notch');
+    bridge.hits = 600000;
+    g.Game.time++;
+    builder.clearStrays(room, plan);
+    assert.deepEqual(gone, ['8,12'], 'as strong as it: it goes');
+});
+
 test('the ring never runs next to an exit (nothing can be built there): the barrier moves onto the base; ramparts only, never walls', () => {
     const { harness } = require('./harness');
     const h = harness(), g = h.context;

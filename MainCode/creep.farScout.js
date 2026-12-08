@@ -1,11 +1,13 @@
 const remoteMining = require('system.remoteMining');
 const badRooms = require('system.badRooms');
+const combat = require('combat.tactics');
 
 // 1-MOVE scout for remote-mining intel. It visits each room its home needs looked at
 // (unknown/stale intel, or a disabled remote due a safety check), records it on arrival,
 // and retires when done. Source flags are placed by system.remoteMining, not by the scout.
 const MAX_ROUTE = 12;          // rooms on the way to a target at most
 const TICKS_PER_ROOM = 75;     // a 1-MOVE scout crosses a room in 50 ticks or so
+const WATCH_MAX = 1000;        // ticks it watches one remote on alert at most
 
 var creep_farScout = {
 
@@ -22,6 +24,13 @@ var creep_farScout = {
             remoteMining.recordIntel(creep.room);
         }
         badRooms.record(creep.room);
+
+        // A remote on alert (system.remoteMining: its workers wait at home) that it came to look at: it stays
+        // and keeps it in sight until the all-clear (seen clear once the hold is over), kiting whatever comes
+        // for it, WATCH_MAX ticks at most. It used to look once and leave, and the room stayed shut until the
+        // next scout came by.
+        if (targets[0] === creep.room.name && remoteMining.isDisabled(creep.room.name) && watch(creep)) return;
+        delete creep.memory.watchFrom;
         while (targets.length && targets[0] === creep.room.name) {
             targets.shift();
         }
@@ -67,4 +76,17 @@ var creep_farScout = {
     }
 };
 
+// Keep the room in sight: off the edge, at least 5 tiles in, out of reach of what is there. True while watching.
+function watch(creep) {
+    const m = creep.memory;
+    if (m.watchFrom === undefined) m.watchFrom = Game.time;
+    if (Game.time - m.watchFrom > WATCH_MAX) return false;
+    m.goalBy = Game.time + 2 * TICKS_PER_ROOM;   // kited out over a border: it comes back in, not on to the next room
+    if (combat.escape(creep)) return true;
+    const { x, y } = creep.pos;
+    if (x < 5 || y < 5 || x > 44 || y > 44) creep.travelTo(new RoomPosition(25, 25, creep.room.name), { range: 20, maxRooms: 1 });
+    return true;
+}
+
+creep_farScout.watch = watch;
 module.exports = creep_farScout;

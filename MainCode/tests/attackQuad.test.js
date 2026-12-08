@@ -248,19 +248,22 @@ function world(roomName, opts = {}) {
     };
     g.Game.rooms[roomName] = room;
     // The rooms next door: open ground, nothing in them.
+    // Next door is open ground (exit tiles match across the border), or the terrain given (opts.next: name -> the
+    // encoded terrain string).
+    const nextTerrain = name => (opts.next && opts.next[name] ? (x, y) => +opts.next[name][y * 50 + x] : () => 0);
     const neighbours = {};
     function next(name) {
-        return neighbours[name] || (neighbours[name] = g.Game.rooms[name] = { name, find: () => [], lookForAt: () => [], getTerrain: () => ({ get: () => 0 }) });
+        return neighbours[name] || (neighbours[name] = g.Game.rooms[name] = { name, find: () => [], lookForAt: () => [], getTerrain: () => ({ get: nextTerrain(name) }) });
     }
     g.Game.map.describeExits = () => d.exits;
-    // Next door is open ground (exit tiles match across the border).
-    g.Game.map.getRoomTerrain = name => ({ get: name === roomName ? terrain : () => 0 });
+    g.Game.map.getRoomTerrain = name => ({ get: name === roomName ? terrain : nextTerrain(name) });
     g.Game.map.getRoomLinearDistance = () => 1;
     g.Game.map.findRoute = () => [{ room: 'X' }];
     g.Game.getObjectById = id => structures.find(s => s.id === id) || null;
     const part = (type, boost) => ({ type, hits: 100, boost });
     const intents = [];
     function member(i, x, y, b) {
+        if (b && b.back && i >= 2) b = b.back;   // a split squad (dismantler): slots 2-3 are the back pair
         const body = [].concat(Array(b.tough).fill('tough'), Array(b.work || 0).fill('work'), Array(b.ranged).fill('ranged_attack'), Array(b.move).fill('move'), Array(b.heal).fill('heal'))
             .map(t => part(t, T3[t]));
         const c = {
@@ -314,16 +317,19 @@ function world(roomName, opts = {}) {
         const alive = ours.filter(c => c.hits > 0);
         for (const c of alive) quad.run(c);
         // Moves.
-        const blocked = (x, y) => terrain(x, y) & 1 || structures.some(s => s.hits > 0 && s.pos.x === x && s.pos.y === y && s.structureType !== 'road' && s.structureType !== 'container') ||
-            hostiles.some(c => c.hits > 0 && c.pos.x === x && c.pos.y === y);
+        // Each creep moves in the room it is in (next door: its terrain only).
+        const blocked = p => p.roomName !== roomName ? nextTerrain(p.roomName)(p.x, p.y) & 1 :
+            terrain(p.x, p.y) & 1 || structures.some(s => s.hits > 0 && s.pos.x === p.x && s.pos.y === p.y && s.structureType !== 'road' && s.structureType !== 'container') ||
+            hostiles.some(c => c.hits > 0 && c.pos.x === p.x && c.pos.y === p.y);
         const moving = new Map();
-        for (const i of intents) if (i.move) moving.set(i.c, new Pos(i.c.pos.x + STEPS[i.move][0], i.c.pos.y + STEPS[i.move][1], roomName));
+        for (const i of intents) if (i.move) moving.set(i.c, new Pos(i.c.pos.x + STEPS[i.move][0], i.c.pos.y + STEPS[i.move][1], i.c.room.name));
+        log.moveIntents = (log.moveIntents || 0) + moving.size;
         let changed = true;
         while (changed) {
             changed = false;
             for (const [c, p] of moving) {
                 const taken = alive.some(o => o !== c && (moving.has(o) ? moving.get(o) : o.pos).getRangeTo(p) === 0);
-                if (blocked(p.x, p.y) || taken || p.x < 0 || p.y < 0 || p.x > 49 || p.y > 49) { moving.delete(c); changed = true; }
+                if (p.x < 0 || p.y < 0 || p.x > 49 || p.y > 49 || blocked(p) || taken) { moving.delete(c); changed = true; }
             }
         }
         // The engine moves a creep left standing on an exit tile over the border at the end of the tick.
@@ -339,7 +345,8 @@ function world(roomName, opts = {}) {
             if (side && c.room === room && d.exits[side]) {
                 c.room = next(d.exits[side]);
                 c.pos = new Pos(side === 7 ? 49 : side === 3 ? 0 : p.x, side === 1 ? 49 : side === 5 ? 0 : p.y, c.room.name);
-            } else if (side && c.room !== room) {
+            } else if (side && c.room !== room && d.exits[{ 1: 5, 3: 7, 5: 1, 7: 3 }[side]] === c.room.name) {
+                // Next door, onto its exit toward the target: in.
                 c.room = room;
                 c.pos = new Pos(p.x === 0 ? 49 : p.x === 49 ? 0 : p.x, p.y === 0 ? 49 : p.y === 49 ? 0 : p.y, roomName);
             }
@@ -436,7 +443,7 @@ function world(roomName, opts = {}) {
         g.Game.creeps[name] = c;
         return c;
     }
-    return { h, g, room, structures, hostiles, ours, sites, member, creep, defender, order, tick, log, siege, staffing, attack, quad, Pos };
+    return { h, g, room, structures, hostiles, ours, sites, member, creep, defender, order, tick, log, siege, staffing, attack, quad, Pos, next };
 }
 // The quad formed on the safest planned spot of the plan's first barrier.
 function formed(w, b) {
@@ -802,6 +809,234 @@ test('campers step on his construction sites, else park by the controller and wh
     assert.equal(recalled, 1);
 });
 
+// His storage and terminal: the ramparts over them are broken last, never the structures themselves (looted).
+test('storage and terminal are spared: only the ramparts over them are broken, last; with those gone the order camps', () => {
+    const w = world('E17N43');
+    const { g } = w;
+    g.Memory.attackQuads = undefined;
+    w.attack.command('HOME', 'E17N43');
+    w.attack.run();
+    const keep = s => ['rampart', 'constructedWall', 'controller', 'road', 'container', 'storage', 'terminal'].includes(s.structureType);
+    for (const s of w.structures) if (!keep(s)) s.hits = 0;
+    // Everything else gone, the ramparts over them still up: still to break.
+    const spareRamps = w.structures.filter(s => s.structureType === 'rampart' && s.pos.x === 30 && (s.pos.y === 14 || s.pos.y === 15));
+    assert.equal(spareRamps.length, 2);
+    g.Game.time++;
+    let v = w.siege.viewOf(w.room);
+    assert.equal(JSON.stringify(w.siege.toBreak(v).map(s => s.type).sort()), '["storage","terminal"]');
+    assert.ok(v.fixed.has(w.siege.KEY(30, 14)) && !v.blocking.has(w.siege.KEY(30, 14)), 'never broken through');
+    w.attack.run();
+    assert.equal(w.attack.order('E17N43').phase, 'assault');
+    // Their ramparts gone: nothing left to break; the order camps with the storage and terminal standing.
+    for (const r of spareRamps) r.hits = 0;
+    g.Game.time++;
+    v = w.siege.viewOf(w.room);
+    assert.equal(w.siege.toBreak(v).length, 0);
+    w.attack.run();
+    assert.equal(w.attack.order('E17N43').phase, 'camp');
+    assert.ok(w.structures.filter(s => s.structureType === 'storage' || s.structureType === 'terminal').every(s => s.hits > 0));
+});
+
+test('a quad member by his storage shoots what else is there, never the storage, and never mass attacks while it is in reach', () => {
+    const w = world('E17N43');
+    w.order();
+    const ramps = w.structures.filter(s => s.structureType === 'rampart' && s.pos.x === 30 && (s.pos.y === 14 || s.pos.y === 15));
+    for (const r of ramps) r.hits = 0;
+    // Everything near the storage gone but one extension.
+    for (const s of w.structures) if (s.structureType !== 'storage' && s.structureType !== 'terminal' && s.structureType !== 'controller' &&
+        Math.max(Math.abs(s.pos.x - 31), Math.abs(s.pos.y - 14)) <= 4) s.hits = 0;
+    const ext = { id: 'extX', structureType: 'extension', pos: new w.Pos(33, 13, 'E17N43'), hits: 1000, hitsMax: 1000, owner: { username: 'Harabi' }, my: false };
+    w.structures.push(ext);
+    const c = w.creep('mm', 31, 14, { priority: 'attackQuad', destination: 'E17N43' }, ['ranged_attack', 'move']);
+    w.quad.fire([c], w.room, null);
+    assert.deepEqual(c.calls, [['shoot', 'extX']]);
+    // Only the storage and terminal left in reach: nothing to shoot, no mass attack.
+    ext.hits = 0;
+    c.calls.length = 0;
+    w.quad.fire([c], w.room, w.structures.find(s => s.structureType === 'storage'));
+    assert.ok(!c.calls.some(x => x[0] === 'mass' || (x[0] === 'shoot' && /storage|terminal/.test(x[1]))), JSON.stringify(c.calls));
+});
+
+test('camp: looters while his storage and terminal hold anything, as many as carry it home in their lives (at most 10); declaimed, they carry on', () => {
+    const { w, g, o } = camp();
+    const store = (contents) => Object.assign(contents, { getUsedCapacity() { return Object.keys(contents).reduce((n, k) => n + (typeof contents[k] === 'number' ? contents[k] : 0), 0); } });
+    const storage = { id: 'stor', structureType: 'storage', pos: new w.Pos(30, 14, 'E17N43'), hits: 10000, owner: { username: 'Harabi' }, my: false,
+        store: store({ RESOURCE_ENERGY: 200000, XKHO2: 30000 }) };
+    w.structures.push(storage);
+    // The quads broke the ramparts over it.
+    for (const s of w.structures) if (s.structureType === 'rampart' && s.pos.x === 30 && s.pos.y === 14) s.hits = 0;
+    // Campers in, nothing armed of his about for a while: secure.
+    const mem = { priority: 'attackCamper', attackRole: 'camper', homeRoom: 'HOME', destination: 'E17N43' };
+    w.creep('ca', 30, 30, Object.assign({}, mem), ['ranged_attack', 'move', 'heal']);
+    w.creep('cb', 31, 30, Object.assign({}, mem), ['ranged_attack', 'move', 'heal']);
+    w.hostiles.length = 0;
+    w.room.controller.safeMode = 0;
+    w.attack.look(o);
+    o.camp.inSince = g.Game.time - 100; delete o.camp.hostileAt;
+    assert.equal(o.camp.loot, 230000);
+    o.intel.blockedUntil = g.Game.time + 5000;   // no declaimer due
+    g.Game.time++;   // the creeps above counted from the next tick
+    assert.ok(w.attack.secure(o));
+    const want = w.attack.lootersWanted(o);
+    assert.ok(want > 1 && want <= 10, 'wanted ' + want);
+    const req = w.attack.spawnOrder('HOME');
+    assert.equal(req.memory.attackRole, 'looter');
+    assert.equal(req.memory.priority, 'attackLooter');
+    assert.ok(req.body.includes('carry') && req.body.every(p => p === 'carry' || p === 'move'));
+    // That many out: none more.
+    for (let i = 0; i < want; i++) w.creep('l' + i, 25, 25, { priority: 'attackLooter', attackRole: 'looter', homeRoom: 'HOME', destination: 'E17N43' }, ['carry', 'move']);
+    g.Game.time++;
+    assert.equal(w.attack.spawnOrder('HOME'), null);
+    // Nothing left: none wanted.
+    storage.store = store({});
+    w.attack.look(o);
+    assert.equal(w.attack.lootersWanted(o), 0);
+    // Declaimed: the order ends, the looters are not recalled (the campers are).
+    w.attack.end(o, 'declaimed');
+    assert.ok(w.ours.filter(c => c.memory.attackRole === 'looter').every(c => !c.memory.attackRecall));
+    assert.ok(w.ours.filter(c => c.memory.attackRole === 'camper').every(c => c.memory.attackRecall));
+});
+
+test('a looter takes compounds before energy from his storage, never from under a rampart, and fills the home storage', () => {
+    const { w, g, o } = camp();
+    const looterMod = w.h.load('creep.attackLooter');
+    const storage = { id: 'stor', structureType: 'storage', pos: new w.Pos(30, 14, 'E17N43'), hits: 10000, owner: { username: 'Harabi' }, my: false,
+        store: { RESOURCE_ENERGY: 5000, XKHO2: 300, getUsedCapacity() { return 5300; } } };
+    w.structures.push(storage);
+    for (const s of w.structures) if (s.structureType === 'rampart' && s.pos.x === 30 && s.pos.y === 14) s.hits = 0;
+    assert.equal(looterMod.pick(storage.store), 'XKHO2');
+    const rampart = { id: 'rX', structureType: 'rampart', pos: new w.Pos(30, 14, 'E17N43'), hits: 1000, owner: { username: 'Harabi' }, my: false };
+    w.structures.push(rampart);
+    assert.equal(looterMod.stores(w.room).length, 0, 'under his rampart: nothing to take');
+    rampart.hits = 0;
+    assert.equal(looterMod.stores(w.room).map(s => s.id).join(), 'stor');
+    o.camp.inSince = g.Game.time - 100;
+    const c = w.creep('lt', 31, 15, { priority: 'attackLooter', attackRole: 'looter', homeRoom: 'HOME', destination: 'E17N43' }, ['carry', 'carry', 'move', 'move']);
+    c.store = { getUsedCapacity: () => 0, getFreeCapacity: () => 100 };
+    c.withdraw = (t, r, n) => { c.calls.push(['withdraw', t.id, r, n]); return 0; };
+    w.h.load('combat.intel').roomIntel = () => ({ threats: [] });
+    looterMod.run(c);
+    assert.deepEqual(c.calls.find(x => x[0] === 'withdraw'), ['withdraw', 'stor', 'XKHO2', 100]);
+    // Full: home, into its storage.
+    const homeStorage = { id: 'homeStor', my: true, pos: new w.Pos(25, 25, 'HOME'), store: { getFreeCapacity: () => 100000 } };
+    g.Game.rooms.HOME.storage = homeStorage;
+    c.store = { XKHO2: 100, getUsedCapacity: () => 100, getFreeCapacity: () => 0 };
+    c.calls.length = 0;
+    looterMod.run(c);
+    assert.deepEqual(c.calls[0], ['travel', 25, 25, 1]);
+    c.room = g.Game.rooms.HOME; c.pos = new w.Pos(25, 26, 'HOME');
+    c.transfer = (t, r) => { c.calls.push(['transfer', t.id, r]); return 0; };
+    c.calls.length = 0;
+    looterMod.run(c);
+    assert.deepEqual(c.calls[0], ['transfer', 'homeStor', 'XKHO2']);
+});
+
+test('towers drained (repairing through a safe mode) still count in full while his room holds energy to refill them: the body is planned as for full ones', () => {
+    const w = world('E17N43');
+    const { g } = w;
+    const towers = w.structures.filter(s => s.structureType === 'tower');
+    const planned = () => {
+        const v = w.siege.viewOf(w.room);
+        v.defense = { cap: 0, plain: 0, boosted: 0, boostShare: 0 }; delete v._plan;
+        return { r: w.siege.prepare(v, { kind: 'dismantle' }), v };
+    };
+    const full = planned();
+    // E17N43 at 9018600: five towers empty, one at 20, 68k energy in his storage and terminal.
+    towers.forEach((t, i) => { t.store[g.RESOURCE_ENERGY] = i ? 0 : 20; });
+    g.Game.time++;
+    const drained = planned();
+    assert.equal(JSON.stringify(drained.r.body), JSON.stringify(full.r.body));
+    assert.ok(drained.r.body.tough >= 10, JSON.stringify(drained.r.body));
+    // Nothing left anywhere to refill them: empty towers fire nothing.
+    for (const s of w.structures) if (s.store && s.structureType !== 'tower') s.store[g.RESOURCE_ENERGY] = 0;
+    g.Game.time++;
+    const v = w.siege.viewOf(w.room);
+    const k = w.siege.KEY(25, 5);
+    assert.ok(w.siege.towerMap(v)[k] < 700, 'only the one with 20 left: ' + w.siege.towerMap(v)[k]);
+});
+
+test('a split squad forms up next door with its dismantlers on the border side, so they cross first; E17N43 falls back to its west line, not round the ridge', () => {
+    const w = world('E17N43');
+    const v = w.siege.viewOf(w.room);
+    v.defense = { cap: 0, plain: 0, boosted: 0, boostShare: 0 }; delete v._plan;
+    const r = w.siege.prepare(v, { kind: 'dismantle' });
+    w.siege.OFFSETS.forEach(([dx, dy], i) => w.member(i, 20 + dx, 20 + dy, r.body));
+    // In over the north side (into = BOTTOM): the bottom row of the 2x2 is by the border.
+    const slots = w.quad.stageSlots(w.ours, w.g.BOTTOM);
+    assert.deepEqual([slots[0], slots[1]].sort().join(), '2,3', 'dismantlers on the bottom row: ' + slots);
+    assert.deepEqual([slots[2], slots[3]].sort().join(), '0,1');
+    // In from the east (into = LEFT): the left column.
+    const left = w.quad.stageSlots(w.ours, w.g.LEFT);
+    assert.equal([left[0], left[1]].sort().join(), '0,2');
+    // The fallback: the west line by the ideal breach, not the rampart behind the ridge (a 93-step walk).
+    const f = w.siege.fallback(v, r.plan, { body: r.body });
+    assert.ok(f && f.barriers[0].x <= 24, JSON.stringify(f && f.barriers[0]));
+});
+
+test('damage learnt beyond the estimates eases off while the squad waits next door', () => {
+    const w = world('E17N43');
+    const { o } = formed(w);
+    const order = w.g.Memory.attackQuads.orders.E17N43;
+    const q = order.squads[0];
+    const stage = { name: o.plan.staging, find: () => [], lookForAt: () => [], getTerrain: () => ({ get: () => 0 }) };
+    w.g.Game.rooms[stage.name] = stage;
+    w.ours.forEach((c, i) => { c.room = stage; c.pos = new w.Pos(24 + w.siege.OFFSETS[i][0], 47 + w.siege.OFFSETS[i][1], stage.name); });
+    q.surprise = 1.74;
+    for (let t = 0; t < 40; t++) { w.g.Game.time++; q.stage = { x: 24, y: 47, until: w.g.Game.time + 60 }; w.quad.enterTick(w.ours, order, q); }
+    assert.equal(q.surprise, undefined, 'eased off: ' + q.surprise);
+});
+
+test('a split squad formed up dismantlers-first next door counts as assembled and goes in (not re-forming forever)', () => {
+    const w = world('E17N43');
+    const v = w.siege.viewOf(w.room);
+    v.defense = { cap: 0, plain: 0, boosted: 0, boostShare: 0 }; delete v._plan;
+    const body = w.siege.prepare(v, { kind: 'dismantle' }).body;
+    w.order();
+    const order = w.g.Memory.attackQuads.orders.E17N43;
+    order.plan.barriers = [[25, 6, 0]];
+    const q = order.squads[0] || (order.squads[0] = { id: 'q1', created: 1, spawned: 4, done: 1 });
+    const stage = { name: order.plan.staging, find: () => [], lookForAt: () => [], getTerrain: () => ({ get: () => 0 }) };
+    w.g.Game.rooms[stage.name] = stage;
+    w.siege.OFFSETS.forEach((_, i) => w.member(i, 0, 0, body));
+    // As live: healers (slots 2-3) at 24-25,47, dismantlers (slots 0-1) at 24-25,48 by the border.
+    const at = [[24, 48], [25, 48], [24, 47], [25, 47]];
+    w.ours.forEach((c, i) => { c.room = stage; c.pos = new w.Pos(at[i][0], at[i][1], stage.name); });
+    w.hostiles.length = 0;
+    w.room.find = (orig => type => type === w.g.FIND_STRUCTURES || type === w.g.FIND_HOSTILE_STRUCTURES ? orig(type).filter(s => s.structureType !== 'tower') : orig(type))(w.room.find.bind(w.room));
+    q.stage = { x: 24, y: 47, until: w.g.Game.time + 60 };
+    w.ours.forEach((c, i) => { c._off = i; });   // runSquad numbers them in slot order first
+    w.quad.enterTick(w.ours, order, q);
+    assert.ok(q.cross, 'going in: ' + q.phase + ' ' + JSON.stringify(q.stage));
+    // The dismantlers are the row by the border: over first, in front once in.
+    assert.ok(w.ours.slice(0, 2).every(c => c.pos.y === 48), 'the dismantlers cross first');
+});
+
+test('boosts short at home but held by our other rooms: not dry, sent over by terminal; dry only when the whole shard lacks them', () => {
+    const w = world('E17N43');
+    const { g } = w;
+    w.order();
+    const o = g.Memory.attackQuads.orders.E17N43;
+    const XK = g.RESOURCE_CATALYZED_KEANIUM_ALKALIDE;
+    const store = v => Object.assign({ getFreeCapacity: () => 100000 }, v);
+    const home = g.Game.rooms.HOME;
+    home.controller = home.controller || { my: true, level: 8 };
+    home.storage = { my: true, store: store({}) }; home.terminal = { my: true, store: store({ [XK]: 96 }) };
+    const need = { [XK]: 540 };
+    assert.equal(w.attack.empireShort(o, need), XK, 'no other room: dry');
+    const sends = [];
+    const donor = g.Game.rooms.DONOR = { name: 'DONOR', controller: { my: true, level: 8 }, find: () => [],
+        storage: { my: true, store: store({ [XK]: 12800 }) },
+        terminal: { my: true, cooldown: 0, store: store({ [XK]: 5000, [g.RESOURCE_ENERGY]: 50000 }), send: (r, n, to) => { sends.push([r, n, to]); return 0; } } };
+    void donor;
+    assert.equal(w.attack.empireShort(o, need), null, 'held by DONOR: on its way, not dry');
+    // The supply asks for it (every SUPPLY_EVERY ticks).
+    g.Game.time = Math.ceil(g.Game.time / w.attack.SUPPLY_EVERY) * w.attack.SUPPLY_EVERY;
+    g.Memory.guardBoosts = { rooms: {} };
+    w.attack.supply(o);
+    const sent = sends.find(s => s[0] === XK);
+    assert.ok(sent && sent[2] === 'HOME' && sent[1] >= 100, JSON.stringify(sends));
+});
+
 test('safe mode recalls the squad in the field and holds spawning until it is about to end', () => {
     const w = world('E25N31');
     const { g } = w;
@@ -950,6 +1185,7 @@ test('each squad keeps the body it started with; the labs are the attack\'s for 
     home(w, { XZHO2: 3000, XKHO2: 3000, XLHO2: 3000, XGHO2: 3000 });
     w.h.load('system.guardBoosts').stock = () => 1e6;
     w.h.load('system.guardBoosts').moveReady = () => true;
+    w.h.load('system.guardBoosts').labsReady = () => null;
     for (const c of w.ours) delete g.Game.creeps[c.name];
     g.Game.time++;
     const req = w.attack.spawnOrder('HOME');
@@ -1480,6 +1716,7 @@ test('members spawn in waves that end together: one, then three, over three spaw
     const b = { tough: 10, ranged: 22, move: 10, heal: 8 };
     o.squads = [{ id: 'q1', created: g.Game.time, spawned: 1, body: b }];
     h.load('system.guardBoosts').moveReady = () => true;
+    h.load('system.guardBoosts').labsReady = () => null;
     // The first member still spawning: the other three wait for it.
     const first = w.member(0, 20, 20, b);
     first.memory.attackSquad = 'q1'; first.memory.guardBoostDone = undefined; first.spawning = true;
@@ -1569,14 +1806,23 @@ test('E17N43 (as on 2026-12-06): beside its wall with one front member at range 
     assert.equal(w.log.deaths, 0);
 });
 
-test('every plan keeps a fallback breach more than 3 tiles off the ideal one, when there is one', () => {
+test('every plan keeps a fallback breach more than 3 tiles off the ideal one and a short walk from it, when there is one', () => {
+    // E27N36: the nearest other breach on its side is 21 steps off (its old fallback, 7,33, was 93): none.
     for (const room of ROOMS) {
         const { h } = setup();
         const siege = h.load('combat.siege');
         const v = viewOf(h, room);
         const r = siege.prepare(v, {});
         const f = siege.fallback(v, r.plan, { body: r.body });
+        if (room === 'E27N36') { assert.equal(f, null, room + ': nothing near enough'); continue; }
         assert.ok(f, room + ': a fallback');
+        // Walkable from a spot on the ideal's first barrier within FALLBACK_WALK steps, outside his walls.
+        const out = siege.outside(v, (n, s) => s === r.plan.side);
+        const spotsOf = b => siege.spots(v, siege.KEY(b.x, b.y), {}).filter(s => siege.footprint(s.x, s.y, 2).every(t => out[t]));
+        const from = spotsOf(r.plan.barriers[0])[0];
+        const dist = siege.reach(v, { x: from.x, y: from.y }, 2);
+        const walk = Math.min(...spotsOf(f.barriers[0]).map(s => dist[siege.KEY(s.x, s.y)]).filter(d => d >= 0));
+        assert.ok(walk <= siege.FALLBACK_WALK, room + ': ' + walk + ' steps');
         const [a, b] = [r.plan.barriers[0], f.barriers[0]];
         assert.ok(Math.max(Math.abs(a.x - b.x), Math.abs(a.y - b.y)) > 3, room + ': ' + a.x + ',' + a.y + ' vs ' + b.x + ',' + b.y);
         assert.ok(!f.barriers.some(x => Math.max(Math.abs(a.x - x.x), Math.abs(a.y - x.y)) <= 3), room + ': breaks nothing by the ideal one');
@@ -1759,12 +2005,20 @@ test('the body follows the profile: light defence takes more RANGED than the sta
         assert.ok(light.ranged > standard.ranged, room + ': ' + standard.ranged + ' -> ' + light.ranged);
         v.defense = { cap: 0, plain: 0, boosted: 0, boostShare: 0 }; delete v._plan;
         const r = siege.prepare(v, { kind: 'dismantle' });
-        assert.equal(r.body.kind, 'dismantle');
-        assert.equal(r.body.ranged, 1);
-        assert.ok(r.body.work >= 10, room + ': ' + JSON.stringify(r.body));
-        assert.ok(siege.damageOf(r.body) > 2 * siege.damageOf(standard), 'more on the wall a tick');
-        assert.equal(siege.tolerance(r.body), siege.tolerance(r.body, 2), 'held by the back pair\'s healing');
-        assert.ok(siege.parts(r.body).includes('work'));
+        const b = r.body;
+        assert.equal(b.kind, 'dismantle');
+        // Split: the front pair TOUGH, WORK and MOVE only; the back pair heals, with RANGED that still holds.
+        assert.ok(b.work >= 10, room + ': ' + JSON.stringify(b));
+        assert.equal(b.ranged, 0);
+        assert.equal(b.heal, 0);
+        assert.ok(b.back && !b.back.work && b.back.heal > 0 && b.back.ranged >= 1, JSON.stringify(b.back));
+        assert.equal(b.tough + b.work + b.move, 50);
+        assert.equal(b.back.tough + b.back.ranged + b.back.heal + b.back.move, 50);
+        assert.ok(siege.damageOf(b) > 2 * siege.damageOf(standard), 'more on the wall a tick');
+        assert.ok(siege.tolerance(b) >= r.need * 1.15 - 1, 'holds on the back pair\'s healing: ' + siege.tolerance(b) + ' vs ' + r.need);
+        assert.ok(siege.parts(siege.memberBody(b, 0)).includes('work'));
+        assert.ok(!siege.parts(siege.memberBody(b, 2)).includes('work'));
+        assert.ok(siege.parts(siege.memberBody(b, 3)).includes('heal'));
     }
 });
 
@@ -1779,9 +2033,41 @@ test('the order plans a dismantler once the owner is profiled as sending no real
     w.attack.makePlan(o, w.siege.viewOf(w.room));
     assert.equal(o.defense, 'none');
     assert.ok(o.body.work >= 10, JSON.stringify(o.body));
-    assert.equal(o.body.ranged, 1);
-    const need = w.h.load('system.guardBoosts').requirements(w.siege.parts(o.body));
-    assert.equal(need.XZH2O, o.body.work * 30);
+    assert.ok(o.body.back.ranged >= 1);
+    // Boosts for the squad: WORK on the front pair only, HEAL and RANGED on the back pair only.
+    const need = w.attack.boostNeeds().find(x => x.home === o.home).need;
+    assert.equal(need.XZH2O, 2 * o.body.work * 30);
+    assert.equal(need.XLHO2, 2 * o.body.back.heal * 30);
+    assert.equal(need.XKHO2, 2 * o.body.back.ranged * 30);
+    // Spawned in slot order: two dismantlers, then two healers.
+    o.squads = [{ id: 'aqS', created: g.Game.time, spawned: 0, body: Object.assign({}, o.body), defense: o.defense }];
+    w.h.load('system.guardBoosts').moveReady = () => true;
+    w.h.load('system.guardBoosts').labsReady = () => null;
+    const sp = w.attack.spawnOrder(o.home);
+    assert.ok(sp && sp.body.includes('work'), o.status + ' ' + JSON.stringify(sp && sp.body));
+    sp.squad.spawned = 2;
+    const back = w.attack.spawnOrder(o.home);
+    assert.ok(back && !back.body.includes('work') && back.body.includes('heal'), JSON.stringify(back && back.body));
+});
+
+test('a split squad at its spot: a dismantler away from the wall swaps with a healer beside it; none to swap, nothing moves', () => {
+    const w = world('E17N43');
+    const v = w.siege.viewOf(w.room);
+    v.defense = { cap: 0, plain: 0, boosted: 0, boostShare: 0 }; delete v._plan;
+    const body = w.siege.prepare(v, { kind: 'dismantle' }).body;
+    // Dismantlers (slots 0-1) on the top row at 24-25,4; healers below at 24-25,5, beside the wall at 25,6.
+    w.siege.OFFSETS.forEach(([dx, dy], i) => w.member(i, 24 + dx, 4 + dy, body));
+    const moved = [];
+    w.ours.forEach(c => { c.move = d => { moved.push([c.name, d]); return 0; }; });
+    assert.equal(w.quad.arrange(w.ours, { x: 25, y: 6 }), true);
+    assert.deepEqual(moved.map(m => m[0]).sort(), ['m0', 'm2'], JSON.stringify(moved));
+    assert.equal(moved.find(m => m[0] === 'm0')[1], w.g.BOTTOM);
+    assert.equal(moved.find(m => m[0] === 'm2')[1], w.g.TOP);
+    // Dismantlers beside it already: nothing to do.
+    moved.length = 0;
+    w.ours.forEach((c, i) => { c.pos = new w.Pos(24 + w.siege.OFFSETS[i][0], 5 - w.siege.OFFSETS[i][1], 'E17N43'); });
+    assert.equal(w.quad.arrange(w.ours, { x: 25, y: 6 }), false);
+    assert.equal(moved.length, 0);
 });
 
 test('a dismantler quad on E17N43\'s towers: its front pair dismantles beside the wall, the back pair heals; nobody dies', () => {
@@ -1798,7 +2084,142 @@ test('a dismantler quad on E17N43\'s towers: its front pair dismantles beside th
     for (let t = 0; t < 60; t++) x.tick();
     void q;
     assert.equal(x.log.deaths, 0, 'formed at ' + spot.x + ',' + spot.y + ' ' + JSON.stringify(body));
-    // 18 T3 WORK on each of the front pair: 7,200 a tick beside the wall, about 45 of the 60 ticks there.
-    assert.ok((x.log.dismantled || 0) > 200000, 'dismantled ' + x.log.dismantled);
+    // A split squad: 30 T3 WORK on each of the front pair (12,000 a tick beside the wall), the back pair healing.
+    // Formed with the dismantlers on the far side, they change places with the healers by the wall.
+    assert.ok((x.log.dismantled || 0) > 400000, 'dismantled ' + x.log.dismantled + ' ' + JSON.stringify(body));
+    const wallAt = new x.Pos(25, 6, 'E17N43');
+    for (const c of x.ours) assert.equal(c.getActiveBodyparts('work') > 0, c.pos.getRangeTo(wallAt) <= 1, c.name + ' at ' + c.pos.x + ',' + c.pos.y);
     assert.ok(Math.min(...x.log.worst) > 0.6, 'held: ' + Math.min(...x.log.worst).toFixed(2));
+});
+
+// ---------------------------------------------------------------- moving as one (combat.formation, 2026-12-08)
+// E17N43 from the north, staged at 30-31,47-48 in E17N44 (real terrain both sides): straight over lands on
+// 30-31,0-1, and 31,2 behind it is a wall. In by pairs then one step straight in, two moved, two didn't, a member
+// left on the border went back over, and the squad went out and in every ten ticks.
+const E17N44 = () => JSON.parse(fs.readFileSync(path.join(__dirname, 'fixtures', 'terrain-E17N44.json'), 'utf8')).terrain;
+function northEntry(at) {
+    const w = world('E17N43', { next: { E17N44: E17N44() } });
+    const v = w.siege.viewOf(w.room);
+    v.defense = { cap: 0, plain: 0, boosted: 0, boostShare: 0 }; delete v._plan;
+    const body = w.siege.prepare(v, { kind: 'dismantle' }).body;
+    // Only the walls: no towers, nobody of his (the landing is never covered).
+    for (const s of w.structures) if (s.structureType === 'tower') s.hits = 0;
+    w.hostiles.length = 0;
+    w.order();
+    const order = w.g.Memory.attackQuads.orders.E17N43;
+    order.plan = Object.assign(order.plan, { side: 1, staging: 'E17N44', size: 2, barriers: [[31, 9, 0]] });
+    const stage = w.next('E17N44');
+    w.siege.OFFSETS.forEach((_, i) => w.member(i, 0, 0, body));
+    w.ours.forEach((c, i) => { c.room = stage; c.pos = new w.Pos(at[i][0], at[i][1], 'E17N44'); });
+    return { w, order, q: order.squads[0], stage, formation: w.h.load('combat.formation') };
+}
+test('over the border as one: E17N43 north, a wall behind the straight landing: all four step every tick, round it diagonally, nobody carried back', () => {
+    // Formed: dismantlers (m0, m1) on the row by the border.
+    const { w, order, q, formation } = northEntry([[30, 48], [31, 48], [30, 47], [31, 47]]);
+    const f = formation.frame({ into: w.g.BOTTOM, from: 'E17N44', to: 'E17N43' });
+    let inAt = null;
+    for (let t = 0; t < 8 && inAt === null; t++) {
+        w.tick();
+        assert.ok(formation.frameAnchor(w.ours, f), 'a 2x2 every tick (tick ' + t + '): ' + w.ours.map(c => c.room.name + ' ' + c.pos.x + ',' + c.pos.y).join(' | '));
+        if (w.ours.every(c => c.room === w.room) && w.ours.every(c => c.pos.y >= 1)) inAt = t;
+    }
+    assert.ok(inAt !== null && inAt <= 3, 'all in, off the border, by the 4th tick: ' + inAt + ' ' + w.ours.map(c => c.room.name + ' ' + c.pos.x + ',' + c.pos.y).join(' | '));
+    assert.equal(w.log.bounces || 0, 0, 'nobody carried back over the border');
+    // Round the wall at 31,2: landed on 29-30,1-2, the dismantlers in front.
+    assert.deepEqual(w.ours.map(c => c.pos.x + ',' + c.pos.y).sort(), ['29,1', '29,2', '30,1', '30,2']);
+    assert.ok(w.ours.slice(0, 2).every(c => c.pos.y === 2), 'dismantlers in front');
+    // Over: the crossing ends there (the usual rules from the next tick).
+    w.tick();
+    assert.equal(q.cross, undefined);
+    void order;
+});
+test('forming up next door: members past each other change places or move on behind one another, not one at a time round the rest', () => {
+    // In single file down from the north, the healers in front: the dismantlers (m0, m1) at the back must pass
+    // them to the row by the border.
+    const { w, q } = northEntry([[30, 41], [30, 40], [30, 43], [30, 42]]);
+    let formedAt = null;
+    for (let t = 0; t < 20 && formedAt === null; t++) {
+        w.tick();
+        if (q.cross || w.ours.some(c => c.room === w.room)) formedAt = t;
+    }
+    // The furthest walk is 8 tiles (30,40 to 31,48): formed and away within a tick or two of that.
+    assert.ok(formedAt !== null && formedAt <= 10, 'formed up and crossing by tick ' + formedAt + ': ' + w.ours.map(c => c.pos.x + ',' + c.pos.y).join(' | '));
+    assert.equal(w.log.bounces || 0, 0);
+});
+test('leaving as one: out over the north border from inside E17N43, a 2x2 every tick, nobody carried back', () => {
+    const { w, q, formation } = northEntry([[30, 48], [31, 48], [30, 47], [31, 47]]);
+    // Inside, by the wall line, sent out (to reset).
+    w.ours.forEach((c, i) => { c.room = w.room; c.pos = new w.Pos(27 + w.siege.OFFSETS[i][0], 4 + w.siege.OFFSETS[i][1], 'E17N43'); });
+    q.out = 1; q.reset = w.g.Game.time;
+    w.ours[2].hits = 2000;
+    const f = formation.frame({ into: w.g.TOP, from: 'E17N43', to: 'E17N44' });
+    let outAt = null;
+    for (let t = 0; t < 15 && outAt === null; t++) {
+        w.tick();
+        if (q.cross || w.ours.some(c => c.room !== w.room)) assert.ok(formation.frameAnchor(w.ours, f), 'a 2x2 crossing (tick ' + t + '): ' + w.ours.map(c => c.room.name + ' ' + c.pos.x + ',' + c.pos.y).join(' | '));
+        if (w.ours.every(c => c.room.name === 'E17N44' && c.pos.y <= 48)) outAt = t;
+    }
+    assert.ok(outAt !== null, 'out: ' + w.ours.map(c => c.room.name + ' ' + c.pos.x + ',' + c.pos.y).join(' | '));
+    assert.equal(w.log.bounces || 0, 0, 'nobody carried back');
+});
+test('the way over: straight where open, diagonal round a wall behind the landing, swamp on the exit row avoided, none through walls', () => {
+    const { h, g } = setup();
+    const formation = h.load('combat.formation');
+    const open = () => 2;
+    const cross = { into: g.BOTTOM, from: 'A', to: 'B' };
+    // Open both sides: three steps straight.
+    let p = formation.crossPath(cross, open, open, 30, 47);
+    assert.equal(JSON.stringify(p.dirs), JSON.stringify([g.BOTTOM, g.BOTTOM, g.BOTTOM]));
+    assert.equal(JSON.stringify(p.landing), '{"X":30,"Y":50}');
+    assert.equal(JSON.stringify(formation.frame(cross).inTo(30, 50)), '{"x":30,"y":1}');
+    // 31,2 a wall over there: round it (left), still three steps.
+    const wall312 = (x, y) => (x === 31 && y === 2 ? 255 : 2);
+    p = formation.crossPath(cross, open, wall312, 30, 47);
+    assert.equal(p.dirs.length, 3);
+    assert.equal(JSON.stringify(formation.frame(cross).inTo(p.landing.X, p.landing.Y)), '{"x":29,"y":1}');
+    // Swamp on the exit tiles straight over: over a tile further along instead.
+    const swampExit = (x, y) => (y === 49 && (x === 30 || x === 31) ? 10 : 2);
+    p = formation.crossPath(cross, swampExit, open, 30, 47);
+    assert.ok(p.dirs.some(d => d !== g.BOTTOM), JSON.stringify(p));
+    // Walls all along the far side: no way over.
+    assert.equal(formation.crossPath(cross, open, (x, y) => (y <= 3 ? 255 : 2), 30, 47), null);
+    // Out the other way (into = TOP, from B's top rows): mirrored.
+    const up = formation.crossPath({ into: g.TOP, from: 'B', to: 'A' }, open, open, 30, 1);
+    assert.equal(JSON.stringify(up.dirs), JSON.stringify([g.TOP, g.TOP, g.TOP]));
+    assert.equal(JSON.stringify(formation.frame({ into: g.TOP, from: 'B', to: 'A' }).inTo(up.landing.X, up.landing.Y)), '{"x":30,"y":47}');
+});
+test('forming up: two after each other\'s tiles change places; one in the way standing still changes places; members in another room wait', () => {
+    const { h, g } = setup();
+    const formation = h.load('combat.formation');
+    class Pos {
+        constructor(x, y, roomName) { this.x = x; this.y = y; this.roomName = roomName; }
+        getDirectionTo(o) { return STEPS.findIndex(([x, y]) => x === Math.sign(o.x - this.x) && y === Math.sign(o.y - this.y)); }
+    }
+    g.RoomPosition = Pos;
+    const room = { name: 'R' };
+    const moves = [];
+    const mk = (name, x, y, r = room) => ({ name, room: r, pos: new Pos(x, y, r.name), fatigue: 0, move(d) { moves.push([name, d]); return 0; } });
+    const matrix = { clone() { return { get: () => 2, set() {} }; }, get: () => 2 };
+    g.PathFinder = { search: (from, goal) => ({ path: [new Pos(from.x + Math.sign(goal.pos.x - from.x), from.y + Math.sign(goal.pos.y - from.y), 'R')] }) };
+    const tiles = formation.tilesAt(10, 10);
+    // a on b's tile and b on a's: both move, onto each other's.
+    let a = mk('a', 11, 10), b = mk('b', 10, 10), c = mk('c', 10, 11), d = mk('d', 11, 11);
+    assert.equal(formation.gather([a, b, c, d], room, tiles, { a: 0, b: 1, c: 2, d: 3 }, matrix), 'moving');
+    assert.deepEqual(moves.sort(), [['a', g.LEFT], ['b', g.RIGHT]]);
+    // c in place on the way of e (two tiles off, through c's tile): they change places.
+    moves.length = 0;
+    const e = mk('e', 10, 13);
+    c = mk('c', 10, 12);
+    const t2 = [{ x: 10, y: 11 }, { x: 10, y: 12 }];
+    assert.equal(formation.gather([e, c], room, t2, { e: 0, c: 1 }, matrix), 'moving');
+    assert.deepEqual(moves.sort(), [['c', g.BOTTOM], ['e', g.TOP]]);
+    // One still in another room: the rest form up, 'waiting'.
+    moves.length = 0;
+    const away = mk('f', 10, 10, { name: 'S' });
+    assert.equal(formation.gather([mk('g', 12, 12), away], room, tiles, { g: 3, f: 0 }, matrix), 'waiting');
+    assert.deepEqual(moves, [['g', g.TOP_LEFT]]);
+    // The tiles nearest the members, constraints kept.
+    const at = [mk('p', 10, 10), mk('q', 11, 10), mk('r', 10, 11), mk('s', 11, 11)];
+    assert.equal(JSON.stringify(formation.assign(at, tiles)), '{"p":0,"q":1,"r":2,"s":3}');
+    assert.deepEqual(formation.assign(at, tiles, (m, i) => (m.name === 'p' ? i === 3 : true)).p, 3);
 });

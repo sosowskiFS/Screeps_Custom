@@ -503,3 +503,23 @@ test('boost labs are leased only once a squad can spawn soon; paused shardX quad
     boosts.prepare();
     assert.equal(boosts.roomState('HOME'), undefined);
 });
+test('an attack member is only spawned once every compound it takes is in its lab, with the energy for it, beyond what members already out take',()=>{
+    const h=harness(),g=h.context;h.load('runtime.memory').ensureInitialized();
+    const b=h.load('system.guardBoosts');
+    const XZ=g.RESOURCE_CATALYZED_ZYNTHIUM_ALKALIDE, XK=g.RESOURCE_CATALYZED_KEANIUM_ALKALIDE;
+    const store=v=>Object.assign({getFreeCapacity:()=>100000},v);
+    g.Game.rooms.HOME={name:'HOME',storage:{store:store({[XZ]:5000,[XK]:5000})},terminal:{store:store({})}};
+    const parts=Array(10).fill(g.MOVE).concat(Array(10).fill(g.RANGED_ATTACK));   // 300 XZHO2, 300 XKHO2
+    const zlab={id:'zlab',store:store({[XZ]:300,[g.RESOURCE_ENERGY]:2000})}, klab={id:'klab',store:store({[XK]:0,[g.RESOURCE_ENERGY]:2000})};
+    g.Game.getObjectById=id=>({zlab,klab})[id]||null;
+    g.Memory.guardBoosts={rooms:{HOME:{need:{},assignments:{zlab:XZ,klab:XK}}}};
+    assert.equal(b.labsReady('HOME',parts),XK,'in storage, not in its lab yet');
+    klab.store[XK]=300;
+    assert.equal(b.labsReady('HOME',parts),null);
+    klab.store[g.RESOURCE_ENERGY]=100;
+    assert.match(b.labsReady('HOME',parts),/energy/,'200 energy to apply 10 parts');
+    klab.store[g.RESOURCE_ENERGY]=2000;
+    // A member out of the spawn, not boosted yet, takes its share first.
+    g.Game.creeps.w={memory:{attackSquad:'q',homeRoom:'HOME'},body:Array(10).fill(0).map(()=>({type:g.RANGED_ATTACK,hits:100}))};
+    assert.equal(b.labsReady('HOME',parts),XK);
+});

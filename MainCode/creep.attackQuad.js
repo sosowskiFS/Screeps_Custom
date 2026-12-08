@@ -25,6 +25,7 @@ const boosts = require('system.guardBoosts');
 const guard = require('creep.guardQuad');
 const intel = require('combat.intel');
 const staffing = require('defense.staffing');
+const formation = require('combat.formation');
 
 const OFFSETS = siege.OFFSETS;
 const STEPS = [[0, 0], [0, -1], [1, -1], [1, 0], [1, 1], [0, 1], [-1, 1], [-1, 0], [-1, -1]];
@@ -37,13 +38,14 @@ const CALM_TICKS = 5;         // ticks with nobody losing hits before a reset en
 const SURPRISE_MAX = 3;       // danger estimates scaled up at most this much after hits beyond them
 const SURPRISE_DECAY = 0.98;  // ...easing back by this a tick
 const HOP_HITS = 0.7;         // a hopper under this stays next door until healed
-const PAIR_TIMEOUT = 60;      // ticks for a pair crossing before the rest just walk over
 const EXPIRING = 60;          // a squad this close to its end lets the next one in
 const AGED_TTL = 5;
 const SWITCH_HOLD = 50;       // ticks after a switch of breach before it switches again
 const STALL_TICKS = 30;
 const DISMANTLE_FLOOR = 0.85; // a dismantler heals (and stops dismantling) once a member is below this       // still, its wall out of reach, this long: that wall is given up (stalled)           // a member gone with this little life left aged out (not killed)
-const BREAK_PRIORITY = { tower: 0, spawn: 1 };
+// Lower first; anything else is 2. His storage and terminal are never broken (combat.siege.spared: looted in
+// the camp phase), only the ramparts over them, after every other.
+const BREAK_PRIORITY = { tower: 0, spawn: 1, storage: 9, terminal: 9 };
 const NEAR_STEPS = 40;        // "immediately accessible": an unramparted structure the quad can get to without breaking anything
 // Spots are judged on 25% more than the damage seen coming: a member that drops even once loses its front
 // TOUGH until healed back to full, and the next volley lands on it in full.
@@ -109,21 +111,42 @@ function fit(members) {
     return formed ? { x, y } : null;
 }
 function off(c) { return OFFSETS[c._off !== undefined ? c._off : 0]; }
-function assembledAt(members, x, y) {
-    return members.every(c => c.pos.x === x + off(c)[0] && c.pos.y === y + off(c)[1]);
-}
 function anchorOf(members) {
     const box = fit(members);
     return box ? pos(box.x, box.y, members[0].room.name) : null;
 }
-// Walk each member to its tile of anchor (x, y), never over a rampart.
-function assemble(members, room, v, x, y) {
-    const matrix = tileGrid(room, v);
-    members.forEach(c => {
-        const tx = x + off(c)[0], ty = y + off(c)[1];
-        if (c.fatigue || (c.pos.x === tx && c.pos.y === ty)) return;
-        c.travelTo(pos(tx, ty, room.name), { range: 0, maxRooms: 1, ignoreCreeps: false, roomCallback: name => name === room.name ? matrix.clone() : false });
-    });
+// Form up on anchor (x, y) of the target room, never over a rampart (combat.formation.gather: each member to
+// the tile nearest it, all four moves settled together). The tiles each member takes are kept (q.form) while
+// the anchor is the same, so members don't trade tiles back and forth.
+function assemble(members, room, v, x, y, q) {
+    const tiles = formation.tilesAt(x, y);
+    let f = q && q.form;
+    if (!f || f.room !== room.name || f.x !== x || f.y !== y || members.some(c => !f.slots || f.slots[c.name] === undefined)) {
+        f = { room: room.name, x, y, slots: formation.assign(members, tiles) };
+        if (q) q.form = f;
+    }
+    const m = tileGrid(room, v);
+    const own = new Set(members.map(c => c.name));
+    for (const c of room.find(FIND_CREEPS)) if (!own.has(c.name)) m.set(c.pos.x, c.pos.y, 255);
+    return formation.gather(members, room, tiles, f.slots, m);
+}
+// Tile costs in room `name` for a member of the squad (255 blocked, 10 swamp, 2 plain), for crossing a border:
+// the target as we see it (every rampart and structure blocks, and every creep not ours); next door, its tiles
+// (combat: creep.guardQuad.grid); a room out of sight, its terrain.
+function tilesIn(name, members, o) {
+    const room = Game.rooms[name];
+    if (room && name === o.target) {
+        const v = view(room);
+        const own = new Set(members.map(c => c.name));
+        const others = new Set(room.find(FIND_CREEPS).filter(c => !own.has(c.name)).map(c => siege.KEY(c.pos.x, c.pos.y)));
+        return (x, y) => {
+            const k = siege.KEY(x, y);
+            return !siege.standable(v, k) || others.has(k) ? 255 : v.terrain[k] === 2 ? 10 : 2;
+        };
+    }
+    if (room) { const m = guard.grid(room, members, false); return (x, y) => m.get(x, y); }
+    const t = Game.map.getRoomTerrain(name);
+    return (x, y) => { const v = t.get(x, y); return v & TERRAIN_MASK_WALL ? 255 : v & TERRAIN_MASK_SWAMP ? 10 : 2; };
 }
 // One formation step toward anchor goal (or away from goals when flee). Returns 'moving', 'done', 'stuck'.
 function step(members, room, v, anchor, goals, opts = {}) {
@@ -174,6 +197,7 @@ function massHits(target) {
 // One shot a member: armed creeps not on ramparts first, then unramparted structures, then `wall`
 // (the barrier the squad works on), then the plan's barriers and the ramparts over its core.
 function fire(members, room, wall) {
+    if (wall && siege.spared(wall)) wall = null;   // its rampart gone: left for the looters
     const hostiles = hostileCreeps(room);
     const structures = room.find(FIND_HOSTILE_STRUCTURES).filter(s => s.structureType !== STRUCTURE_CONTROLLER &&
         s.structureType !== STRUCTURE_KEEPER_LAIR && s.structureType !== STRUCTURE_POWER_BANK && s.structureType !== STRUCTURE_INVADER_CORE);
@@ -184,6 +208,8 @@ function fire(members, room, wall) {
     const planned = new Set((order && order.plan && order.plan.barriers || []).map(b => b[0] * 50 + b[1]));
     const corePriority = s => BREAK_PRIORITY[s.structureType] !== undefined ? BREAK_PRIORITY[s.structureType] : 2;
     const cores = structures.filter(s => s.structureType !== STRUCTURE_RAMPART && under(s));
+    // Spared (storage, terminal: combat.siege.spared): never a target itself; the rampart over it is.
+    const open = s => s.structureType !== STRUCTURE_RAMPART && !under(s) && !siege.spared(s);
     // Dismantlers (WORK, combat.defenseProfile 'none'): a member beside the wall it works on dismantles it, else
     // beside an unramparted structure, a planned barrier, a rampart over his core, any rampart or wall. A member
     // dismantling can't heal that tick (heal: only when someone needs it).
@@ -192,7 +218,7 @@ function fire(members, room, wall) {
         if (!c.getActiveBodyparts || !c.getActiveBodyparts(WORK) || !c.dismantle) continue;
         const beside = list => list.filter(o => range(c, o) <= 1);
         let t = wall && range(c, wall) <= 1 ? wall : null;
-        if (!t) t = beside(structures).filter(s => s.structureType !== STRUCTURE_RAMPART && !under(s)).sort((a, b) => a.hits - b.hits)[0];
+        if (!t) t = beside(structures).filter(open).sort((a, b) => a.hits - b.hits)[0];
         const barriers = beside(structures.filter(s => s.structureType === STRUCTURE_RAMPART)).concat(beside(walls));
         if (!t) t = barriers.filter(b => planned.has(b.pos.x * 50 + b.pos.y)).sort((a, b) => a.hits - b.hits)[0];
         if (!t) t = barriers.filter(b => cores.some(s => s.pos.x === b.pos.x && s.pos.y === b.pos.y)).sort((a, b) => a.hits - b.hits)[0];
@@ -206,8 +232,7 @@ function fire(members, room, wall) {
         const creeps = near(hostiles).filter(h => !intel.onRampart(h) && (intel.assess(h).dps || intel.assess(h).heal));
         if (creeps.length) target = creeps.sort((a, b) => a.hits - b.hits)[0];
         if (!target) {
-            const open = near(structures).filter(s => s.structureType !== STRUCTURE_RAMPART && !under(s));
-            target = open.sort((a, b) => corePriority(a) - corePriority(b) || a.hits - b.hits)[0];
+            target = near(structures).filter(open).sort((a, b) => corePriority(a) - corePriority(b) || a.hits - b.hits)[0];
         }
         if (!target && wall && range(c, wall) <= 3) target = wall;
         if (!target) {
@@ -231,9 +256,11 @@ function fire(members, room, wall) {
         const ranged = intel.assess(c).ranged;
         let mass = 0;
         for (const h of near(hostiles)) if (!intel.onRampart(h)) mass += ranged * intel.MASS_FACTOR[range(c, h)];
-        for (const s of near(structures)) if (s.structureType !== STRUCTURE_RAMPART && !under(s)) mass += ranged * intel.MASS_FACTOR[range(c, s)];
+        for (const s of near(structures)) if (open(s)) mass += ranged * intel.MASS_FACTOR[range(c, s)];
         const beside = range(c, target) <= 1 && massHits(target);
-        if ((beside || mass >= 1.5 * ranged) && !require('combat.tactics').allyNear(c) && c.rangedMassAttack) c.rangedMassAttack();
+        // A mass attack would hit a spared storage or terminal with no rampart over it: single shots.
+        const spares = near(structures).some(s => siege.spared(s) && !under(s));
+        if ((beside || mass >= 1.5 * ranged) && !spares && !require('combat.tactics').allyNear(c) && c.rangedMassAttack) c.rangedMassAttack();
         else c.rangedAttack(target);
     }
 }
@@ -287,30 +314,28 @@ function selfDefense(members) {
 // ---------------------------------------------------------------- crossing the border
 // Direction from the target room toward the staging side (FIND_EXIT_* = direction), and back.
 const OPPOSITE = { 1: 5, 3: 7, 5: 1, 7: 3 };
-// A 2x2 against the border of `room` toward `dir`, whose front pair lands on open ground across
-// (`landing(x, y)` in the other room's coordinates). Nearest to `near`.
-function edgeAnchor(room, matrix, dir, landing, near) {
+// A 2x2 against the border of `room` toward `dir` (anchors over `matrix`), from which the squad crosses into
+// room `to` as one (combat.formation.crossPath over tileFrom / tileTo: straight or diagonal, every 2x2 on the
+// way standable). Nearest to `near`, then the cheapest way over, landing nearest lateral `prefer`.
+// { x, y, landing: { x, y } in `to` } or null. Checking only the two tiles straight across, E17N43's north
+// landing at 30-31,0-1 passed with 31,2 a wall behind it (2026-12-08).
+function edgeAnchor(room, matrix, dir, to, tileFrom, tileTo, near, prefer) {
     const [dx, dy] = STEPS[dir];
-    const here = room.getTerrain ? room.getTerrain() : Game.map.getRoomTerrain(room.name);
+    const cross = { into: dir, from: room.name, to };
+    const f = formation.frame(cross);
     let best = null, score = Infinity;
     for (let x = 1; x <= 47; x++) for (let y = 1; y <= 47; y++) {
         if (matrix.get(x, y) >= 255) continue;
         const exits = OFFSETS.map(([ox, oy]) => [x + ox + dx, y + oy + dy]).filter(([ex, ey]) => ex === 0 || ey === 0 || ex === 49 || ey === 49);
-        if (exits.length !== 2 || exits.some(([ex, ey]) => here.get(ex, ey) === TERRAIN_MASK_WALL)) continue;
-        if (!exits.every(([ex, ey]) => {
-            const lx = dx ? 49 - ex : ex, ly = dy ? 49 - ey : ey;
-            return landing(lx, ly) && landing(lx + dx, ly + dy);
-        })) continue;
-        const s = near ? Math.max(Math.abs(x - near.x), Math.abs(y - near.y)) : 0;
-        if (s < score) { score = s; best = { x, y }; }
+        if (exits.length !== 2) continue;
+        const s = near ? Math.max(Math.abs(x - near.x), Math.abs(y - near.y)) * 100 : 0;
+        if (s >= score) continue;
+        const p = formation.crossPath(cross, tileFrom, tileTo, x, y, prefer);
+        if (!p) continue;
+        const turns = p.dirs.filter(d => d !== dir).length;
+        if (s + turns < score) { score = s + turns; best = { x, y, landing: f.inTo(p.landing.X, p.landing.Y) }; }
     }
     return best;
-}
-// Can a member stand on (x, y) in room `name` (terrain, and what we see there)?
-function landingIn(name) {
-    const room = Game.rooms[name], v = room && view(room);
-    const terrain = Game.map.getRoomTerrain(name);
-    return (x, y) => x >= 0 && y >= 0 && x <= 49 && y <= 49 && terrain.get(x, y) !== TERRAIN_MASK_WALL && (!v || siege.standable(v, siege.KEY(x, y)));
 }
 function stagingMatrix(room, members) { return guard.grid(room, members, true); }
 
@@ -418,7 +443,7 @@ function choose(members, room, v, o, live, heal, close = false, reckless = false
     const work = members.some(m => m.getActiveBodyparts && m.getActiveBodyparts(WORK) > 0);
     let best = null;
     for (const s of v.structures) {
-        if (s.ramparted) continue;
+        if (s.ramparted || siege.spared(s)) continue;
         // Dismantlers take it apart from beside it (one RANGED_ATTACK each would take ages from range 3).
         const spot = siege.spots(v, siege.KEY(s.x, s.y), work ? wallOpts : opts).find(sp => sp.safe && easy(sp) && free(sp) && (!work || sp.adjacent > 0));
         // "Immediately accessible": a safe spot for it the quad can walk to (only through spots that hold),
@@ -427,7 +452,7 @@ function choose(members, room, v, o, live, heal, close = false, reckless = false
         const score = spot.dist + (BREAK_PRIORITY[s.type] !== undefined ? BREAK_PRIORITY[s.type] * 5 - 20 : 0);
         if (!best || score < best.score) best = { spot, score, x: s.x, y: s.y };
     }
-    if (best) return { spot: best.spot, wall: null, kind: 'structure' };
+    if (best) return { spot: best.spot, wall: null, kind: 'structure', target: { x: best.x, y: best.y } };
     // The plan's barriers, in order: the first one there is a safe spot for.
     const barriers = (o.plan.barriers || []).filter(([x, y]) => v.barriers.has(siege.KEY(x, y)) || v.blocking.has(siege.KEY(x, y)));
     for (const [x, y] of barriers) {
@@ -575,10 +600,12 @@ function spent(o, v) {
 }
 function spentTick(members, o, q, room, v) {
     const leader = members[0];
-    const order = v.structures.filter(s => !s.ramparted).map(s => [s.x, s.y])
+    const left = siege.toBreak(v);
+    const order = left.filter(s => !s.ramparted).map(s => [s.x, s.y])
         .concat((o.plan.barriers || []).map(b => [b[0], b[1]]))
-        .concat(v.structures.filter(s => s.ramparted).map(s => [s.x, s.y]))
-        .filter(([x, y]) => v.barriers.has(siege.KEY(x, y)) || v.blocking.has(siege.KEY(x, y)) || v.structures.some(s => s.x === x && s.y === y));
+        .concat(left.filter(s => s.ramparted).sort((a, b) => siege.spared(a) - siege.spared(b)).map(s => [s.x, s.y]))
+        .filter(([x, y]) => v.barriers.has(siege.KEY(x, y)) || left.some(s => s.x === x && s.y === y) ||
+            (v.blocking.has(siege.KEY(x, y)) && !siege.spared(v.blocking.get(siege.KEY(x, y)))));
     const next = order[0];
     if (next) {
         const matrix = tileGrid(room, v);
@@ -660,17 +687,27 @@ function siegeTick(members, o, q) {
         const p = members[0].pos;
         const here = press && siege.anchorOk(p.x, p.y, 2) && siege.footprint(p.x, p.y, 2).every(t => siege.standable(v, t));
         const s = here ? { x: p.x, y: p.y } : safest(members, v, live, quadHeal);
-        if (s) assemble(members, room, v, s.x, s.y);
+        if (s) assemble(members, room, v, s.x, s.y, q);
         fire(members, room, null);
         heal(members, now);
         q.phase = 'siege';
         return;
     }
-    // Just in over the border, the 2x2 still touches it (the back pair on exit tiles): one step in first, or the
-    // engine moves those two back out at the end of the tick (offEdge can't: the front pair stands in the way).
+    delete q.form;
+    // The 2x2 still touching the border (a crossing broken off with the back pair on exit tiles): one step in
+    // first, or the engine moves those two back out at the end of the tick (offEdge can't: the front pair stands
+    // in the way). Straight in, or diagonally where that is open: straight in blindly into a wall moved half the
+    // squad and tore it (E17N43, 31,2, 2026-12-08). No way in as one: re-formed off the border.
     if (anchor.x <= 0 || anchor.y <= 0 || anchor.x + 1 >= 49 || anchor.y + 1 >= 49) {
         const d = anchor.x <= 0 ? RIGHT : anchor.y <= 0 ? BOTTOM : anchor.x + 1 >= 49 ? LEFT : TOP;
-        stepDir(members, d);
+        const others = new Set(room.find(FIND_CREEPS).filter(c => !members.includes(c)).map(c => siege.KEY(c.pos.x, c.pos.y)));
+        const ok = (x, y) => x >= 1 && y >= 1 && x <= 48 && y <= 48 && siege.standable(v, siege.KEY(x, y)) && !others.has(siege.KEY(x, y));
+        const way = formation.forward(d).find(dir => formation.canShift(members, dir, ok));
+        if (way) stepDir(members, way);
+        else if (!members.some(c => c.fatigue)) {
+            const s = safest(members, v, live, quadHeal);
+            if (s) assemble(members, room, v, s.x, s.y, q);
+        }
         fire(members, room, null);
         noteHeals(q, heal(members, now));
         q.phase = 'siege';
@@ -742,7 +779,10 @@ function siegeTick(members, o, q) {
     // Standing to strip a structure in reach is work; standing with its wall out of reach is not.
     const still = anchor.x === goal.x && anchor.y === goal.y && c.kind !== 'structure';
     if (!press && stalled(members, o, q, room, anchor, still ? wall : undefined)) return outTick(members, o, q);
-    if (anchor.x !== goal.x || anchor.y !== goal.y) {
+    // At its spot: a split squad's dismantlers (combat.siege.dismantler: only the front pair has WORK) change
+    // places with a healer beside what it breaks, so they are the ones beside it.
+    if (anchor.x === goal.x && anchor.y === goal.y) arrange(members, c.wall || c.target);
+    else {
         // Only through spots that hold; a step is never taken onto one that doesn't.
         const keep = (x, y) => x === anchor.x && y === anchor.y;
         step(members, room, v, anchor, [{ pos: pos(goal.x, goal.y, room.name), range: 0 }], press ? {} : { unsafe, keep });
@@ -751,6 +791,20 @@ function siegeTick(members, o, q) {
     noteHeals(q, heal(members, now));
     q.phase = q.reset ? 'reset' : 'siege';
     q.wall = wall ? wall.x + ',' + wall.y : undefined;
+}
+// A member with WORK not beside `target` and one without WORK beside it (each still in the 2x2) swap places:
+// both move onto the other's tile in one tick. One pair a tick. True if it moved.
+function arrange(members, target) {
+    if (!target || members.some(c => c.fatigue || !c.getActiveBodyparts(MOVE))) return false;
+    const t = { pos: pos(target.x, target.y, members[0].room.name) };
+    const works = c => c.getActiveBodyparts(WORK) > 0;
+    const out = members.filter(c => works(c) && range(c, t) > 1);
+    const spare = members.filter(c => !works(c) && range(c, t) <= 1);
+    if (!out.length || !spare.length) return false;
+    const a = out[0], b = spare[0];
+    a.move(a.pos.getDirectionTo(b.pos));
+    b.move(b.pos.getDirectionTo(a.pos));
+    return true;
 }
 // ---------------------------------------------------------------- the two breaches
 // Each plan has an ideal breach and may have a fallback (o.plan.fallback, system.attackQuads.makePlan: first
@@ -819,39 +873,69 @@ function stalled(members, o, q, room, anchor, wall) {
     q.out = 1;
     return true;
 }
-// Leaving over the plan's side by pairs, to reset or hop next door.
+// Leaving over the plan's side, to reset or hop next door: the 2x2 walks (as one) to a spot against that
+// border it can cross from, then crosses as one (crossTick).
 function outTick(members, o, q) {
-    const room = members[0].room, v = view(room), staging = o.plan.staging, side = o.plan.side;
-    const live = siege.liveMap(v);
+    const staging = o.plan.staging, side = o.plan.side;
+    const inside = members.filter(c => c.room.name === o.target);
     q.phase = 'out';
-    if (members.every(c => c.room.name === room.name)) fit(members);
-    if (!q.exit) {
-        const matrix = anchorGrid(room, v, members);
-        const there = landingIn(staging);
-        const a = edgeAnchor(room, matrix, side, there, members[0].pos);
-        if (!a) {
-            // No 2x2 against that border: single file, over no rampart.
-            const matrix = tileGrid(room, v, true);
-            for (const c of members) if (!c.fatigue) c.travelTo(pos(25, 25, staging), { range: 22, roomCallback: name => name === room.name ? matrix.clone() : undefined });
-            fire(members, room, null); heal(members, siege.nowMap(v));
-            return;
-        }
-        if (!assembledAt(members, a.x, a.y)) {
-            const anchor = anchorOf(members);
-            const quadHeal = formationHeal(members);
-            const risk = (x, y) => Math.min(200, Math.max(0, anchorRisk(members, live, quadHeal, x, y)) / 10);
-            if (anchor) step(members, room, v, anchor, [{ pos: pos(a.x, a.y, room.name), range: 0 }], { dynamic: false, risk });
-            else assemble(members, room, v, a.x, a.y);
-            fire(members, room, null); heal(members, siege.nowMap(v));
-            return;
-        }
-        const [dx, dy] = STEPS[side];
-        q.exit = { dir: side, since: Game.time, names: members.map(c => c.name),
-            front: members.filter(c => { const x = c.pos.x + dx, y = c.pos.y + dy; return x === 0 || y === 0 || x === 49 || y === 49; }).map(c => c.name) };
+    if (!inside.length) { delete q.out; return; }
+    const room = inside[0].room, v = view(room);
+    if (inside.length < members.length) {
+        // Some already out (a crossing broken off): the rest walk out after them, over no rampart.
+        walkOut(inside, room, v, staging);
+        selfDefense(members.filter(c => c.room.name !== o.target));
+        return;
     }
-    fire(members.filter(c => c.room.name === o.target), room, null);
-    heal(members.filter(c => c.room.name === o.target), siege.nowMap(v));
-    guard.breach(members, q.exit, staging);
+    const live = siege.liveMap(v);
+    fit(members);
+    const matrix = anchorGrid(room, v, members);
+    // Nearest the 2x2 as it stands (when formed): one already against the border crosses from where it is.
+    const a = edgeAnchor(room, matrix, side, staging, tilesIn(room.name, members, o), tilesIn(staging, members, o), anchorOf(members) || members[0].pos);
+    if (!a) {
+        // No 2x2 against that border to cross from: single file, over no rampart.
+        walkOut(members, room, v, staging);
+        return;
+    }
+    const anchor = anchorOf(members);
+    if (!anchor || anchor.x !== a.x || anchor.y !== a.y) {
+        const quadHeal = formationHeal(members);
+        const risk = (x, y) => Math.min(200, Math.max(0, anchorRisk(members, live, quadHeal, x, y)) / 10);
+        if (anchor) step(members, room, v, anchor, [{ pos: pos(a.x, a.y, room.name), range: 0 }], { dynamic: false, risk });
+        else assemble(members, room, v, a.x, a.y, q);
+        fire(members, room, null); heal(members, siege.nowMap(v));
+        return;
+    }
+    delete q.form;
+    q.cross = { into: side, from: room.name, to: staging, since: Game.time };
+    return crossTick(members, o, q);
+}
+function walkOut(list, room, v, staging) {
+    const matrix = tileGrid(room, v, true);
+    for (const c of list) if (!c.fatigue) c.travelTo(pos(25, 25, staging), { range: 22, roomCallback: name => name === room.name ? matrix.clone() : undefined });
+    fire(list, room, null); heal(list, siege.nowMap(v));
+}
+// One tick over the border as one (q.cross: { into, from, to, since, prefer }; combat.formation.crossStep), the
+// members in the target firing and every member healing. 'moving' while under way; 'done' (all four over) or
+// 'failed' (torn, or held up CROSS_WAIT ticks): q.cross is gone and the usual rules take it from there (a
+// squad split over the border comes back out and goes in again).
+const CROSS_WAIT = 10;
+function crossTick(members, o, q) {
+    const c = q.cross;
+    const r = formation.crossStep(members, c, tilesIn(c.from, members, o), tilesIn(c.to, members, o), c.prefer);
+    if (r === 'moved') delete c.waitSince;
+    else if (r !== 'done' && r !== 'torn' && c.waitSince === undefined) c.waitSince = Game.time;
+    if (r === 'done' || r === 'torn' || (c.waitSince !== undefined && Game.time - c.waitSince >= CROSS_WAIT)) {
+        if (r !== 'done') console.log('[attack] ' + o.target + ' ' + q.id + ': crossing into ' + c.to + ' ' + (r === 'torn' ? 'torn' : 'held up (' + r + ')') + '; regrouping');
+        delete q.cross;
+        return r === 'done' ? 'done' : 'failed';
+    }
+    const inside = members.filter(m => m.room.name === o.target);
+    if (inside.length) { const room = Game.rooms[o.target]; fire(inside, room, null); heal(inside, siege.nowMap(view(room))); }
+    const outside = members.filter(m => m.room.name !== o.target);
+    if (outside.length) heal(outside, null);
+    q.phase = c.to === o.target ? 'entering' : 'out';
+    return 'moving';
 }
 // Would the squad, landed in the target from its staging spot (q.stage), be threatened there? Members placed
 // on the mirrored tiles, judged as they would be once in (threatened): the towers, defenders parked or able to
@@ -862,75 +946,102 @@ function outTick(members, o, q) {
 const ENTRY_HOLD = 50;   // ticks held next door before the breach is planned elsewhere
 function entryCovered(members, o, q, into) {
     const room = Game.rooms[o.target];
-    if (!room || !q.stage) return false;
-    const landed = [];
-    members.forEach((c, i) => {
-        const sx = q.stage.x + OFFSETS[i][0], sy = q.stage.y + OFFSETS[i][1];
-        const x = into === 3 ? sx - 47 : into === 7 ? sx + 47 : sx, y = into === 5 ? sy - 47 : into === 1 ? sy + 47 : sy;
-        if (x < 0 || y < 0 || x > 49 || y > 49) return;
-        landed.push({ id: c.id, name: c.name, body: c.body, hits: c.hits, hitsMax: c.hitsMax, pos: pos(x, y, o.target) });
-    });
+    if (!room || !q.stage || q.stage.none) return false;
+    const tiles = formation.tilesAt(q.stage.x, q.stage.y);
+    const slots = q.stage.slots || byName(members, stageSlots(members, into, tiles));
+    let landing = q.stage.landing;
+    if (!landing) {
+        const cross = { into, from: o.plan.staging, to: o.target };
+        const p = formation.crossPath(cross, tilesIn(cross.from, members, o), tilesIn(cross.to, members, o), q.stage.x, q.stage.y);
+        if (!p) return false;
+        landing = formation.frame(cross).inTo(p.landing.X, p.landing.Y);
+    }
+    // Where each member lands: the 2x2 crosses as one, each keeping its place in it.
+    const landed = members.filter(c => slots[c.name] !== undefined).map(c => ({ id: c.id, name: c.name, body: c.body, hits: c.hits, hitsMax: c.hitsMax,
+        pos: pos(landing.x + OFFSETS[slots[c.name]][0], landing.y + OFFSETS[slots[c.name]][1], o.target) }));
     return landed.length > 0 && threatened(landed, view(room), q.surprise || 1, formationHeal(members));
 }
+function byName(members, slots) { const out = {}; members.forEach((c, i) => { out[c.name] = slots[i]; }); return out; }
+// Each member's tile (an OFFSETS index) in the 2x2 formed next door: the tiles nearest the members (the least
+// walking in all), but a split squad's dismantlers (WORK) take the two tiles by the border, so they cross in
+// front and land beside the wall. Formed in slot order, E17N43's dismantlers came in behind their healers and
+// swapped places under six towers on the first spot (2026-12-07). tiles: the 2x2's (default: where the members
+// stand).
+function stageSlots(members, into, tiles) {
+    const works = c => !!(c.getActiveBodyparts && c.getActiveBodyparts(WORK) > 0);
+    const nWork = members.filter(works).length;
+    const split = nWork > 0 && nWork < members.length;
+    const [dx, dy] = STEPS[into];
+    const depth = i => OFFSETS[i][0] * dx + OFFSETS[i][1] * dy;
+    const deepest = Math.max(...OFFSETS.map((_, i) => depth(i)));
+    const front = i => depth(i) === deepest;
+    // Dismantlers by the border; the others behind, or beside a lone dismantler.
+    const allowed = (c, i) => !split || (works(c) ? front(i) : !front(i) || nWork < 2);
+    const t = tiles || formation.tilesAt(Math.min(...members.map(c => c.pos.x)), Math.min(...members.map(c => c.pos.y)));
+    const a = formation.assign(members, t, allowed) || formation.assign(members, t);
+    return members.map(c => a[c.name]);
+}
+// Next door: a 2x2 against the border picked (edgeAnchor: one it can cross from), formed up on it (each member to
+// its tile, all moves settled together: combat.formation.gather), held while the landing is covered, then over
+// the border as one (crossTick).
 function enterTick(members, o, q) {
     const target = o.target, staging = o.plan.staging, side = o.plan.side, into = OPPOSITE[side];
     const room = members[0].room;
-    if (!q.entry) {
-        const matrix = stagingMatrix(room, members);
-        const there = landingIn(target);
-        if (!q.stage) {
-            const near = o.plan.barriers && o.plan.barriers[0];
-            const mirror = near ? { x: side === 7 ? 48 : side === 3 ? 1 : near[0], y: side === 1 ? 48 : side === 5 ? 1 : near[1] } : members[0].pos;
-            const a = edgeAnchor(room, matrix, into, there, mirror);
-            q.stage = a ? { x: a.x, y: a.y, until: Game.time + 60 } : { none: 1 };
-        }
-        if (!q.stage.none && Game.time < q.stage.until && !assembledAt(members, q.stage.x, q.stage.y)) {
-            members.forEach((c, i) => {
-                const tx = q.stage.x + OFFSETS[i][0], ty = q.stage.y + OFFSETS[i][1];
-                if (!c.fatigue && (c.pos.x !== tx || c.pos.y !== ty)) c.travelTo(pos(tx, ty, room.name), { range: 0, maxRooms: 1, ignoreCreeps: false, roomCallback: noCrossing(o) });
-            });
-            selfDefense(members);
-            return;
-        }
-        if (q.stage.none) {
-            // No 2x2 against this border: plan the way in from another side. (Walking in single file
-            // would cross whatever the default paths allow, open ramparts included.)
-            attack.closeSide(target, side);
-            delete q.stage;
-            selfDefense(members);
-            return;
-        }
-        if (!assembledAt(members, q.stage.x, q.stage.y)) {
-            // Out of time forming up (blocked): pick the spot again.
-            delete q.stage;
-            selfDefense(members);
-            return;
-        }
-        // Formed: not in while what is set up (or coming) by the landing tiles would beat half its healing.
-        // It went back in to the defenders that had just driven it out, and lost a member coming in.
-        if (!pressing(q) && entryCovered(members, o, q, into)) {
-            if (q.heldSince === undefined) q.heldSince = Game.time;
-            if (Game.time - q.heldSince >= ENTRY_HOLD) {
-                const first = (o.plan.barriers || [])[0];
-                if (first) attack.shift(target, first[0], first[1], true);
-                delete q.heldSince; delete q.stage;
-            }
-            q.phase = 'held';
-            selfDefense(members);
-            return;
-        }
-        delete q.heldSince;
-        const [dx, dy] = STEPS[into];
-        q.entry = { dir: into, since: Game.time, names: members.map(c => c.name),
-            front: members.filter(c => { const x = c.pos.x + dx, y = c.pos.y + dy; return x === 0 || y === 0 || x === 49 || y === 49; }).map(c => c.name) };
-        delete q.stage;
+    // What it learnt of damage beyond its estimates (learn) eases off next door too: kept at 1.74 from its
+    // first tick in E17N43, every landing looked covered and the squad sat next door to the end (2026-12-07).
+    if (q.surprise) { q.surprise *= SURPRISE_DECAY; if (q.surprise <= 1.01) delete q.surprise; }
+    if (members.every(c => c.room.name === room.name)) fit(members);
+    const near = o.plan.barriers && o.plan.barriers[0];
+    // The landing nearest the first barrier along the border.
+    const prefer = near ? (into === TOP || into === BOTTOM ? near[0] : near[1]) : undefined;
+    if (!q.stage) {
+        const mirror = near ? { x: side === 7 ? 48 : side === 3 ? 1 : near[0], y: side === 1 ? 48 : side === 5 ? 1 : near[1] } : members[0].pos;
+        const a = edgeAnchor(room, stagingMatrix(room, members), into, target, tilesIn(staging, members, o), tilesIn(target, members, o), mirror, prefer);
+        q.stage = a ? { x: a.x, y: a.y, until: Game.time + 60, landing: a.landing } : { none: 1 };
     }
-    guard.breach(members, q.entry, target);
-    const inside = members.filter(c => c.room.name === target);
-    if (inside.length) { const r = Game.rooms[target]; fire(inside, r, null); heal(inside, siege.nowMap(view(r))); }
-    const outside = members.filter(c => c.room.name !== target);
-    if (outside.length) heal(outside, null);
-    q.phase = 'entering';
+    if (q.stage.none) {
+        // No 2x2 against this border with a way over: plan the way in from another side. (Walking in single
+        // file would cross whatever the default paths allow, open ramparts included.)
+        attack.closeSide(target, side);
+        delete q.stage;
+        selfDefense(members);
+        return;
+    }
+    const tiles = formation.tilesAt(q.stage.x, q.stage.y);
+    if (!q.stage.slots || members.some(c => q.stage.slots[c.name] === undefined)) q.stage.slots = byName(members, stageSlots(members, into, tiles));
+    const slots = q.stage.slots;
+    const formed = members.every(c => c.room.name === room.name && c.pos.x === tiles[slots[c.name]].x && c.pos.y === tiles[slots[c.name]].y);
+    if (!formed) {
+        const grid = guard.grid(room, members, false);
+        if (Game.time >= q.stage.until || tiles.some(t => grid.get(t.x, t.y) >= 255)) {
+            // Out of time forming up, or a creep not ours standing on the spot: pick the spot again.
+            delete q.stage;
+        } else {
+            // Over no exit tile (the engine would carry a member over), into the target least of all.
+            const m = grid.clone();
+            for (let i = 0; i < 50; i++) { m.set(i, 0, 255); m.set(i, 49, 255); m.set(0, i, 255); m.set(49, i, 255); }
+            formation.gather(members, room, tiles, slots, m);
+        }
+        selfDefense(members);
+        return;
+    }
+    // Formed: not in while what is set up (or coming) by the landing would beat half its healing. It went back
+    // in to the defenders that had just driven it out, and lost a member coming in.
+    if (!pressing(q) && entryCovered(members, o, q, into)) {
+        if (q.heldSince === undefined) q.heldSince = Game.time;
+        if (Game.time - q.heldSince >= ENTRY_HOLD) {
+            const first = (o.plan.barriers || [])[0];
+            if (first) attack.shift(target, first[0], first[1], true);
+            delete q.heldSince; delete q.stage;
+        }
+        q.phase = 'held';
+        selfDefense(members);
+        return;
+    }
+    delete q.heldSince;
+    delete q.stage;
+    q.cross = { into, from: staging, to: target, since: Game.time, prefer };
+    if (crossTick(members, o, q) === 'failed') selfDefense(members);
 }
 
 // ---------------------------------------------------------------- boosting
@@ -1139,14 +1250,13 @@ function runSquad(creep, id, all, members) {
     if (q.departed === undefined) { q.departed = Game.time; q.size = members.length; }
     const target = o.target, staging = o.plan.staging;
     const inTarget = members.filter(c => c.room.name === target);
-    // Crossing by pairs, in or out.
-    if (q.entry) {
-        if (inTarget.length === members.length || Game.time - q.entry.since > PAIR_TIMEOUT) delete q.entry;
-        else return enterTick(members, o, q);
-    }
-    if (q.exit) {
-        if (!inTarget.length || Game.time - q.exit.since > PAIR_TIMEOUT) { delete q.exit; delete q.out; }
-        else return outTick(members, o, q);
+    // Crossing by pairs (before 2026-12-08): left to the usual rules (a squad split over the border regroups).
+    delete q.entry; delete q.exit;
+    // Over the border as one, in or out.
+    if (q.cross) {
+        if (crossTick(members, o, q) === 'moving') return;
+        // Done or broken off: what to do now, from where they stand.
+        return runSquad(creep, id, all, members);
     }
     if (q.out && inTarget.length) return outTick(members, o, q);
     delete q.out;
@@ -1215,4 +1325,4 @@ function runSquad(creep, id, all, members) {
     return enterTick(members, o, q);
 }
 
-module.exports = { run, offEdge, inward, trackAge, holding, pressing, routeOf, canSwitch, switchRoute, attackBoost, fullyBoosted, waitAtHome, threatened, entryCovered, noCrossing, file, choose, fire, heal, hop, hopLine, edgeAnchor, edgeTile, anchorGrid, step, siegeTick, outTick, enterTick, anchorUnsafe, anchorRisk, safest };
+module.exports = { run, offEdge, inward, trackAge, holding, pressing, routeOf, canSwitch, switchRoute, arrange, stageSlots, attackBoost, fullyBoosted, waitAtHome, threatened, entryCovered, noCrossing, file, choose, fire, heal, hop, hopLine, edgeAnchor, edgeTile, anchorGrid, step, siegeTick, outTick, enterTick, anchorUnsafe, anchorRisk, safest };

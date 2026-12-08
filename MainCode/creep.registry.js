@@ -175,6 +175,11 @@ register(['attackCamper', 'attackDeclaimer'], (creep, isRoomAt5) => {
     require('creep.attackCamp').run(creep);
     return;
 });
+// ...and its looters, carrying his storage and terminal home (creep.attackLooter).
+register(['attackLooter'], (creep, isRoomAt5) => {
+    require('creep.attackLooter').run(creep);
+    return;
+});
 
 register(['powerAttack', 'powerAttackNearDeath'], (creep, isRoomAt5) => {
     creep_powerAttack.run(creep);

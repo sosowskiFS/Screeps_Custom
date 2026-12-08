@@ -243,7 +243,31 @@ function moveReady(homeName, parts) {
     }
     return stock(room, resource) - pending >= need;
 }
-module.exports = { prepare, stock, requirements, reserved, assignment, empireNeed, shortages, roomState, boost, moveBoosted, moveReady,
+// Is every compound a member with this body takes already in its leased lab here, with the energy to apply
+// it, on top of what members already waiting at home will still take? The resource missing, or null.
+// Attack members spawn only then (system.attackQuads.spawnOrder): spawned while the lab worker was still
+// fetching compounds, they spent their life waiting at home.
+function labsReady(homeName, parts) {
+    const r = roomState(homeName);
+    const need = requirements(parts);
+    const pending = {};
+    for (const c of Object.values(Game.creeps)) {
+        if (!quadMember(c) || c.memory.guardBoostDone || c.memory.homeRoom !== homeName) continue;
+        add(pending, requirements(c.body || []));
+    }
+    let energy = 0;
+    for (const resource in need) {
+        const labId = r && Object.keys(r.assignments).find(id => r.assignments[id] === resource);
+        const lab = labId && Game.getObjectById(labId);
+        if (!lab) return resource;
+        const want = need[resource] + (pending[resource] || 0);
+        if ((lab.store[resource] || 0) < want) return resource;
+        if ((lab.store[RESOURCE_ENERGY] || 0) < want / 30 * 20) return 'energy for ' + resource;
+        energy += want;
+    }
+    return null;
+}
+module.exports = { prepare, stock, requirements, reserved, assignment, empireNeed, shortages, roomState, boost, moveBoosted, moveReady, labsReady,
     labNeedingEnergy, mineralsUrgent, energyHaulers, labEnergyWant, parkAway };
 // Lease hauling runs before legacy instructions. It also releases any stale legacy lab task.
 // Energy a leased lab needs for the boosts planned in it: 20 per boosted part (a part takes 30 of

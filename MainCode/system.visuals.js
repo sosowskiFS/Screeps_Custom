@@ -290,12 +290,12 @@ function intelCards() {
         const sources = (ri.s && ri.s.length) || ei.n || 0;
         const seen = Math.max(ri.t || 0, ei.t || 0, (bi && bi.t) || 0) || undefined;
         const st = status[name];
-        const off = st && Game.time < (st.until || 0);
+        const off = st && (Game.time < (st.until || 0) || !(st.clear >= st.until));   // on alert (system.remoteMining.isDisabled)
         let card;
         if (owner) card = { k: 0, colour: C.bad, main: '👑' + owner.slice(0, 10), side: ri.tw ? '🗼' + ri.tw : '' };
         else if (mined[name]) card = { k: 1, colour: off ? C.bad : C.good,
             main: '⛏' + mined[name].nodes + '/' + (sources || mined[name].nodes) + ' ' + mined[name].home,
-            side: off ? 'OFF x' + st.strikes : (reserver && reserver !== 'Invader' ? '' : reserver === 'Invader' ? 'INV' : '') };
+            side: off ? 'ALERT' + (st.strikes > 1 ? ' x' + st.strikes : '') : (reserver && reserver !== 'Invader' ? '' : reserver === 'Invader' ? 'INV' : '') };
         else if (name === exp) card = { k: 2, colour: C.violet, main: (Memory.expansion.st || 'target') + ' →', side: '' };
         else if (reserver) card = { k: 3, colour: reserver === 'Invader' ? C.dim : C.warn, main: '🚩' + reserver.slice(0, 10), side: sources ? sources + ' src' : '' };
         else if (ri.k || ei.k) card = { k: 4, colour: C.dim, main: 'SK', side: sources ? sources + ' src' : '' };

@@ -61,7 +61,11 @@ var market_buyers = {
             const roomIndex = Memory.mineralNeed[mineral].indexOf(thisRoom.name);
             
             if (currentAmount < mineralCap) {
-                if (roomIndex === -1) {
+                // A boost reservation (a squad waiting on it) goes to the head of the queue, even if queued before.
+                if (roomIndex > 0 && reservation) {
+                    Memory.mineralNeed[mineral].splice(roomIndex, 1);
+                    Memory.mineralNeed[mineral].unshift(thisRoom.name);
+                } else if (roomIndex === -1) {
                     if (guardBoosts.reserved(thisRoom.name, mineral) || (mineral === RESOURCE_CATALYZED_GHODIUM_ACID && GH2OPriority === 0) ||
                         (mineral === RESOURCE_HYDROXIDE && HydroxidePriority === 0)) {
                         Memory.mineralNeed[mineral].unshift(thisRoom.name);
@@ -216,6 +220,14 @@ var market_buyers = {
 module.exports = market_buyers;
 
 function sendMineral(thisMineral, thisTerminal, targetRoom, saveFlag) {
+    // A queued room with no terminal (lost, or rebuilt below RCL6) can't take it: off the queue. Left at
+    // its head, shardX's W1N22 (RCL2) held every XKHO2 send back from the rooms behind it (2026-12-07).
+    const queued = Game.rooms[targetRoom];
+    if (!queued || !queued.terminal || !queued.controller || !queued.controller.my) {
+        const i = Memory.mineralNeed[thisMineral] ? Memory.mineralNeed[thisMineral].indexOf(targetRoom) : -1;
+        if (i !== -1) Memory.mineralNeed[thisMineral].splice(i, 1);
+        return false;
+    }
     if (thisTerminal.store[thisMineral] && Game.rooms[targetRoom]) {
         const targetTerminal = Game.rooms[targetRoom].terminal;
         let amountAvailable = thisTerminal.store[thisMineral];

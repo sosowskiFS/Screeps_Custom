@@ -75,7 +75,23 @@ function recycle(creep) {
     return true;
 }
 
-// A load on its way to the upgrader link is delivered before the distributor turns back to refill
+// Where a distributor with the spawns and extensions full takes energy for the upgraders (below RCL8),
+// or null. With a storage link (built third, at RCL6: base.builder.linkBuildOrder) it is that link
+// beside the storage, while it is feeding the upgrade link (system.links.feedUpgrade: the upgrade link
+// low with an upgrader by it), so the link carries the load across instead of the distributor walking
+// it to the controller; otherwise nothing (the link is then everyone's first pick-up, overflowSource).
+// Without one, the upgrade link itself, as before.
+function upgradeDrop(creep) {
+    const room = creep.room, links = require('system.links');
+    if (!room.controller || room.controller.level >= 8) return null;
+    const up = links.upgradeLink(room);
+    if (!up) return null;
+    const st = links.storageLink(room);
+    if (st) return links.feedUpgrade(room) && st.store.getFreeCapacity(RESOURCE_ENERGY) > 0 ? st : null;
+    return up;
+}
+
+// A load on its way to the upgrader link (or the storage link feeding it) is delivered before the distributor turns back to refill
 // the spawns and extensions. The link run only happens with them full, and the choice was made
 // again every tick: in E18S22 (RCL6) a spawn started as it neared the link, and it turned round
 // with the load, again and again, and the link never got it. Only a room under attack, a full or
@@ -99,6 +115,7 @@ function upLinkTrip(creep) {
 }
 
 module.exports = {
+    upgradeDrop,
     upLinkTrip,
     servicePowerSpawn,
     trackIdle,
@@ -291,12 +308,12 @@ module.exports = {
                 creep.memory.hasDistributed = true;
             }
             if (transferEnergy(creep, creep.room.storage)) require('creep.logistics').noteEnergyMove(creep.room, creep.room.terminal, creep.room.storage);
-        } else if (creep.room.controller.level != 8 && require('system.links').upgradeLink(creep.room)) {
+        } else if (upgradeDrop(creep)) {
             if (creep.memory.previousPriority == 'labWorker' && !creep.memory.hasDistributed) {
                 creep.memory.hasDistributed = true;
             }
-            var upLink = require('system.links').upgradeLink(creep.room);
-            if (transferEnergy(creep, upLink)) creep.memory.upLink = upLink.id;   // committed: upLinkTrip
+            const drop = upgradeDrop(creep);
+            if (transferEnergy(creep, drop)) creep.memory.upLink = drop.id;   // committed: upLinkTrip
         } else if (_.sum(creep.carry) < creep.carryCapacity && !creep.memory.recycle) {
             if (creep.memory.previousPriority == 'labWorker' && !creep.memory.hasDistributed) {
                 creep.memory.hasDistributed = true;

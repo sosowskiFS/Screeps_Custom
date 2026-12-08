@@ -369,7 +369,8 @@ function plan(ctx) {
     place('observer', pickNext());
     if (storageLink !== undefined) planned.set(storageLink, 'link');
 
-    // Links read by role (system.industry): source 1, controller, source 2, storage.
+    // Links read by role (system.industry): source 1, controller, source 2, storage. Built in another
+    // order: the storage link third, at RCL6 (base.builder.linkBuildOrder).
     let controllerLink;
     if (controller !== undefined) {
         let bestScore = Infinity;

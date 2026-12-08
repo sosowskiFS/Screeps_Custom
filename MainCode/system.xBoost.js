@@ -192,17 +192,23 @@ function donorSpare(donor, res) {
 // Sends `home` what it is short of `want` from the other rooms of ours on this shard. exclude: room
 // names that never give (other sponsors). True while more is on its way: something was sent this
 // round, or a donor with some to spare is on cooldown.
-function gather(home, want, exclude = new Set()) {
-    if (!home || !want || !home.terminal || home.terminal.my === false) return false;
+// The rooms of ours on this shard that may give `home` boosts: a terminal, not excluded, a decoy, retiring
+// or under attack.
+function donors(home, exclude = new Set()) {
     const bait = require('system.bait'), retire = require('system.retire');
-    const donors = Object.values(Game.rooms).filter(r => r !== home && r.name !== home.name && r.controller && r.controller.my &&
+    return Object.values(Game.rooms).filter(r => r !== home && r.name !== home.name && r.controller && r.controller.my &&
         r.terminal && r.terminal.my !== false && !exclude.has(r.name) && !bait.isBait(r.name) && !retire.retiring(r.name) && !underAttack(r));
+}
+// label: what the send is for (the terminal's description). Also used for attack homes (system.attackQuads).
+function gather(home, want, exclude = new Set(), label) {
+    if (!home || !want || !home.terminal || home.terminal.my === false) return false;
+    const donorList = donors(home, exclude);
     const used = new Set();
     let pending = false;
     for (const res of BOOSTS()) {
         let short = (want[res] || 0) - available(home, res);
         if (short < MIN_SEND) continue;
-        const list = donors.map(d => ({ d, spare: donorSpare(d, res) })).filter(x => x.spare >= MIN_SEND).sort((a, b) => b.spare - a.spare);
+        const list = donorList.map(d => ({ d, spare: donorSpare(d, res) })).filter(x => x.spare >= MIN_SEND).sort((a, b) => b.spare - a.spare);
         for (const { d, spare } of list) {
             if (short < MIN_SEND) break;
             if (d.terminal.cooldown || used.has(d.name)) { pending = true; continue; }
@@ -211,7 +217,7 @@ function gather(home, want, exclude = new Set()) {
             const cost = require('runtime.world').transactionCost(n, d.name, home.name);
             if (cost > energy) n = Math.floor(n * energy / Math.max(1, cost));
             if (n < MIN_SEND) continue;
-            if (d.terminal.send(res, n, home.name, res + ' for ' + home.name + "'s shardX trip") !== OK) continue;
+            if (d.terminal.send(res, n, home.name, res + ' for ' + home.name + (label || "'s shardX trip")) !== OK) continue;
             used.add(d.name);
             short -= n;
             pending = true;
@@ -256,5 +262,5 @@ function shareLeftover() {
     return sent;
 }
 
-module.exports = { needs, loadFor, tripLoad, gather, hold, held, donorSpare, body, available, stock, underAttack, upgradeBoostUsed, labMineral, shareLeftover,
+module.exports = { needs, loadFor, tripLoad, gather, donors, hold, held, donorSpare, body, available, stock, underAttack, upgradeBoostUsed, labMineral, shareLeftover,
     UPGRADE, RANGED, TOUGH, MOVE_BOOST, HEAL_BOOST, DISMANTLE_BOOST, ATTACK_BOOSTS, BOOSTS, GOAL, MIN_HAUL, MAX_PAIRS, ATTACK_HOLD, REPORT_LAG, MIN_UPGRADE, DONOR_KEEP, HOLD_TTL };

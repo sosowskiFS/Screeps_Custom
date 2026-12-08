@@ -297,3 +297,21 @@ test('the dismantle boost joins the scarcest-first quad boosts while an attack o
     assert.equal(plain(labs.quadSupply(stock, goal))[DI], 2);
     assert.equal(labs.lineOf(R('ZYNTHIUM_ACID')), DI, 'its line');
 });
+
+test('mineral queue: a head with no terminal is dropped, so the rooms behind it get served', () => {
+    const { h, g } = world({ A: {}, B: {} });
+    const XK = R('CATALYZED_KEANIUM_ALKALIDE');
+    // W1N22-like: a room of ours with no terminal at the head; B behind it.
+    g.Game.rooms.LOW = { name: 'LOW', controller: { my: true, level: 2 }, find: () => [] };
+    g.Game.rooms.B.controller = Object.assign({}, g.Game.rooms.B.controller, { my: true });
+    g.Memory.mineralNeed[XK] = ['LOW', 'B'];
+    const A = g.Game.rooms.A, terminal = A.terminal;
+    terminal.room = A;
+    terminal.store[XK] = 10000; terminal.store.energy = 50000;
+    const sent = [];
+    terminal.send = (r, n, to) => { sent.push([r, n, to]); return 0; };
+    g.Game.time = 1000;   // the queue is served every 100 ticks
+    for (let i = 0; i < 2; i++) h.load('market.FindBuyers').run(Object.assign(A, { controller: { my: true, level: 8 } }), terminal, []);
+    assert.ok(!g.Memory.mineralNeed[XK].includes('LOW'), 'dropped: ' + JSON.stringify(plain(g.Memory.mineralNeed[XK])));
+    assert.ok(sent.some(s => s[0] === XK && s[2] === 'B'), JSON.stringify(sent));
+});

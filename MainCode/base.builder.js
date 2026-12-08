@@ -604,6 +604,9 @@ function rampartTiles(room, plan) {
     if (room.controller.level >= RING_RCL) {
         const ring = ringTiles(room, plan);
         for (const t of ring.r.concat(ring.d || [])) allowed.add(t);
+        // Ring tiles a bridge replaced (ringBridges) stay till the bridge holds: until then they are what
+        // covers the notch, and a fresh bridge rampart has next to no hits.
+        if (ring.o && ring.o.length && !bridgesHold(room, ring)) for (const t of ring.o) allowed.add(t);
     }
     // The walled-in controller's door (and ramparts over roads beside it): controllerDoor.
     if (encloseController(room, plan)) for (const t of controllerTiles(room, plan)) allowed.add(t);
@@ -634,6 +637,18 @@ function ringNearlyDone(room, plan) {
     const built = runtimeCache.find(room, FIND_MY_STRUCTURES, { filter: { structureType: STRUCTURE_RAMPART } })
         .filter(s => onRing.has(tileOf(s.pos))).length;
     return built >= ring.length * RING_FINISH && built < ring.length;
+}
+
+// Every bridge tile ramparted as strongly as the weakest rampart still standing on a tile it replaced (at
+// most STRAY_KEEP_HITS). True when none of those stand.
+function bridgesHold(room, ring) {
+    const byTile = new Map();
+    for (const s of runtimeCache.find(room, FIND_MY_STRUCTURES, { filter: { structureType: STRUCTURE_RAMPART } })) byTile.set(tileOf(s.pos), s.hits);
+    let need = Infinity;
+    for (const t of ring.o) if (byTile.has(t)) need = Math.min(need, byTile.get(t));
+    if (need === Infinity) return true;
+    need = Math.min(need, STRAY_KEEP_HITS);
+    return (ring.b || []).every(t => (byTile.get(t) || 0) >= need);
 }
 
 const STRAY_KEEP_HITS = 1000000;
@@ -854,6 +869,28 @@ function relocate(room, plan, kind, from, live, before, occupied, range = RELOCA
 const WORK_FLAGS = ['storageMiner', 'upgradeMiner'];
 // Pure: the sealed miner work tiles of a plan, each with the extensions beside it that could make way
 // (an extension whose tile opens onto walkable ground). wall(t), fixed: Set of source/mineral/controller tiles.
+// The order links are built in: the plan lists them source link, controller link, second source
+// link, storage link (base.planner), so RCL6's third link went beside the upgrade miner and the core
+// link waited for RCL7. The storage link (within 3 of the planned storage, more than 4 from the
+// controller: as system.industry reads it) now comes third: from RCL6 the distributor drops loads
+// for the upgraders into it beside the storage, and it sends them on (system.links.feedUpgrade)
+// instead of the distributor walking each one to the controller. Stored plans keep their order; only
+// the build order changes.
+function linkBuildOrder(plan, room) {
+    const links = (plan.structures && plan.structures.link) || [];
+    const storage = ((plan.structures || {}).storage || [])[0];
+    if (storage === undefined || links.length < 4) return links;
+    const cheb = (a, b) => Math.max(Math.abs(((a / 50) | 0) - ((b / 50) | 0)), Math.abs(a % 50 - b % 50));
+    const c = room && room.controller && room.controller.pos;
+    const farFromController = t => !c || Math.max(Math.abs(((t / 50) | 0) - c.x), Math.abs(t % 50 - c.y)) > 4;
+    const at = links.findIndex(t => cheb(t, storage) <= 3 && farFromController(t));
+    if (at <= 2) return links;
+    const out = links.slice();
+    out.splice(at, 1);
+    out.splice(2, 0, links[at]);
+    return out;
+}
+
 function sealedWorkTiles(plan, wall, fixed) {
     const kindAt = new Map();
     for (const kind in plan.structures) {
@@ -1103,7 +1140,7 @@ function buildRoom(room, plan) {
         if (kind === 'lab' && skipLabs) continue;
         if (rcl < LATE_RCL && LATE_KINDS.has(kind) && !(kind === 'lab' && earlyLab)) continue;
         if (rcl < LATE_RCL && kind === 'lab') allowed = Math.min(allowed, EARLY_LABS);
-        for (const tile of plan.structures[kind] || []) {
+        for (const tile of kind === 'link' ? linkBuildOrder(plan, room) : plan.structures[kind] || []) {
             if ((counts[type] || 0) >= allowed || budget <= 0) break;
             const here = occupied.get(tile) || [];
             if (here.includes(type)) continue;
@@ -1496,18 +1533,46 @@ function ringTiles(room, plan) {
     // Only ring tiles an enemy can reach from an exit without crossing another ring tile: the rest sit
     // behind the ring already (a corridor between the base and the room's edge walls, sealed at its
     // mouth: shard2 E3N18's west side had ramparts all along it).
-    const ringAll = new Set(outer.concat([...inner]));
-    const reach = new Set(), q2 = [];
-    const passable = t => { const x = (t / 50) | 0, y = t % 50; return x >= 0 && y >= 0 && x <= 49 && y <= 49 && !wall(t) && !blocked.has(t) && !footprint.has(t) && !ringAll.has(t); };
-    for (let i = 0; i <= 49; i++) for (const t of [i, 49 * 50 + i, i * 50, i * 50 + 49]) {
-        if (!reach.has(t) && passable(t)) { reach.add(t); q2.push(t); }
+    // settle(barrier): the flood from the exits round a set of barrier tiles (reach), and the tiles of
+    // the set it touches (exposed: the ring). No exit found (a closed test room): nothing to prune against.
+    // Grids, not Sets: a room's bridges take a few dozen of these.
+    const fixed = new Uint8Array(2500);
+    for (let t = 0; t < 2500; t++) if (wall(t) || blocked.has(t) || footprint.has(t)) fixed[t] = 1;
+    const settle = barrier => {
+        const stop = fixed.slice();
+        for (const t of barrier) stop[t] = 1;
+        const grid = new Uint8Array(2500), list = [];
+        const add = t => { if (!stop[t] && !grid[t]) { grid[t] = 1; list.push(t); } };
+        for (let i = 0; i <= 49; i++) { add(i); add(49 * 50 + i); add(i * 50); add(i * 50 + 49); }
+        for (let q = 0; q < list.length; q++) {
+            const x = (list[q] / 50) | 0, y = list[q] % 50;
+            for (let dx = -1; dx <= 1; dx++) for (let dy = -1; dy <= 1; dy++) {
+                const nx = x + dx, ny = y + dy;
+                if ((dx || dy) && nx >= 0 && ny >= 0 && nx <= 49 && ny <= 49) add(nx * 50 + ny);
+            }
+        }
+        const closed = !list.length;
+        const reach = { has: t => grid[t] === 1, size: list.length, list };
+        return { reach, closed, ring: [...barrier].filter(t => closed || around(t).some(n => n >= 0 && n < 2500 && grid[n] === 1)) };
+    };
+    let state = settle(new Set(outer.concat([...inner])));
+    // Notches bridged (ringBridges): the ring hugs the footprint, so where the base's edge steps back
+    // behind terrain it follows it in and a corner juts out beside the notch. A spot in such a notch
+    // reaches few ring tiles. A straight run of ramparts across the notch's mouth replaces it when that
+    // costs a few tiles. The ones behind it drop out as unexposed: depth where they are within RING_DEPTH
+    // of the new ring, and the rest (o) are kept only till the bridge (b) holds (rampartTiles).
+    const before = state.ring;
+    if (!state.closed) {
+        const solid = new Set();
+        for (const kind in plan.structures) {
+            if (kind === 'container') continue;
+            for (const t of plan.structures[kind]) solid.add(t);
+        }
+        state = ringBridges(state, settle, { wall, blocked, footprint, solid, exitNear });
     }
-    for (let q = 0; q < q2.length; q++) for (const n of around(q2[q])) if (!reach.has(n) && passable(n)) { reach.add(n); q2.push(n); }
-    // No exit found (a closed test room): nothing to prune against.
-    const exposed = t => !q2.length || around(t).some(n => reach.has(n));
-    for (let i = outer.length - 1; i >= 0; i--) if (!exposed(outer[i])) outer.splice(i, 1);
-    for (const t of [...inner]) if (!exposed(t)) inner.delete(t);
-    const r = [...inner].concat(outer);
+    const reach = state.reach, q2 = state.closed ? [] : [0];
+    const r = state.ring;
+    const outerCount = r.filter(t => !inner.has(t)).length;
     // Depth: tiles inside the ring within RING_DEPTH of it (Chebyshev): planned structures and roads, and
     // open ground between them where defenders stand. Inside means the exits cannot reach it without
     // crossing a ring tile (reach). Using the first flood (seen, before the ring existed) left out open
@@ -1526,7 +1591,102 @@ function ringTiles(room, plan) {
             d.add(n);
         }
     }
-    return (plan.ring = { r: r.sort((a, b) => a - b), w: [], d: [...d].sort((a, b) => a - b), n: outer.length, at: Game.time });
+    const beforeSet = new Set(before);
+    const o = before.filter(t => !ringSet.has(t) && !d.has(t)).sort((a, b) => a - b);
+    const b = r.filter(t => !beforeSet.has(t)).sort((a, b2) => a - b2);
+    return (plan.ring = { r: r.sort((a, b2) => a - b2), w: [], d: [...d].sort((a, b2) => a - b2), o, b, n: outerCount, at: Game.time });
+}
+
+// Weak spots in a ring and bridges across them. A spot is an open tile outside beside the ring, where
+// an attacker hugs the wall; its posts are the walkable ring tiles within POST_REACH (a defender there
+// can shoot it). A straight wall gives a spot 7, a plain convex corner 5 (its diagonal), so fewer than
+// WEAK_POSTS marks a spot the defenders can barely reach: a notch. Why: shardX E29N36 (2026-12-07). Its
+// ring ran 15,12-17,12, back behind the terrain, then out again at 16,18-17,18. Spots in the notch
+// between (17,13-17,17) reached 3-4 ring tiles, and the corner 17,18 beside it could be hit from four
+// tiles outside. Two T3 quads parked there; the corner ramparts fell first and the room was lost.
+// Bridged, the ring runs straight down x 17 (5 tiles for 3), and every spot along it reaches 7.
+const POST_REACH = 3;
+const WEAK_POSTS = 5;
+const BRIDGE_MAX = 6;        // the longest straight run of new ring tiles across a notch's mouth
+const BRIDGE_NET = 2;        // the most ring tiles a bridge may add, net of those it leaves behind
+const BRIDGE_BUDGET = 4;     // and all of a room's bridges together
+const BRIDGE_ROUNDS = 3;
+// The most ground a bridge may cut off behind it (besides its own tiles): a notch, not a valley. Sealing a
+// whole valley is another matter: a barrier far from the towers, and depth over all its ground at RCL8.
+const NOTCH_AREA = 12;
+// The weak spots of a settled ring: { score (sum of WEAK_POSTS - posts), spots: Set }.
+function ringWeakness(state, solid) {
+    const post = new Uint8Array(2500), onRing = new Uint8Array(2500);
+    for (const t of state.ring) { onRing[t] = 1; if (!solid.has(t)) post[t] = 1; }
+    let score = 0;
+    const spots = new Set();
+    for (const t of state.reach.list) {
+        const x = (t / 50) | 0, y = t % 50;
+        if (x < 1 || y < 1 || x > 48 || y > 48) continue;
+        let hugs = false;
+        for (let dx = -1; dx <= 1 && !hugs; dx++) for (let dy = -1; dy <= 1 && !hugs; dy++) if (onRing[(x + dx) * 50 + y + dy]) hugs = true;
+        if (!hugs) continue;
+        let posts = 0;
+        for (let dx = -POST_REACH; dx <= POST_REACH; dx++) for (let dy = -POST_REACH; dy <= POST_REACH; dy++) {
+            const nx = x + dx, ny = y + dy;
+            if (nx >= 0 && ny >= 0 && nx <= 49 && ny <= 49) posts += post[nx * 50 + ny];
+        }
+        if (posts < WEAK_POSTS) { score += WEAK_POSTS - posts; spots.add(t); }
+    }
+    return { score, spots };
+}
+// Greedy: up to BRIDGE_ROUNDS times, the straight run (along a row or column, from a ring tile to another
+// ring tile, a terrain wall or the footprint, over open ground outside and never beside an exit) through
+// or beside a weak spot that lowers the weakness most, adding at most BRIDGE_NET tiles net (BRIDGE_BUDGET in
+// all). It must cut ground off behind it, at most NOTCH_AREA tiles: a run that encloses nothing is only more
+// ramparts. Diagonal runs
+// are left out: an enemy steps diagonally between two ramparts.
+function ringBridges(state, settle, { wall, blocked, footprint, solid, exitNear }) {
+    let weak = ringWeakness(state, solid);
+    let budget = BRIDGE_BUDGET;
+    const DIRS = [[1, 0], [-1, 0], [0, 1], [0, -1]];
+    for (let round = 0; round < BRIDGE_ROUNDS && weak.score > 0; round++) {
+        const ringSet = new Set(state.ring);
+        const nearWeak = t => {
+            const x = (t / 50) | 0, y = t % 50;
+            for (let dx = -1; dx <= 1; dx++) for (let dy = -1; dy <= 1; dy++) if (weak.spots.has((x + dx) * 50 + y + dy)) return true;
+            return false;
+        };
+        const tried = new Set();
+        let best = null;
+        for (const a of state.ring) {
+            const ax = (a / 50) | 0, ay = a % 50;
+            for (const [dx, dy] of DIRS) {
+                const seg = [];
+                let ok = false;
+                for (let k = 1; k <= BRIDGE_MAX + 1; k++) {
+                    const x = ax + dx * k, y = ay + dy * k, n = x * 50 + y;
+                    if (x < 1 || y < 1 || x > 48 || y > 48) break;
+                    if (ringSet.has(n) || wall(n) || blocked.has(n) || footprint.has(n)) { ok = seg.length > 0; break; }
+                    if (!state.reach.has(n) || exitNear(n) || k > BRIDGE_MAX) break;
+                    seg.push(n);
+                }
+                if (!ok || !seg.some(nearWeak)) continue;
+                const key = seg.slice().sort((p, q) => p - q).join();
+                if (tried.has(key)) continue;
+                tried.add(key);
+                const next = settle(new Set(state.ring.concat(seg)));
+                const net = next.ring.length - state.ring.length;
+                if (net > Math.min(BRIDGE_NET, budget)) continue;
+                const cut = state.reach.size - next.reach.size - seg.length;
+                if (cut < 1 || cut > NOTCH_AREA) continue;
+                const w = ringWeakness(next, solid);
+                if (w.score >= weak.score) continue;
+                const gain = weak.score - w.score;
+                if (!best || gain > best.gain || (gain === best.gain && net < best.net)) best = { state: next, weak: w, gain, net };
+            }
+        }
+        if (!best) break;
+        state = best.state;
+        weak = best.weak;
+        budget -= Math.max(0, best.net);
+    }
+    return state;
 }
 
 // ---------------------------------------------------------------- decoy bases
@@ -1983,4 +2143,4 @@ function visualizeFlagged() {
     vis.text(`base plan (${plan.mode}${labs.length ? '' : ', no lab stamp fits'})`, 25, 1, { color: '#ffffff', font: 0.7 });
 }
 
-module.exports = { encloseController, controllerTiles, controllerDoorTile, controllerDoor, coreStands, sealedWorkTiles, openWorkTiles, clearContainer, ringCover, ringRoads, ringSwampRoads, ringNearlyDone, passDue, layLane, coreRepair, coreDue, repairCore, syncFlags, unstickSpawns, refitDue, refitLabs, behindDue, fixBehind, clearStrays, ringHolds, labsUrgent, migrationTurn, decoyNext, decoySpot, straightenDecoy, markPromoted, decoySiteRoom, decoyPlanDue, DECOY_SITE_LIMIT, RING_RCL, onRing, behindWall, ringTiles, rampartTiles, clearStrays, misplacedStructure, STRAY_KEEP_HITS, run, planRoom, planMigration, buildRoom, liveState, removeBlockingSites, releaseSealed, clearLeftovers, replacementTile, planOf, replan, optOut, labOrder, roadTiles, contextFor, pack, unpack, VERSION, KIND_OF };
+module.exports = { encloseController, controllerTiles, controllerDoorTile, controllerDoor, coreStands, linkBuildOrder, sealedWorkTiles, openWorkTiles, clearContainer, ringCover, ringRoads, ringSwampRoads, ringNearlyDone, passDue, layLane, coreRepair, coreDue, repairCore, syncFlags, unstickSpawns, refitDue, refitLabs, behindDue, fixBehind, clearStrays, ringHolds, labsUrgent, migrationTurn, decoyNext, decoySpot, straightenDecoy, markPromoted, decoySiteRoom, decoyPlanDue, DECOY_SITE_LIMIT, RING_RCL, onRing, behindWall, ringTiles, rampartTiles, clearStrays, misplacedStructure, STRAY_KEEP_HITS, run, planRoom, planMigration, buildRoom, liveState, removeBlockingSites, releaseSealed, clearLeftovers, replacementTile, planOf, replan, optOut, labOrder, roadTiles, contextFor, pack, unpack, VERSION, KIND_OF };

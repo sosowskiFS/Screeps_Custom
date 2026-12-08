@@ -261,6 +261,27 @@ function theirsInSight(roomName) {
     return room.find(FIND_HOSTILE_CREEPS).some(h => h.owner && !whiteSet.has(h.owner.username));
 }
 
+// Standing orders, per shard: rooms whose holder's remote mining we disrupt whatever the planner thinks
+// of them (not remotes we would mine: E16S23 has no path from E18S22, E15S22 has one source), and the
+// homes that send harassers there. One harasser out per room at a time, the usual cheap body, the next
+// not before HARASS_GAP after the last was ordered (Memory.harassOrders[room]: that tick): about one per
+// harasser life, 900 energy each. Whichever listed home gets to it first sends it, and only those homes
+// harass it (a contested or lost record of another home's is left to them). shardSeason (2026-12-07):
+// Shylo132 owns E16S22, reserves E16S23, E15S23 and E15S19 and mines E15S22, and has struck our remotes
+// round E18S22 and E15S21 (E18S21: 9 strikes) until none was mined. E18S22 takes the three south of
+// E15S21; E15S21 takes E15S19 (as asked).
+const ORDERS = {
+    shardSeason: { E16S23: ['E18S22'], E15S23: ['E18S22'], E15S22: ['E18S22'], E15S19: ['E15S21'] },
+};
+function orderedRooms(homeName) {
+    const table = ORDERS[Game.shard && Game.shard.name] || {};
+    return Object.keys(table).filter(room => table[room].includes(homeName));
+}
+function ordered(room) {
+    const table = ORDERS[Game.shard && Game.shard.name] || {};
+    return !!table[room];
+}
+
 // Spawning hook (system.spawning): { kind, body, room, name, memory } for this home, or null.
 function spawnOrder(homeName) {
     if (Game.time % 100 === 0) expire();
@@ -289,7 +310,18 @@ function spawnOrder(homeName) {
     for (const room of rooms) {
         const entry = all[room];
         if (entry.decoy) continue;
+        if (ordered(room) && !orderedRooms(homeName).includes(room)) continue;   // another home's standing order
         if (Game.time < (entry.n || 0) && !(STRONG[homeName] && theirsInSight(room))) continue;
+        if (Object.values(Game.creeps).some(c => FIGHTER.test(c.memory.priority || '') && c.memory.destination === room)) continue;
+        if (!require('system.reachability').reachable(homeName, room)) continue;
+        const parts = body(home.energyCapacityAvailable, homeName);
+        if (!parts) continue;
+        return { kind: 'harasser', body: parts, room, name: 'harasser', memory: { priority: 'harasser', destination: room, homeRoom: homeName, deathWarn: parts.length * 3 } };
+    }
+    // Standing orders (ORDERS).
+    const next = Memory.harassOrders || {};
+    for (const room of orderedRooms(homeName)) {
+        if (Game.time < (next[room] || 0)) continue;
         if (Object.values(Game.creeps).some(c => FIGHTER.test(c.memory.priority || '') && c.memory.destination === room)) continue;
         if (!require('system.reachability').reachable(homeName, room)) continue;
         const parts = body(home.energyCapacityAvailable, homeName);
@@ -302,7 +334,8 @@ function spawnOrder(homeName) {
 // Ticks to the next harasser for a room. HARASS_GAP while ours hold their own there; each time they are
 // beaten (a strike: player fighters there and ours not clearly winning, system.remoteMining) it grows by
 // HARASS_GAP, up to MAX_GAP_FACTOR times: a harasser every 4,500 ticks however often they lose. Never
-// stopped: their miners are never left to harvest in peace. Strikes decay after 30,000 quiet ticks.
+// stopped: their miners are never left to harvest in peace. Strikes (alerts in a row) are forgotten after
+// 3,000 quiet ticks (system.remoteMining.RECENT).
 function harassGap(room) {
     // A home with the stronger body (STRONG) wins its fights there: one every HARASS_GAP whatever the strikes, so
     // one is nearly always on hand while they keep coming (a harasser lives 1,500 ticks).
@@ -316,6 +349,10 @@ function harassGap(room) {
 // The order went through: the next harasser for that room not before harassGap (the next reserver
 // not before RESERVER_GAP).
 function spawned(room, kind) {
+    if (kind === 'harasser' && ordered(room)) {
+        if (!Memory.harassOrders) Memory.harassOrders = {};
+        Memory.harassOrders[room] = Game.time + HARASS_GAP;
+    }
     const entry = lost()[room];
     if (!entry) return;
     if (kind === 'reserver') entry.rn = Game.time + RESERVER_GAP;
@@ -323,4 +360,4 @@ function spawned(room, kind) {
 }
 
 module.exports = { observeDecoy, decoyHome, decoyGuards, DECOY_RANGE, spawned, observe, contest, white, spawnOrder, body, reserverBody, reserverOrder, minerHome, expire,
-    STRONG, harassGap, LOST_TTL, HARASS_GAP, MAX_GAP_FACTOR, CONTEST_TTL, RESERVER_GAP };
+    STRONG, ORDERS, orderedRooms, harassGap, LOST_TTL, HARASS_GAP, MAX_GAP_FACTOR, CONTEST_TTL, RESERVER_GAP };

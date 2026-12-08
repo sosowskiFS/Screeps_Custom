@@ -418,8 +418,12 @@ function hopWait(creep, target) {
         stepInward(creep);
         return true;
     }
-    if (Game.time - hop.t < HOP_WAIT) return true;
     const left = Game.rooms[hop.r];
+    // Blind: it cannot see a chaser coming after it, so it waits BLIND_GAP from where it came in rather than
+    // beside the border. Parked a step inside, a guard that followed it over had it in reach as it arrived
+    // (shardSeason, Shylo132's guards on E18S22's harassers).
+    if (!left && backOff(creep, hop)) return true;
+    if (Game.time - hop.t < HOP_WAIT) return true;
     // Blind (nothing of ours sees it): its chasers may well still be at the crossing. ShardX E18N44's harasser
     // walked back in after 5 ticks, a 5 RANGED_ATTACK guardian 4 tiles from where it had crossed.
     if (!left && Game.time - hop.t < HOP_BLIND) return true;
@@ -428,6 +432,33 @@ function hopWait(creep, target) {
     if (left && armedThreats(left).some(t => Math.max(Math.abs(t.pos.x - hop.x), Math.abs(t.pos.y - hop.y)) <= REENTRY_SAFE)) return true;
     delete m.hop;
     return false;
+}
+
+// Where it came into this room on a hop: the tile across the border from where it crossed (hop.x, hop.y).
+function hopArrival(hop) {
+    const across = v => (v === 0 ? 49 : v === 49 ? 0 : v);
+    return { x: across(hop.x), y: across(hop.y) };
+}
+
+// Blind after a hop: one step further from where it came in, until BLIND_GAP away (in this room, off its
+// exits). True while it moves.
+const BLIND_GAP = 8;
+function backOff(creep, hop) {
+    const at = hopArrival(hop);
+    if (Math.max(Math.abs(creep.pos.x - at.x), Math.abs(creep.pos.y - at.y)) >= BLIND_GAP) return false;
+    const here = creep.room.name;
+    const away = PathFinder.search(creep.pos, [{ pos: new RoomPosition(at.x, at.y, here), range: BLIND_GAP }],
+        Object.assign({ flee: true, maxRooms: 1, maxOps: 1000, roomCallback: name => {
+            if (name !== here) return false;
+            const m = new PathFinder.CostMatrix();
+            for (let i = 0; i < 50; i++) {
+                m.set(i, 0, 255); m.set(i, 49, 255); m.set(0, i, 255); m.set(49, i, 255);
+            }
+            return m;
+        } }, terrainCosts(creep)));
+    if (!away.path.length) return false;
+    creep.move(creep.pos.getDirectionTo(away.path[0]));
+    return true;
 }
 
 // Off the exit tile, into the room: straight in, else a diagonal in.
@@ -703,9 +734,11 @@ function fight(creep, opts = {}) {
 // with hostiles in their own room and walk straight back over the border into the campers they had just
 // got away from. And creeps waited at home while their work room or a room on their way was held, idle
 // for as long as the campers stayed (shardX E23N31's remotes behind E22N31 and E24N31).
-// A struck remote still gets no new creeps until its back-off is over (remoteMining.isDisabled, in
-// spawn.BuildFarCreeps): the creeps already out work it. Only a remote another player has claimed or
-// reserved (remoteMining.workable: nothing can be harvested or reserved there) keeps them at home.
+// A remote on alert (remoteMining.isDisabled: an armed player creep there that our side doesn't beat, until
+// it is seen clear again) sends its workers home to wait, out of the way, and gets no new creeps
+// (spawn.BuildFarCreeps). Workers that stayed to kite round a rival's guard were run down one by one, and
+// the room was then shut for thousands of ticks (shardSeason, Shylo132); now a passing guard costs a short
+// wait. A reserver sent to take a contested room (system.harass, memory.contest) goes whatever the alert.
 function avoidDanger(creep, workRoom) {
     // Always step out of reach of armed hostiles, even if our guards are winning. escape(): the kite
     // planner, else toward a tower or our guards if that path stays out of every hostile's reach,
@@ -723,9 +756,8 @@ function avoidDanger(creep, workRoom) {
         if (held.length) routeAhead(creep, held);
         else delete creep.memory.ahead;
     }
-    // A reserver sent to take a contested room (system.harass, memory.contest) goes whatever its back-off says.
-    if (workRoom && !creep.memory.contest && remoteMining.isDisabled(workRoom) && !remoteMining.workable(workRoom)) {
-        // Another player's now: wait at home (alive) until it is re-enabled, clear of the core.
+    if (workRoom && !creep.memory.contest && remoteMining.isDisabled(workRoom)) {
+        // Wait at home (alive) for the all-clear, clear of the core.
         if (!goHome(creep) && !stepOffBorder(creep)) parkAtHome(creep);
         return true;
     }
@@ -1136,4 +1168,4 @@ function seekRepair(creep) {
 }
 
 module.exports = { installMassBeside, massBeside, allyNear, safeApproach, parkAtHome, workTiles, kiteRoom, workerDanger, unsafeFor, stepOut, moveStats, terrainCosts, threatsAround, escape,
-    noteHop, hopWait, stepInward, roomsAhead, routeAhead, HOP_WAIT, HOP_BLIND, HOP_MAX, avoidReach, routeAround, guardRepairs, safeWorkTile, unsafeToEnter, armedThreats, markDanger, fight, act, flee, avoidDanger, regroup, startRegroup, incomingDamage, crippled, healerNear, stranded, repaired, seekRepair };
+    noteHop, hopWait, hopArrival, BLIND_GAP, stepInward, roomsAhead, routeAhead, HOP_WAIT, HOP_BLIND, HOP_MAX, avoidReach, routeAround, guardRepairs, safeWorkTile, unsafeToEnter, armedThreats, markDanger, fight, act, flee, avoidDanger, regroup, startRegroup, incomingDamage, crippled, healerNear, stranded, repaired, seekRepair };

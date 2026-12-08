@@ -63,11 +63,17 @@ function camper(creep, o) {
     }
     healSelf(creep);
     const ramparts = new Set(room.find(FIND_STRUCTURES).filter(s => s.structureType === STRUCTURE_RAMPART).map(s => s.pos.x * 50 + s.pos.y));
-    const sites = room.find(FIND_HOSTILE_CONSTRUCTION_SITES).filter(s => !ramparts.has(s.pos.x * 50 + s.pos.y));
+    // Not one on a tile it can't step onto (a rampart site over his storage: shot once it is built, below).
+    const solid = new Set(room.find(FIND_STRUCTURES).filter(s => !['road', 'container', 'rampart'].includes(s.structureType)).map(s => s.pos.x * 50 + s.pos.y));
+    const sites = room.find(FIND_HOSTILE_CONSTRUCTION_SITES).filter(s => !ramparts.has(s.pos.x * 50 + s.pos.y) && !solid.has(s.pos.x * 50 + s.pos.y));
     // Each camper takes the site nearest to it; two campers on one site is fine (it's gone either way).
     if (sites.length) { go(creep, creep.pos.findClosestByRange(sites).pos, 0); return; }
-    const rebuilt = room.find(FIND_HOSTILE_STRUCTURES).filter(s => s.structureType !== STRUCTURE_CONTROLLER &&
-        s.structureType !== STRUCTURE_RAMPART && s.structureType !== STRUCTURE_WALL && s.hits);
+    // His storage and terminal are spared (looted: combat.siege.spared), but not a rampart put back over them
+    // (the looters can't withdraw under one).
+    const mine = room.find(FIND_HOSTILE_STRUCTURES);
+    const spare = mine.filter(s => siege.spared(s)).map(s => s.pos.x * 50 + s.pos.y);
+    const rebuilt = mine.filter(s => s.structureType !== STRUCTURE_CONTROLLER && s.hits && !siege.spared(s) &&
+        (s.structureType === STRUCTURE_RAMPART ? spare.includes(s.pos.x * 50 + s.pos.y) : s.structureType !== STRUCTURE_WALL));
     if (rebuilt.length) {
         const s = creep.pos.findClosestByRange(rebuilt);
         if (creep.pos.getRangeTo(s) > 3) go(creep, s.pos, 3);
@@ -111,4 +117,4 @@ function run(creep) {
     return camper(creep, o);
 }
 
-module.exports = { run, camper, declaimer, parkSpot };
+module.exports = { run, camper, declaimer, parkSpot, go };
