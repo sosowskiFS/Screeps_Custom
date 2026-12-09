@@ -845,7 +845,7 @@ function ringPass(rcl, { storage = true, extraRamparts = [], extra = [], ring, t
     return { ramparts: placed.filter(p => p[1] === g.STRUCTURE_RAMPART).map(p => p[0]), walls: placed.filter(p => p[1] === g.STRUCTURE_WALL).map(p => p[0]), ring: plan.ring, supply, ext, destroyed };
 }
 
-test('from RCL6, terminal or not, once a tower stands: a one-tile rampart ring outside the base; RCL8: two tiles deeper, and every structure', () => {
+test('from RCL6, terminal or not, once a tower stands: a one-tile rampart ring outside the base; RCL8: two tiles deeper, not every structure', () => {
     const young = ringPass(6, { terminal: false });
     assert.ok(young.ring.r.some(t => young.ramparts.includes(t)), 'RCL6 with no terminal yet: ring sites');
     assert.equal(ringPass(5).ramparts.filter(t => (ringPass(7).ring.r).includes(t)).length, 0, 'not below RCL6');
@@ -857,16 +857,41 @@ test('from RCL6, terminal or not, once a tower stands: a one-tile rampart ring o
     assert.ok(at7.ramparts.every(t => at7.ring.r.includes(t) || t === at7.supply || t === tower), 'only ring tiles (the Supply tile, the core): ' + at7.ramparts);
     assert.ok(at7.ramparts.includes(at7.supply), 'the Supply tile, the storage standing');
     assert.ok(!at7.ramparts.some(t => at7.ring.d.includes(t)), 'no depth yet');
-    // RCL8 with every structure and the ring ramparted already: the depth tiles go down.
-    const done = at7.ext.concat(at7.ring.r, [at7.supply]);
+    // RCL8 with the core and the ring ramparted already: the depth tiles go down, over structures and
+    // open ground alike; nothing over the structures further in.
+    const done = at7.ring.r.concat([at7.supply, tower]);
     const at8 = ringPass(8, { extraRamparts: done });
     // The controller (25,45) is outside the ring: at RCL8 it is walled in, one rampart for the door.
     const byController = t => Math.max(Math.abs(((t / 50) | 0) - 25), Math.abs(t % 50 - 45)) <= 1;
     const base = at8.ramparts.filter(t => !byController(t));
-    assert.ok(base.length > 0 && base.every(t => at8.ring.d.includes(t)), 'depth tiles: ' + base);
-    assert.ok(base.every(t => ((t / 50) | 0) === 21), 'the open ground inside (the structures had theirs)');
-    assert.equal(at8.ramparts.filter(byController).length, 1, 'one door to the controller');
-    assert.ok(at8.walls.length > 0 && at8.walls.every(byController), 'walls on its other open tiles (as the pass budget allows)');
+    assert.ok(base.length > 0 && base.every(t => at8.ring.d.includes(t)), 'depth tiles only: ' + base);
+    const deeper = at8.ext.filter(t => !at8.ring.d.includes(t) && !at8.ring.r.includes(t));
+    assert.ok(deeper.length > 0 && !base.some(t => deeper.includes(t)), 'no rampart over the structures further in');
+    // Depth done too: only the controller is left (no rampart over every structure, as before 2026-12-09).
+    const full = ringPass(8, { extraRamparts: done.concat(at8.ring.d) });
+    assert.ok(full.ramparts.every(byController), 'nothing over the interior: ' + full.ramparts.filter(t => !byController(t)));
+    assert.equal(full.ramparts.filter(byController).length, 1, 'one door to the controller');
+    assert.ok(full.walls.length > 0 && full.walls.every(byController), 'walls on its other open tiles (as the pass budget allows)');
+});
+
+test('RCL8: ramparts over interior structures are strays; under 2M hits they go, 2M+ stay, as do the core, ring and depth ones', () => {
+    const t = (x, y) => x * 50 + y;
+    const { ring, ext } = ringPass(7);
+    const d = new Set(ring.d), onRing = new Set(ring.r);
+    const interior = ext.filter(k => !d.has(k) && !onRing.has(k) && k !== t(24, 24));
+    const [weak, mid, strong] = interior;
+    const depthExt = ext.find(k => d.has(k));
+    const ringStrong = ring.r.map(k => [k, 'RAMPART', 200000]);           // the ring holds
+    const extra = ringStrong.concat([[weak, 'RAMPART', 500000], [mid, 'RAMPART', 1500000], [strong, 'RAMPART', 3000000],
+        [t(24, 24), 'RAMPART', 600000], [depthExt, 'RAMPART', 600000]]);
+    const at8 = ringPass(8, { extra });
+    assert.ok(at8.destroyed.includes(weak) && at8.destroyed.includes(mid), 'under 2M: gone ' + at8.destroyed);
+    assert.ok(!at8.destroyed.includes(strong), '2M+ kept');
+    assert.ok(!at8.destroyed.includes(t(24, 24)) && !at8.destroyed.includes(depthExt), 'the tower\'s and the depth\'s stay');
+    assert.ok(!ring.r.some(k => at8.destroyed.includes(k)), 'the ring stays');
+    // Below RCL8 nothing changes: ramparts over structures stay.
+    const at7 = ringPass(7, { extra });
+    assert.deepEqual(at7.destroyed, [], 'RCL7 keeps them');
 });
 
 test('before RCL8 the Supply tile is ramparted only once the storage stands', () => {

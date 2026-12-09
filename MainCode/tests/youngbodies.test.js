@@ -74,3 +74,64 @@ test('bootstrap harvester: picks up dropped energy, harvests, fills the spawn, t
     work.run(creep, 25);
     assert.deepEqual(calls, ['build'], 'spawn full: the container at its source');
 });
+
+test('helpers asking for a source tile: a bootstrap harvester brings in what it has, then stands clear; otherwise it mines', () => {
+    const h = harness(), g = h.context;
+    h.load('runtime.memory').ensureInitialized();
+    const calls = [];
+    const at = (x, y) => ({ x, y, roomName: 'NEW', inRangeTo: (p, r) => Math.max(Math.abs((p.pos || p).x - x), Math.abs((p.pos || p).y - y)) <= r,
+        isNearTo(p) { return this.inRangeTo(p, 1); }, getDirectionTo: () => 3,
+        findInRange: () => [], findClosestByRange: list => (Array.isArray(list) ? list[0] : undefined) });
+    const mine = [];
+    const room = { name: 'NEW', controller: { pos: at(40, 40) }, createConstructionSite: () => g.OK, getTerrain: () => ({ get: () => 0 }), lookForAtArea: () => [],
+        find: type => (type === g.FIND_SOURCES ? [source] : type === g.FIND_MY_CREEPS ? mine : []) };
+    const source = { id: 's1', room, pos: at(10, 10) };
+    const spawn = { structureType: g.STRUCTURE_SPAWN, store: { getFreeCapacity: () => 100 } };
+    g.Game.getObjectById = id => (id === 's1' ? source : undefined);
+    g.PathFinder = { search: (from, goals, opts) => { calls.push('flee:' + opts.flee + ':' + goals[0].range); return { path: [at(from.x + 1, from.y)] }; } };
+    const store = { [g.RESOURCE_ENERGY]: 30, getFreeCapacity: () => 70 };
+    const creep = { name: 'hv', room, memory: { priority: 'harvester', sourceLocation: 's1', homeRoom: 'NEW' }, store, carry: store,
+        getActiveBodyparts: t => (t === g.CARRY ? 2 : 1),
+        pos: Object.assign(at(11, 11), { lookFor: () => [], findClosestByRange: (type, opts) => { const list = type === g.FIND_MY_STRUCTURES ? [spawn] : []; return list.filter(o => !opts || !opts.filter || opts.filter(o))[0]; } }),
+        harvest: () => { calls.push('harvest'); return g.OK; }, transfer: () => { calls.push('transfer'); return g.OK; },
+        move: () => { calls.push('move'); return g.OK; }, travelTo: () => calls.push('travel') };
+    const helper = { name: 'hp', memory: { priority: 'helper', destination: 'NEW', wantSource: g.Game.time, wantAt: 's1' }, pos: at(20, 20) };
+    mine.push(creep, helper);
+    const helpers = h.load('creep.helper');
+    assert.equal(helpers.helpersIn(room), 1);
+    assert.equal(helpers.claimed(source, helper), 1, 'it stands at the source: counted');
+    const work = h.load('creep.workV2');
+    work.run(creep, 25);
+    assert.deepEqual(calls, ['transfer'], 'what it carries goes to the spawn');
+    calls.length = 0; store[g.RESOURCE_ENERGY] = 0; creep.memory.delivering = false;
+    work.run(creep, 25);
+    assert.deepEqual(calls, ['flee:true:3', 'move'], 'empty: off the source, not harvesting');
+    creep.pos = Object.assign(at(14, 11), { lookFor: () => [] });
+    calls.length = 0;
+    work.run(creep, 25);
+    assert.deepEqual(calls, [], 'clear of it: waits');
+    assert.equal(helpers.claimed(source, helper), 0, 'away from the source: the helper may take its tile');
+    // The helper no longer asking (building, or harvesting elsewhere): back to its source.
+    g.Game.time += 10;
+    work.run(creep, 25);
+    assert.deepEqual(calls, ['harvest'], 'helpers there but not asking: it mines');
+    // One helper asking: one harvester makes way (the emptiest), not every one at the source.
+    const other = { name: 'hw', memory: { priority: 'harvester', sourceLocation: 's1' }, pos: at(9, 9),
+        store: { getUsedCapacity: () => 40 } };
+    mine.splice(1, 0, other);
+    helper.memory.wantSource = g.Game.time;
+    assert.equal(helpers.yieldSource(creep, source), true, 'the empty one');
+    assert.equal(helpers.yieldSource(other, source), false, 'the other keeps mining');
+    helper.memory.wantAt = 's2';
+    assert.equal(helpers.yieldSource(creep, source), false, 'asking at another source: not this one');
+    helper.memory.wantAt = 's1';
+    mine.splice(1, 1);
+    // Asking again: it stands clear again; helpers gone: mines.
+    calls.length = 0;
+    work.run(creep, 25);
+    assert.ok(!calls.includes('harvest'));
+    calls.length = 0;
+    mine.pop();
+    work.run(creep, 25);
+    assert.deepEqual(calls, ['harvest']);
+});

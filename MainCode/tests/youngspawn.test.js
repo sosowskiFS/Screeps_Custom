@@ -504,3 +504,11 @@ test('a harvester whose container is gone forgets it and puts a new container si
     assert.equal(creep.memory.onContainer, undefined);
     assert.deepEqual(sites[0], [19, 35, g.STRUCTURE_CONTAINER], 'a new container site where it stands, the same tick');
 });
+
+test('bootstrap: no carrying harvesters are spawned while helpers here are short of source tiles (shardSeason E19S19)', () => {
+    const s1 = source('s1', 10, 10), s2 = source('s2', 30, 30);
+    const opts = demand => ({ sources: [s1, s2], energy: 300, level: 1, containers: false, residents: [],
+        before: h => { const hp = h.load('creep.helper'); hp.helperDemand = () => demand; hp.helpersIn = () => 6; } });
+    assert.equal(staffRoom(opts(false)).spawned[0].role, 'harvester', 'helpers not asking for tiles: a harvester as before');
+    assert.ok(!staffRoom(opts(true)).spawned.some(c => c.role === 'harvester'), 'helpers asking: none');
+});

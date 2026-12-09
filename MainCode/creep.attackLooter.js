@@ -47,11 +47,27 @@ function deliver(creep) {
     creep.transfer(into, type);
 }
 
+// The store it is after (memory.lootFrom), kept until it is empty or gone: the one with the most in it. Its
+// goal is the same outside the room and in, or the two pull different ways: outside it made for the room's
+// middle and came in by the nearest border (E17N43's north edge at 35-38), inside it made for the terminal,
+// whose way led back out and round, and it flipped over the border every tick (2026-12-09).
+function lootFrom(creep, list) {
+    let s = creep.memory.lootFrom && list.find(x => x.id === creep.memory.lootFrom);
+    if (!s) {
+        s = list.slice().sort((a, b) => used(b) - used(a))[0];
+        creep.memory.lootFrom = s && s.id;
+    }
+    return s;
+}
 function loot(creep, o) {
     const target = creep.memory.destination;
+    const room = Game.rooms[target];
     if (creep.room.name !== target) {
         if (!cleared(o)) return;   // waits where it is (outside the room)
-        require('creep.attackCamp').go(creep, pos(25, 25, target), 20);
+        // Straight for its store when the room is in sight, else for the room.
+        const list = room ? stores(room) : [];
+        const s = list.length && lootFrom(creep, list);
+        require('creep.attackCamp').go(creep, s ? s.pos : pos(25, 25, target), s ? 1 : 20);
         return;
     }
     if (!cleared(o)) { creep.travelTo(pos(25, 25, creep.memory.homeRoom), { range: 20 }); return; }
@@ -62,7 +78,7 @@ function loot(creep, o) {
         creep.memory.attackDone = 1;   // its job is done: not a loss (system.attackQuads.countLosses)
         return require('creep.recall').recall(creep);
     }
-    const s = creep.pos.findClosestByRange(list);
+    const s = lootFrom(creep, list);
     if (creep.pos.getRangeTo(s) > 1) { require('creep.attackCamp').go(creep, s.pos, 1); return; }
     const type = pick(s.store);
     if (type) creep.withdraw(s, type, Math.min(s.store[type], creep.store.getFreeCapacity()));

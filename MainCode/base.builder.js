@@ -35,10 +35,15 @@ const RETRY_FAILED = 20000;
 const SITES_PER_PASS = 10;
 const SITE_HEADROOM = 90;          // leave room under the 100-site cap for roads/repairs elsewhere
 const RAMPART_RCL = 2;
-// Below RCL8 ramparts go only over the core (spawns, towers, storage, and the Supply tile once the
-// storage stands): a room in development could not keep up with building and repairing more.
-// From RCL8 every planned structure gets one.
-const CORE_RAMPART_RCL = 8;
+// Ramparts of their own go only over the core (spawns, towers, storage, and the Supply tile once the
+// storage stands), at every level. Below RCL8 a room in development could not keep up with more. From
+// RCL8 the 3-tile ring (outer tile + RING_DEPTH) covers the base's exposed edges instead: a rampart
+// over every structure (as before 2026-12-09) split the repairs over hundreds of interior ramparts
+// an attacker never reaches, and the outer ones that matter fell behind.
+// From INTERIOR_OFF_RCL the ramparts over other structures are strays (rampartTiles, clearStrays):
+// the ones from below it (ringCover) stay, and old ones already at KEEP_INTERIOR_HITS or more are kept.
+const INTERIOR_OFF_RCL = 8;
+const KEEP_INTERIOR_HITS = 2000000;
 // The outer rampart ring round the planned base (ringTiles), for every room with a tower: one tile
 // wide from RCL6 (rooms were attacked between RCL6 and 7 with nothing in the way, terminal or not),
 // and RING_DEPTH tiles further in from RCL8, so a ranged attacker (range 3) outside it reaches
@@ -590,20 +595,29 @@ function clearLeftovers(room) {
 }
 
 // Where a rampart of ours may stand (anything else is removed, clearStrays): over a structure of ours
-// (built, or a site for one), the Supply tile (the tower supplier's spot), and the ring with its
-// depth (ringTiles: outer tiles and the 2 tiles in) in a ring room from RCL7.
+// (built, or a site for one; from INTERIOR_OFF_RCL the core only, plus the ringCover ones and old ones
+// at KEEP_INTERIOR_HITS), the Supply tile (the tower supplier's spot), and the ring with its depth
+// (ringTiles: outer tiles and the 2 tiles in) in a ring room from RCL6.
 const NOT_COVERED = () => new Set([STRUCTURE_ROAD, STRUCTURE_CONTAINER, STRUCTURE_RAMPART, STRUCTURE_WALL, STRUCTURE_CONTROLLER]);
 function rampartTiles(room, plan) {
     const allowed = new Set();
     const skip = NOT_COVERED();
-    for (const s of runtimeCache.find(room, FIND_MY_STRUCTURES)) if (!skip.has(s.structureType)) allowed.add(tileOf(s.pos));
-    for (const s of runtimeCache.find(room, FIND_MY_CONSTRUCTION_SITES)) if (!skip.has(s.structureType)) allowed.add(tileOf(s.pos));
+    const interiorOff = room.controller.level >= INTERIOR_OFF_RCL;
+    const core = new Set(CORE_RAMPART_TYPES());
+    const mine = runtimeCache.find(room, FIND_MY_STRUCTURES);
+    const strong = new Set();
+    if (interiorOff) for (const s of mine) if (s.structureType === STRUCTURE_RAMPART && s.hits >= KEEP_INTERIOR_HITS) strong.add(tileOf(s.pos));
+    const covers = s => !skip.has(s.structureType) && (!interiorOff || core.has(s.structureType) || strong.has(tileOf(s.pos)));
+    for (const s of mine) if (covers(s)) allowed.add(tileOf(s.pos));
+    for (const s of runtimeCache.find(room, FIND_MY_CONSTRUCTION_SITES)) if (covers(s)) allowed.add(tileOf(s.pos));
     const flag = Game.flags[room.name + 'Supply'];
     if (flag && flag.pos.roomName === room.name) allowed.add(tileOf(flag.pos));
     if (plan.flags && plan.flags.Supply !== undefined) allowed.add(plan.flags.Supply);
     if (room.controller.level >= RING_RCL) {
         const ring = ringTiles(room, plan);
         for (const t of ring.r.concat(ring.d || [])) allowed.add(t);
+        // The structures ranged attackers outside reach, ramparted below RCL8 (ringCover): kept.
+        if (interiorOff) for (const t of ringCover(room, plan, ring)) allowed.add(t);
         // Ring tiles a bridge replaced (ringBridges) stay till the bridge holds: until then they are what
         // covers the notch, and a fresh bridge rampart has next to no hits.
         if (ring.o && ring.o.length && !bridgesHold(room, ring)) for (const t of ring.o) allowed.add(t);
@@ -976,7 +990,6 @@ function buildRoom(room, plan) {
     const moreStrays = clearStrays(room, plan) >= STRAY_RAMPARTS_PER_PASS;
     const occupied = new Map();   // tile -> [structureType]
     const roadObjects = new Map();
-    const finished = new Set();   // tiles holding a built (not just planned) structure
     const counts = {};
     const add = (pos, type) => {
         const tile = tileOf(pos);
@@ -985,7 +998,6 @@ function buildRoom(room, plan) {
     for (const structure of runtimeCache.find(room, FIND_STRUCTURES)) {
         add(structure.pos, structure.structureType);
         if (structure.structureType === STRUCTURE_ROAD) roadObjects.set(tileOf(structure.pos), structure);
-        else if (!PASSABLE.has(structure.structureType)) finished.add(tileOf(structure.pos));
         if (structure.my) counts[structure.structureType] = (counts[structure.structureType] || 0) + 1;
     }
     for (const site of runtimeCache.find(room, FIND_MY_CONSTRUCTION_SITES)) {
@@ -1215,26 +1227,20 @@ function buildRoom(room, plan) {
         }
     }
 
-    // Ramparts over finished planned structures and the Supply tile (rampartTiles: nothing else).
-    // Below RCL8: the core only (CORE_RAMPART_RCL).
+    // Ramparts of their own over the core and the Supply tile only, at every level (CORE_RAMPART_TYPES);
+    // everything else is covered by the ring, its depth from RCL8 and ringCover below it.
     const coreTiles = new Set(runtimeCache.find(room, FIND_MY_STRUCTURES)
         .filter(s => CORE_RAMPART_TYPES().includes(s.structureType)).map(s => tileOf(s.pos)));
     if (supplyTile !== undefined) coreTiles.add(supplyTile);
-    if (rcl < CORE_RAMPART_RCL) {
+    // Below RCL8 unstarted ramparts elsewhere go here; from RCL8 clearStrays does it (rampartTiles).
+    if (rcl < INTERIOR_OFF_RCL) {
         for (const s of runtimeCache.find(room, FIND_MY_CONSTRUCTION_SITES)) {
             const t = tileOf(s.pos);
-            if (s.structureType === STRUCTURE_RAMPART && s.progress === 0 && !coreTiles.has(t) && !ring.has(t)) s.remove();
+            if (s.structureType === STRUCTURE_RAMPART && s.progress === 0 && !coreTiles.has(t) && !ring.has(t) && !ringCovered.has(t)) s.remove();
         }
     }
     if (rcl >= RAMPART_RCL && established && kinds === ORDER) {
-        const covered = [];
-        if (rcl < CORE_RAMPART_RCL) {
-            for (const tile of coreTiles) covered.push(tile);
-        } else {
-            for (const kind in plan.structures) for (const tile of plan.structures[kind]) if (finished.has(tile)) covered.push(tile);
-            if (supplyTile !== undefined) covered.push(supplyTile);
-        }
-        for (const tile of covered) {
+        for (const tile of coreTiles) {
             if (budget <= 0) break;
             const here = occupied.get(tile);
             if (here && here.includes(STRUCTURE_RAMPART)) continue;

@@ -69,15 +69,18 @@ test('safe mode before the breach: a ring rampart worn down to under 30 ticks of
     assert.deepEqual(s.activated, ['W1N9'], 'about 4,250 a tick now, 15,000 left: falls in 4 ticks');
 });
 
-test('the shard\'s safe mode is kept for its one developed room', () => {
+test('the shard\'s safe mode is kept for one room only when set by hand; any real room uses it otherwise', () => {
     const s = setup({ others: [['E23N31', 6]] });
+    assert.equal(s.safe.reservedRoom(), null, 'one developed room: no longer kept for it (shardSeason E15S21 was wiped so)');
+    assert.equal(s.safe.mayActivate(s.g.Game.rooms.E23N31), true);
+    s.g.Memory.safeModeReserve = 'W1N9';
     assert.equal(s.safe.reservedRoom(), 'W1N9');
     assert.equal(s.safe.mayActivate(s.g.Game.rooms.E23N31), false);
     assert.equal(s.safe.mayActivate(s.room), true);
+    s.g.Memory.safeModeReserve = 'GONE';
+    assert.equal(s.safe.reservedRoom(), null, 'a room we no longer hold');
     s.g.Memory.safeModeReserve = false;
     assert.equal(s.safe.reservedRoom(), null, 'turned off');
-    const tie = setup({ others: [['E1N1', 7]] });
-    assert.equal(tie.safe.reservedRoom(), null, 'two rooms at the top: no reservation');
 });
 
 test('under fire, nothing is built within ranged reach of the walls\' outside; ramparts still are', () => {

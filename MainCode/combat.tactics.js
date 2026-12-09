@@ -659,6 +659,80 @@ function startRegroup(creep) {
     creep.memory.regroupUntil = Game.time + REGROUP_TICKS;
 }
 
+// ---------------------------------------------------------------- guard teams
+// Far guards sent to the same room (memory.destination) are a team. The fight verdict counts the teammates
+// within TEAM_RANGE of a guard, across a border too, not only the fighters already in its room (teamVerdict),
+// and on the way in the team gathers first while the room holds a threat (rally): the one nearest the room
+// waits, the others come up to it, RALLY_MAX ticks at most. Two 4 RANGED_ATTACK + 3 HEAL guards sent
+// against a 6 RANGED_ATTACK + 2 HEAL harasser beat it together (their healing outheals its damage) and
+// lose one at a time: each walked in alone, judged the room lost, retreated and regrouped at home for
+// REGROUP_TICKS, and the pair never went in together.
+const TEAM_RANGE = 6;
+const RALLY_MAX = 300;
+const TEAM_ROLE = /^farGuard/;
+function worldXY(pos) {
+    const m = /^([WE])(\d+)([NS])(\d+)$/.exec(pos.roomName);
+    if (!m) return { x: pos.x, y: pos.y };
+    const rx = m[1] === 'W' ? -1 - Number(m[2]) : Number(m[2]), ry = m[3] === 'N' ? -1 - Number(m[4]) : Number(m[4]);
+    return { x: rx * 50 + pos.x, y: ry * 50 + pos.y };
+}
+function worldRange(a, b) {
+    const p = worldXY(a), q = worldXY(b);
+    return Math.max(Math.abs(p.x - q.x), Math.abs(p.y - q.y));
+}
+// The other guards sent to its room (spawning ones included).
+function teammates(creep) {
+    const dest = creep.memory && creep.memory.destination;
+    if (!dest || !TEAM_ROLE.test(creep.memory.priority || '')) return [];
+    return Object.values(Game.creeps).filter(c => c !== creep && c.memory && TEAM_ROLE.test(c.memory.priority || '') && c.memory.destination === dest);
+}
+function teamNear(creep) {
+    return teammates(creep).filter(c => !c.spawning && c.pos && worldRange(c.pos, creep.pos) <= TEAM_RANGE);
+}
+// The room's verdict with its teammates close by but not in the room yet counted on our side.
+function teamVerdict(creep, roomIntel) {
+    if (roomIntel.verdict === 'win') return 'win';
+    const outside = teamNear(creep).filter(c => c.room && c.room.name !== creep.room.name);
+    if (!outside.length) return roomIntel.verdict;
+    const us = { dps: roomIntel.us.dps, heal: roomIntel.us.heal, ehp: roomIntel.us.ehp };
+    for (const c of outside) {
+        const s = intel.assess(c);
+        us.dps += s.dps; us.heal += s.heal; us.ehp += s.ehp;
+    }
+    return intel.verdictFor(us, roomIntel.them);
+}
+// Armed hostiles in that room: seen there now, or out of sight, a threat recorded there lately.
+function roomThreatened(roomName) {
+    const room = Game.rooms[roomName];
+    if (room) return armedThreats(room).length > 0;
+    const t = intel.remoteThreat(roomName);
+    return !!(t && t.d > 0);
+}
+// On its way to a room with a threat in it, gather with its teammates first. True while it waits or closes up.
+function rally(creep) {
+    const m = creep.memory, dest = m.destination;
+    const team = dest && creep.room.name !== dest ? teammates(creep) : [];
+    const apart = team.filter(c => c.spawning || !c.pos || worldRange(c.pos, creep.pos) > TEAM_RANGE);
+    // Together, nothing to wait for, a teammate already in there (it goes to help), or waited long enough.
+    if (!apart.length || !roomThreatened(dest) || apart.some(c => !c.spawning && c.room && c.room.name === dest)) {
+        delete m.rallyFrom;
+        return false;
+    }
+    if (m.rallyFrom === undefined) m.rallyFrom = Game.time;
+    if (Game.time - m.rallyFrom > RALLY_MAX) return false;
+    if (creep.hits < creep.hitsMax && intel.assess(creep).heal > 0) creep.heal(creep);
+    const centre = { x: 25, y: 25, roomName: dest };
+    const lead = [creep].concat(team.filter(c => !c.spawning && c.pos))
+        .sort((a, b) => worldRange(a.pos, centre) - worldRange(b.pos, centre) || (a.name < b.name ? -1 : 1))[0];
+    if (lead !== creep) {
+        creep.travelTo(lead, { range: 2 });
+        return true;
+    }
+    // The one ahead waits: off the edge, out of the way at home.
+    if (!stepOffBorder(creep) && creep.room.name === homeRoomOf(creep)) parkAtHome(creep);
+    return true;
+}
+
 // True while a fighter is staying back after a retreat. Moves it home and heals it.
 function regroup(creep) {
     if (!creep.memory.regroupUntil) return false;
@@ -687,13 +761,15 @@ function fight(creep, opts = {}) {
 
     const incoming = incomingDamage(creep, threats);
     const dying = creep.hits < creep.hitsMax * LOW_HEALTH || incoming >= creep.hits;
+    // Its teammates close by (guard teams) fight alongside it, in the room yet or not.
+    const verdict = threats.length ? teamVerdict(creep, roomIntel) : roomIntel.verdict;
     let mode = 'engage';
     if (dying) mode = 'retreat';
     else if (threats.length && !opts.commit) {
-        if (roomIntel.verdict === 'lose') mode = 'retreat';
-        else if (roomIntel.verdict === 'even') mode = 'hold';
+        if (verdict === 'lose') mode = 'retreat';
+        else if (verdict === 'even') mode = 'hold';
     }
-    if (roomIntel.verdict === 'lose') intel.markOutmatched(room.name);
+    if (verdict === 'lose') intel.markOutmatched(room.name);
     if (mode === 'engage' && threats.length) delete creep.memory.regroupUntil; // reinforcements arrived
 
     const focus = opts.focus || intel.focusTarget(room);
@@ -701,7 +777,7 @@ function fight(creep, opts = {}) {
     const meleeNear = near.filter(t => intel.assess(t).melee > 0 && creep.pos.inRangeTo(t, 2));
 
     if (mode === 'retreat') {
-        if (roomIntel.verdict === 'lose') startRegroup(creep);
+        if (verdict === 'lose') startRegroup(creep);
         if (!(near.length && flee(creep, near))) goHome(creep);
     } else if (kiter && meleeNear.length) {
         // Ranged fighters never let melee get adjacent; they shoot while backing off.
@@ -1168,4 +1244,4 @@ function seekRepair(creep) {
 }
 
 module.exports = { installMassBeside, massBeside, allyNear, safeApproach, parkAtHome, workTiles, kiteRoom, workerDanger, unsafeFor, stepOut, moveStats, terrainCosts, threatsAround, escape,
-    noteHop, hopWait, hopArrival, BLIND_GAP, stepInward, roomsAhead, routeAhead, HOP_WAIT, HOP_BLIND, HOP_MAX, avoidReach, routeAround, guardRepairs, safeWorkTile, unsafeToEnter, armedThreats, markDanger, fight, act, flee, avoidDanger, regroup, startRegroup, incomingDamage, crippled, healerNear, stranded, repaired, seekRepair };
+    noteHop, hopWait, hopArrival, teammates, teamNear, teamVerdict, rally, worldRange, TEAM_RANGE, RALLY_MAX, BLIND_GAP, stepInward, roomsAhead, routeAhead, HOP_WAIT, HOP_BLIND, HOP_MAX, avoidReach, routeAround, guardRepairs, safeWorkTile, unsafeToEnter, armedThreats, markDanger, fight, act, flee, avoidDanger, regroup, startRegroup, incomingDamage, crippled, healerNear, stranded, repaired, seekRepair };

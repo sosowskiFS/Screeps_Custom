@@ -362,3 +362,15 @@ test('a camp helper goes on into its held room; other helpers wait outside', () 
         else assert.deepEqual(moves, [], 'waits');
     }
 });
+
+test('a young room without a tower: a source container is built before upgrading; any other container waits (shardSeason E19S19)', () => {
+    const near = (x, y) => ({ x, y, roomName: 'NEW', inRangeTo: (p, r) => Math.max(Math.abs(p.x - x), Math.abs(p.y - y)) <= r });
+    const byController = { id: 'cc', structureType: 'STRUCTURE_CONTAINER', progress: 0, progressTotal: 5000, pos: near(25, 27) };
+    let s = setup({ carry: { energy: 400 }, sites: [byController], tower: false });
+    s.run();
+    assert.equal(s.creep.memory.job.k, 'upgrade', 'a container away from the sources waits for the tower');
+    const bySource = { id: 'sc', structureType: 'STRUCTURE_CONTAINER', progress: 3316, progressTotal: 5000, pos: near(11, 10) };
+    s = setup({ carry: { energy: 400 }, sites: [byController, bySource], tower: false });
+    s.run();
+    assert.deepEqual(plain(s.creep.memory.job), { k: 'build', id: 'sc' });
+});

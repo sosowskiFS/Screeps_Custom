@@ -10,6 +10,7 @@ const UNROUTED = new Set(['vandalize', 'farScout', 'highwayPatrol']);
 const PAUSED = new Set(['harasser', 'highwayPatrol']);
 const ROOM_NAME = /^[WE]\d+[NS]\d+$/;
 
+const HELPER_LEAD = 400;   // a helper's spawn time and trip, about
 var spawn_BuildInstruction = {
     run: function(spawn, instruction, params, energyIndex, thisRoom = '', params2 = '') {
         if (PAUSED.has(instruction)) return;
@@ -41,8 +42,11 @@ var spawn_BuildInstruction = {
                 break;
                 
             case 'helper':
+                // One in its last HELPER_LEAD ticks does not count: its replacement goes out before it dies
+                // (system.expansion.helpersOnStation decides when).
                 const helpers = _.filter(runtimeCache.homeCreeps(roomName), (creep) =>
-                    creep.memory.priority == 'helper' && creep.memory.homeRoom == roomName
+                    creep.memory.priority == 'helper' && creep.memory.homeRoom == roomName &&
+                    (creep.spawning || !(creep.ticksToLive <= HELPER_LEAD))
                 );
                 if (helpers.length < 6) {
                     this.spawnHelper(spawn, params, energyIndex, params2, roomName);

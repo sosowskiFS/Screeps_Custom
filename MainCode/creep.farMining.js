@@ -281,6 +281,8 @@ var creep_farMining = {
                             maxRooms: 1
                         });
                     }
+                } else if (creep.room.name != creep.memory.destination && combat.rally(creep)) {
+                    // Gathering with the other guards sent to its room before going in (combat.tactics.rally).
                 } else if (creep.room.name != creep.memory.destination) {
                     if (targetFlagName && targetFlagName.includes("eFarGuard")) {
                         if (!creep.memory.thisPath) {
@@ -342,15 +344,17 @@ var creep_farMining = {
                             creep.memory.lastAllyCheck = Game.time;
                         }
 
-                        if (creep.memory.hurtAllies && creep.memory.hurtAllies.length > 0) {
-                            // Older entries may still be serialized creeps; accept either shape.
-                            const allyEntry = creep.memory.hurtAllies[0];
-                            let ally = Game.getObjectById(typeof allyEntry === 'string' ? allyEntry : allyEntry.id);
-                            if (ally && ally.hits < ally.hitsMax) {
-                                if (!creep.pos.isNearTo(ally)) {
-                                    creep.travelTo(ally);
-                                }
-                                creep.heal(ally);
+                        // Hurt allies still in its room (older entries may be serialized creeps). It used to
+                        // follow one wherever it went: hurt mules and miners heading home took the remote's
+                        // guards home with them (shardSeason E18S21's pair, walking south behind a mule).
+                        const allyAt = entry => Game.getObjectById(typeof entry === 'string' ? entry : entry && entry.id);
+                        const ally = (creep.memory.hurtAllies || []).map(allyAt)
+                            .find(a => a && a.hits < a.hitsMax && a.room && a.room.name === creep.room.name);
+                        if (ally) {
+                            if (creep.pos.isNearTo(ally)) creep.heal(ally);
+                            else {
+                                creep.travelTo(ally, { maxRooms: 1 });
+                                if (creep.pos.inRangeTo(ally, 3)) creep.rangedHeal(ally);
                             }
                         } else if (!creep.pos.isEqualTo(targetFlag.pos)) {
                             creep.travelTo(targetFlag, { maxRooms: 1 });

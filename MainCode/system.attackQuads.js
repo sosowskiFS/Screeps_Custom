@@ -15,6 +15,8 @@
 //             - The home's boost labs are the attack's for the whole assault (system.guardBoosts leases,
 //               loaded by the lab worker and the room's operator), stocked for the next quad before it spawns.
 //             - Safe mode: the squad in the field is recalled; nothing spawns until it is about to end.
+//             - Once every tower of his is destroyed and his controller can be walked to without breaking
+//               anything, declaimers start running its downgrade timer down (assaultDeclaim), between quad members.
 //             - Ends: boosts dry (BOOSTS_DRY ticks unable to boost the next quad, none out), or too many
 //               losses (LOSS_SQUAD members of one squad, or LOSS_TOTAL over the order, killed).
 //   camp      once nothing of its is left but ramparts, walls, roads and his storage and terminal (spared:
@@ -43,6 +45,7 @@ const LOSS_SQUAD = 2;             // members of one squad killed: the plan is wr
 const LOSS_TOTAL = 4;             // members killed over the whole order
 const CAMPERS = 2;
 const SECURE_TICKS = 50;          // campers in the room and no armed hostile seen this long: secure
+const DECLAIM_FRESH = 2 * INTEL_EVERY;   // in the assault, intel at most this old to send a declaimer on
 const LOOTERS = 10;               // looters out at once at most
 const CLAIM_BLOCK = 1000;         // CONTROLLER_ATTACK_BLOCKED_UPGRADE: ticks between controller attacks
 const HISTORY = 20;
@@ -141,6 +144,7 @@ function countLosses(o) {
         } else if (s.r === 'declaimer' || s.r === 'looter') {
             log(o, s.r + ' ' + name + ' killed');
             if (o.camp) o.camp.hostileAt = Game.time;
+            else if (o.intel) o.intel.hostileAt = Game.time;   // in the assault: no next declaimer for a while
         }
     }
     o.seen = now;
@@ -205,8 +209,14 @@ function look(o) {
         if (!intel.safeModeUntil || intel.safeModeUntil < Game.time) log(o, 'safe mode for ' + v.safeMode + ' ticks; holding off until it ends');
         intel.safeModeUntil = Game.time + v.safeMode;
     }
+    // In the assault: what a declaimer needs (assaultDeclaim).
+    if (o.phase === 'assault') {
+        intel.towersLeft = v.towers.length;
+        if (v.hostiles.length) intel.hostileAt = Game.time;
+        intel.controllerOpen = !!(c && c.owner && !v.towers.length && controllerOpen(v, c.pos));
+    }
     // No owner (any more): nothing left to take.
-    if (!c || !c.owner) { end(o, o.phase === 'camp' ? 'declaimed' : 'the room is not claimed'); return; }
+    if (!c || !c.owner) { end(o, o.phase === 'camp' || o.declaims ? 'declaimed' : 'the room is not claimed'); return; }
     // Nothing left to break (his storage and terminal are spared once their ramparts are gone: looted).
     if (o.phase === 'assault' && !siege.toBreak(v).length) { startCamp(o); return; }
     if (o.phase === 'camp') { watchCamp(o, room, v); return; }
@@ -415,6 +425,7 @@ function progressReport(o) {
 function startCamp(o) {
     o.phase = 'camp';
     o.camp = { since: Game.time, core: o.intel.core };
+    if (o.declaims) o.camp.attacks = o.declaims;
     o.status = 'camping';
     // The quads go home to unboost; their job is done.
     for (const c of members(o.target)) if (role(c) === 'quad' && c.memory) c.memory.attackRecall = 1;
@@ -450,7 +461,9 @@ function attacked(target, blocked) {
     const o = order(target);
     if (!o) return;
     o.intel.blockedUntil = Game.time + (blocked || CLAIM_BLOCK);
-    o.camp.attacks = (o.camp.attacks || 0) + 1;
+    // In the assault (no camp yet): counted on the order, carried into the camp when it starts.
+    if (o.camp) o.camp.attacks = (o.camp.attacks || 0) + 1;
+    o.declaims = (o.declaims || 0) + 1;
 }
 
 // ---------------------------------------------------------------- spawning
@@ -563,12 +576,43 @@ function camperDue(o) {
     const holding = campers(o).filter(c => c.pending || c.spawning || (c.ticksToLive || 0) > ahead);
     return holding.length < CAMPERS;
 }
-// A declaimer to send now: the room secure, the controller attackable by the time it gets there
-// (CLAIM_BLOCK after the last attack), no safe mode, none on its way.
+// A declaimer to send now: the controller attackable by the time it gets there (CLAIM_BLOCK after the last
+// attack), no safe mode, none on its way; and in the camp phase the room secure, in the assault every tower of
+// his gone and his controller open (assaultDeclaim).
 function declaimerDue(o) {
-    if (o.phase !== 'camp' || !secure(o) || safeModeLeft(o) > 0 || declaimers(o).length) return false;
+    if (safeModeLeft(o) > 0 || declaimers(o).length) return false;
+    if (o.phase === 'camp' ? !secure(o) : !assaultDeclaim(o)) return false;
     const ahead = declaimerBody(o).length * 3 + travelTicks(o) + LEAD_MARGIN;
     return (o.intel.blockedUntil || 0) - Game.time <= ahead;
+}
+// Still breaking in, but his controller can be run down already (the user's rule, 2026-12-08): every tower of
+// his destroyed (none left at all, not just empty) and a creep can walk to the controller from the border
+// without breaking anything (intel.controllerOpen), both as last seen within DECLAIM_FRESH ticks, and no armed
+// creep of his seen there for SECURE_TICKS (a declaimer killed counts as one). The quads keep at the rest.
+function assaultDeclaim(o) {
+    const i = o.intel || {};
+    return o.phase === 'assault' && i.towersLeft === 0 && !!i.controllerOpen && i.at !== undefined && Game.time - i.at <= DECLAIM_FRESH &&
+        (i.hostileAt === undefined || Game.time - i.hostileAt >= SECURE_TICKS);
+}
+// Can a creep walk from an exit tile to a tile beside the controller, over what stands (combat.siege.standable:
+// every rampart, wall and structure blocks)?
+function controllerOpen(v, c) {
+    const seen = new Uint8Array(2500), queue = [];
+    for (let i = 0; i < 50; i++) for (const [x, y] of [[i, 0], [i, 49], [0, i], [49, i]]) {
+        const k = siege.KEY(x, y);
+        if (!seen[k] && siege.standable(v, k)) { seen[k] = 1; queue.push(k); }
+    }
+    for (let n = 0; n < queue.length; n++) {
+        const [x, y] = siege.XY(queue[n]);
+        if (Math.max(Math.abs(x - c.x), Math.abs(y - c.y)) <= 1) return true;
+        for (let dx = -1; dx <= 1; dx++) for (let dy = -1; dy <= 1; dy++) {
+            const nx = x + dx, ny = y + dy;
+            if (nx < 0 || ny < 0 || nx > 49 || ny > 49) continue;
+            const k = siege.KEY(nx, ny);
+            if (!seen[k] && siege.standable(v, k)) { seen[k] = 1; queue.push(k); }
+        }
+    }
+    return false;
 }
 function looterBody(o) {
     const pairs = Math.max(1, Math.min(25, Math.floor(capacity(o.home) / 100)));
@@ -604,42 +648,52 @@ function spawnOrder(home) {
         if (o.phase === 'camp') {
             const base = { homeRoom: home, destination: o.target };
             if (camperDue(o)) return { body: camperBody(o), memory: Object.assign({ priority: 'attackCamper', attackRole: 'camper' }, base), name: 'ac', order: o };
-            if (declaimerDue(o)) return { body: declaimerBody(o), memory: Object.assign({ priority: 'attackDeclaimer', attackRole: 'declaimer' }, base), name: 'ad', order: o };
+            if (declaimerDue(o)) return declaimerRequest(o, home);
             if (looterDue(o)) return { body: looterBody(o), memory: Object.assign({ priority: 'attackLooter', attackRole: 'looter' }, base), name: 'al', order: o };
             continue;
         }
-        let q = o.squads.find(s => !s.done);
-        if (!q) {
-            if (!due(o)) continue;
-            const short = stockShort(o, boostNeed(o.body));
-            if (short) { o.status = 'waiting for ' + short + (empireShort(o, boostNeed(o.body)) ? '' : ' (on its way from our other rooms)'); continue; }
-            // The squad keeps this body: a new plan only changes the next squad's.
-            q = { id: 'aq' + (++state().serial).toString(36), created: Game.time, spawned: 0, body: Object.assign({}, o.body), defense: o.defense || 'unknown' };
-            o.squads.push(q);
-        }
-        if (q.spawned >= 4) continue;
-        // In waves that end together: the first takes what doesn't divide among the spawns (4 over 3 spawns:
-        // 1, then 3), and each later wave starts once the one before is out. Spawned as they came (three,
-        // then the 4th 150 ticks on, for want of a spawn), three members aged out together 150 ticks before
-        // the 4th, and the squad fell apart over its last 150 ticks (E17N43, 2026-12-06).
-        const wave = waveOf(homeSpawns(home));
-        if (squadMembers(q.id).some(c => (c.spawning || c.pending) && wave(c.memory.attackSlot || 0) < wave(q.spawned))) {
-            o.status = 'spawning ' + q.id + ' (' + q.spawned + '/4): next wave waits for the first';
-            continue;
-        }
-        // A split squad (dismantler): slots 0-1 the front pair, 2-3 the back (combat.siege.memberBody).
-        const sb = siege.memberBody(q.body || o.body, q.spawned);
-        const body = siege.parts(sb);
-        if (siege.bodyCost(sb) > capacity(home)) { o.status = 'body over the spawn energy'; continue; }
-        // Spawned only once every compound it takes is in its lab here (with the energy to apply it), on top of
-        // what members already out of the spawn still take: its life starts when it can boost at once.
-        const notReady = require('system.guardBoosts').labsReady(home, body);
-        if (notReady) { o.status = 'spawning ' + q.id + ' (' + q.spawned + '/4): waiting for ' + notReady + ' in its lab'; continue; }
-        const memory = { priority: 'attackQuad', homeRoom: home, destination: o.target, attackSquad: q.id,
-            attackSlot: q.spawned, guardSlot: q.spawned, guardPhase: 'boosting' };
-        return { body, memory, name: 'aq', order: o, squad: q };
+        // A quad member first; with none to spawn now, a declaimer once his towers are gone (declaimerDue).
+        const req = squadRequest(o, home);
+        if (req) return req;
+        if (declaimerDue(o)) return declaimerRequest(o, home);
     }
     return null;
+}
+function declaimerRequest(o, home) {
+    return { body: declaimerBody(o), memory: { priority: 'attackDeclaimer', attackRole: 'declaimer', homeRoom: home, destination: o.target }, name: 'ad', order: o };
+}
+// The next quad member to spawn for order o, or null (none due, or one waiting: for its wave, its boosts).
+function squadRequest(o, home) {
+    let q = o.squads.find(s => !s.done);
+    if (!q) {
+        if (!due(o)) return null;
+        const short = stockShort(o, boostNeed(o.body));
+        if (short) { o.status = 'waiting for ' + short + (empireShort(o, boostNeed(o.body)) ? '' : ' (on its way from our other rooms)'); return null; }
+        // The squad keeps this body: a new plan only changes the next squad's.
+        q = { id: 'aq' + (++state().serial).toString(36), created: Game.time, spawned: 0, body: Object.assign({}, o.body), defense: o.defense || 'unknown' };
+        o.squads.push(q);
+    }
+    if (q.spawned >= 4) return null;
+    // In waves that end together: the first takes what doesn't divide among the spawns (4 over 3 spawns:
+    // 1, then 3), and each later wave starts once the one before is out. Spawned as they came (three,
+    // then the 4th 150 ticks on, for want of a spawn), three members aged out together 150 ticks before
+    // the 4th, and the squad fell apart over its last 150 ticks (E17N43, 2026-12-06).
+    const wave = waveOf(homeSpawns(home));
+    if (squadMembers(q.id).some(c => (c.spawning || c.pending) && wave(c.memory.attackSlot || 0) < wave(q.spawned))) {
+        o.status = 'spawning ' + q.id + ' (' + q.spawned + '/4): next wave waits for the first';
+        return null;
+    }
+    // A split squad (dismantler): slots 0-1 the front pair, 2-3 the back (combat.siege.memberBody).
+    const sb = siege.memberBody(q.body || o.body, q.spawned);
+    const body = siege.parts(sb);
+    if (siege.bodyCost(sb) > capacity(home)) { o.status = 'body over the spawn energy'; return null; }
+    // Spawned only once every compound it takes is in its lab here (with the energy to apply it), on top of
+    // what members already out of the spawn still take: its life starts when it can boost at once.
+    const notReady = require('system.guardBoosts').labsReady(home, body);
+    if (notReady) { o.status = 'spawning ' + q.id + ' (' + q.spawned + '/4): waiting for ' + notReady + ' in its lab'; return null; }
+    const memory = { priority: 'attackQuad', homeRoom: home, destination: o.target, attackSquad: q.id,
+        attackSlot: q.spawned, guardSlot: q.spawned, guardPhase: 'boosting' };
+    return { body, memory, name: 'aq', order: o, squad: q };
 }
 // Rooms running an attack order (any phase), once a tick: exempt from CPU shedding (creep.registry.tierOf).
 let homesTick = -1, homesSet = new Set();
@@ -731,5 +785,5 @@ function report() {
 }
 
 module.exports = { state, orders, order, command, stop, end, run, spawningFrom, homes, remainingNeed, look, makePlan, shift, closeSide, spawnOrder, spawned, boostNeeds,
-    observeRequest, squadMembers, members, campers, declaimers, looters, looterDue, lootersWanted, looterBody, travelTicks, lead, due, waveOf, liftAvoid, defended, secure, camperDue, declaimerDue, pushedOut, attacked,
+    observeRequest, squadMembers, members, campers, declaimers, looters, looterDue, lootersWanted, looterBody, travelTicks, lead, due, waveOf, liftAvoid, defended, secure, camperDue, declaimerDue, assaultDeclaim, controllerOpen, declaimerRequest, squadRequest, pushedOut, attacked,
     safeModeLeft, report, countLosses, empireShort, supply, SUPPLY_EVERY, startCamp, watchProgress, progressWindow, progressReport, noProgress, bodyIn, BODY_WAIT, PROGRESS_WINDOW, PROGRESS_EVERY };

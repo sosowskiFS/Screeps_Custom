@@ -27,6 +27,8 @@ var creep_harasser = {
             creep.memory.priority = 'harasserNearDeath';
         }
 
+        // Harassing called off on this shard (system.harass.stopped): home and recycled, as below.
+        if (require('system.harass').stopped()) creep.memory.abandon = 1;
         if (creep.memory.abandon || (creep.room.name !== creep.memory.destination && Game.time % ROUTE_CHECK === 0 &&
             !reachability.reachable(creep.room.name, creep.memory.destination))) {
             // Every way to the target crosses a claimed room: go home and recycle.

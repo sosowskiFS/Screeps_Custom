@@ -505,6 +505,15 @@ function bootstrapHarvester(creep) {
     if (m.delivering && creep.store[RESOURCE_ENERGY] === 0) m.delivering = false;
     if (!m.delivering && creep.store.getFreeCapacity() === 0) m.delivering = true;
     const source = Game.getObjectById(m.sourceLocation);
+    // Helpers in the room asking for a source tile (creep.helper.yieldSource): it brings in what it has, then
+    // waits clear of the sources while they need them.
+    if (!m.delivering && require('creep.helper').yieldSource(creep, source)) {
+        if (creep.store[RESOURCE_ENERGY] > 0) m.delivering = true;
+        else {
+            standAside(creep);
+            return;
+        }
+    }
     if (!m.delivering) {
         const drop = creep.pos.findClosestByRange(FIND_DROPPED_RESOURCES, {
             filter: r => r.resourceType === RESOURCE_ENERGY && r.amount >= 20 });
@@ -536,6 +545,18 @@ function bootstrapHarvester(creep) {
         return;
     }
     if (creep.upgradeController(creep.room.controller) === ERR_NOT_IN_RANGE) creep.travelTo(creep.room.controller, { range: 3, maxRooms: 1 });
+}
+
+// Out of the way of the sources: more than STAND_CLEAR tiles from each, in this room, off its edges.
+const STAND_CLEAR = 2;
+function standAside(creep) {
+    delete creep.memory.onPoint;
+    const sources = runtimeCache.find(creep.room, FIND_SOURCES);
+    if (!sources.some(s => creep.pos.inRangeTo(s, STAND_CLEAR))) return;
+    const here = creep.room.name;
+    const away = PathFinder.search(creep.pos, sources.map(s => ({ pos: s.pos, range: STAND_CLEAR + 1 })),
+        { flee: true, maxRooms: 1, maxOps: 500, roomCallback: name => (name === here ? undefined : false) });
+    if (away.path.length) creep.move(creep.pos.getDirectionTo(away.path[0]));
 }
 
 // Young-room distributor emptied by this transfer:walk back to its container (or the next one
@@ -949,6 +970,7 @@ creep_workV2.heldSourceTile = heldSourceTile;
 creep_workV2.downgradeFloor = downgradeFloor;
 creep_workV2.bootstrapping = bootstrapping;
 creep_workV2.bootstrapHarvester = bootstrapHarvester;
+creep_workV2.standAside = standAside;
 
 // A harvester standing on a site for a structure creeps cannot stand on (the storage planned beside its
 // source, where its container stood): build() fails while anyone is on it, so it steps to another tile

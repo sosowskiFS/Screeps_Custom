@@ -61,7 +61,9 @@ var spawn_BuildCreeps = {
         // a harvester carries, so harvesters are carrying generalists (harvest, fill the spawn, build,
         // upgrade) and no distributor or upgrader is made yet; see bootstrap() below.
         const bootstrap = isBootstrap(thisRoom, strSources);
-        const harvestSource = bootstrap ? bootstrapSource(thisRoom, strSources, RoomCreeps) : sourceShortOfWork(thisRoom, strSources, RoomCreeps);
+        // Helpers here short of a source tile lately (creep.helper.helperDemand): no more carrying harvesters.
+        const harvestSource = bootstrap ? (require('creep.helper').helperDemand(thisRoom, 50) ? undefined : bootstrapSource(thisRoom, strSources, RoomCreeps))
+            : sourceShortOfWork(thisRoom, strSources, RoomCreeps);
         // Harvesters at full size (5 WORK) whenever energy still comes in: another harvester at work
         // and a distributor to fill the extensions. Sized to the energy on hand they came out at
         // 1 WORK after a bad patch, filled every tile at their source and kept it a third mined for
@@ -153,8 +155,8 @@ var spawn_BuildCreeps = {
             defenderEnergyLim = 1170;
         }
 
-        if (ownCreeps == 0 && calculateConfigCost(bareMinConfig) <= budget) {
-            //In case of complete destruction, make a minimum viable worker
+        if (ownCreeps == 0 && calculateConfigCost(bareMinConfig) <= budget && !require('creep.helper').helpersIn(thisRoom)) {
+            //In case of complete destruction, make a minimum viable worker (not while helpers are here: they carry)
             let configCost = calculateConfigCost(bareMinConfig);
             if (configCost <= Memory.CurrentRoomEnergy[energyIndex]) {
                 Memory.CurrentRoomEnergy[energyIndex] = Memory.CurrentRoomEnergy[energyIndex] - configCost;

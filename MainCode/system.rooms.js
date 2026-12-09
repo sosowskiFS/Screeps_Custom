@@ -229,17 +229,10 @@ function manageRoomStructures(thisRoom) {
     if (Game.time % 10000 == 0 && require('room.stage').established(thisRoom)) {
         let constructionLimitReached = false;
 
-        // Find structures that need rampart protection based on room level
-        const excludedTypes = thisRoom.controller.level == 8
-            ? [STRUCTURE_RAMPART, STRUCTURE_WALL, STRUCTURE_CONTROLLER, STRUCTURE_EXTRACTOR, STRUCTURE_CONTAINER]
-            : [STRUCTURE_RAMPART, STRUCTURE_WALL, STRUCTURE_CONTROLLER, STRUCTURE_EXTRACTOR, STRUCTURE_CONTAINER, STRUCTURE_EXTENSION];
-
-        // Below RCL8 the core only (spawns, towers, storage), and no controller ring (base.builder).
-        const coreOnly = thisRoom.controller.level < 8;
+        // The core only (spawns, towers, storage), at every level: from RCL8 the ring and its depth
+        // cover the rest (base.builder), and no controller ring.
         const structuresNeedingRamparts = runtimeCache.find(thisRoom, FIND_MY_STRUCTURES, {
-            filter: (structure) => coreOnly
-                ? [STRUCTURE_SPAWN, STRUCTURE_TOWER, STRUCTURE_STORAGE].includes(structure.structureType)
-                : !excludedTypes.includes(structure.structureType)
+            filter: (structure) => [STRUCTURE_SPAWN, STRUCTURE_TOWER, STRUCTURE_STORAGE].includes(structure.structureType)
         });
 
         // Check each structure for rampart coverage

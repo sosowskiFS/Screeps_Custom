@@ -554,9 +554,10 @@ test('a decoy of ours held by their armed guard gets guards sized to beat it, ga
     assert.equal(g.Memory.remoteLost.D, undefined);
 });
 
-test('standing orders: on shardSeason E18S22 keeps one cheap harasser on each of Shylo132 three southern remotes, E15S21 on E15S19', () => {
+test('standing orders: a home keeps one cheap harasser on each of its ordered rooms (as shardSeason had for Shylo132)', () => {
     const { g, harass } = setup();
-    g.Game.shard = { name: 'shardSeason' };
+    g.Game.shard = { name: 'shardT' };
+    harass.ORDERS.shardT = { E16S23: ['E18S22'], E15S23: ['E18S22'], E15S22: ['E18S22'], E15S19: ['E15S21'] };
     g.Memory.remotePlan = {};
     g.Game.rooms.E18S22 = { name: 'E18S22', controller: { my: true }, energyCapacityAvailable: 2300 };
     g.Game.rooms.E15S21 = { name: 'E15S21', controller: { my: true }, energyCapacityAvailable: 1800 };
@@ -588,4 +589,28 @@ test('standing orders: on shardSeason E18S22 keeps one cheap harasser on each of
     assert.equal(harass.spawnOrder('H'), null, 'other homes: no orders');
     g.Game.shard = { name: 'shard2' };
     assert.deepEqual(plain(harass.orderedRooms('E18S22')), [], 'other shards: none');
+    delete harass.ORDERS.shardT;
+});
+
+test('shardSeason harassing is called off: nothing ordered, and the harassers out go home to be recycled', () => {
+    const { h, g, harass } = setup();
+    g.Game.shard = { name: 'shardSeason' };
+    assert.equal(harass.stopped(), true);
+    assert.deepEqual(plain(harass.orderedRooms('E18S22')), []);
+    g.Game.rooms.E18S22 = { name: 'E18S22', controller: { my: true }, energyCapacityAvailable: 2300 };
+    harass.contest('E15S23', 'E18S22', 'Shylo132', g.Game.time);
+    assert.equal(harass.spawnOrder('E18S22'), null, 'not even for a contested remote');
+    g.Game.shard = { name: 'shard2' };
+    assert.equal(harass.stopped(), false);
+    assert.ok(harass.spawnOrder('E18S22'), 'elsewhere as before');
+    // A harasser still out on shardSeason is recalled.
+    g.Game.shard = { name: 'shardSeason' };
+    const harasser = h.load('creep.harasser');
+    const memory = { priority: 'harasser', destination: 'E15S23', homeRoom: 'E18S22', deathWarn: 24 };
+    const creep = { name: 'hz', ticksToLive: 900, room: { name: 'E17S23' }, memory, body: [], pos: {}, hits: 800, hitsMax: 800,
+        travelTo: () => {}, getActiveBodyparts: () => 0 };
+    h.load('combat.tactics').fight = () => false;
+    g.RoomPosition = function (x, y, roomName) { Object.assign(this, { x, y, roomName }); };
+    harasser.run(creep);
+    assert.equal(memory.abandon, 1);
 });

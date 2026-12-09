@@ -299,3 +299,58 @@ test('a ranged shot at an adjacent target becomes a mass attack (same damage, an
     creep.rangedAttack(foe('adj2', 11, 10));
     assert.deepEqual(calls, ['mass', 'single:far', 'single:wall', 'mass', 'single:adj2']);
 });
+
+test('guards sent to the same room fight as a team: a teammate close by, over the border too, counts in the verdict', () => {
+    // Two 4 RANGED_ATTACK + 3 HEAL guards against a 6 RANGED_ATTACK + 2 HEAL harasser: one alone loses, the pair wins.
+    const setupPair = near => {
+        const b = battlefield();
+        const { R, H, M } = b.parts;
+        const memory = () => ({ priority: 'farGuard', homeRoom: 'HOME', destination: 'R' });
+        const a = b.unit('me', [[R, 4], [H, 3], [M, 7]], 2, 20, { memory: memory() });
+        b.unit('foe', [[R, 6], [H, 2], [M, 8]], 8, 20);
+        const mate = b.unit('me', [[R, 4], [H, 3], [M, 7]], near ? 47 : 20, 20, { memory: memory(), room: { name: 'R0' } });
+        mate.pos = b.pos(near ? 47 : 20, 20, 'R0');
+        mate.pos.x = near ? -3 : -30;   // world-wise just west of R's edge (test room names carry no coordinates)
+        b.mine.pop();                   // not in R yet
+        b.g.Game.creeps = { a, mate };
+        return { ...b, a };
+    };
+    const alone = setupPair(false);
+    alone.tactics.fight(alone.a);
+    assert.ok(alone.a.memory.regroupUntil > alone.g.Game.time, 'alone: it retreats');
+    assert.equal(alone.tactics.teamVerdict(alone.a, alone.intel.roomIntel(alone.room)), 'lose');
+    const pair = setupPair(true);
+    assert.equal(pair.tactics.teamVerdict(pair.a, pair.intel.roomIntel(pair.room)), 'win');
+    pair.tactics.fight(pair.a);
+    assert.equal(pair.a.memory.regroupUntil, undefined, 'its teammate 5 tiles off, over the border: it engages');
+    assert.ok(!(pair.g.Memory.FarRoomsOutmatched || {}).R, 'and the room is not marked outmatched');
+});
+
+test('on the way to a room with a threat, guards gather first: the one ahead waits, the one behind closes up', () => {
+    const b = battlefield();
+    const { R, H, M } = b.parts;
+    const memory = () => ({ priority: 'farGuard', homeRoom: 'E0N1', destination: 'E2N1' });
+    b.g.Memory.remoteThreat = { E2N1: { d: 60, h: 24, e: 1600, p: 1, t: b.g.Game.time } };
+    const a = b.unit('me', [[R, 4], [H, 3], [M, 7]], 10, 25, { memory: memory(), room: { name: 'E1N1', find: () => [] } });
+    a.pos = b.pos(10, 25, 'E1N1');
+    const mate = b.unit('me', [[R, 4], [H, 3], [M, 7]], 30, 25, { memory: memory(), room: { name: 'E0N1', find: () => [] } });
+    mate.pos = b.pos(30, 25, 'E0N1');
+    b.g.Game.creeps = { a, mate };
+    assert.equal(b.tactics.rally(a), true, 'ahead: it waits');
+    assert.deepEqual(a.intents, []);
+    assert.equal(b.tactics.rally(mate), true, 'behind: it closes up');
+    assert.deepEqual(plain(mate.intents.map(i => i[0])), ['travelTo']);
+    // Together: both go in.
+    mate.pos = b.pos(5, 25, 'E1N1');
+    assert.equal(b.tactics.rally(a), false);
+    assert.equal(b.tactics.rally(mate), false);
+    // A teammate still spawning is waited for, up to RALLY_MAX.
+    mate.spawning = true;
+    assert.equal(b.tactics.rally(a), true);
+    b.g.Game.time += b.tactics.RALLY_MAX + 1;
+    assert.equal(b.tactics.rally(a), false, 'waited long enough: on its own');
+    // No threat there: no waiting.
+    delete a.memory.rallyFrom;
+    b.g.Memory.remoteThreat = {};
+    assert.equal(b.tactics.rally(a), false);
+});

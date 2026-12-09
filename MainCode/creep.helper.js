@@ -53,15 +53,53 @@ function harvestSlots(source) {
     return n;
 }
 
-// Creeps of ours working a source: helpers (targetSource), the room's harvesters and miners.
+// Creeps of ours working a source: helpers (targetSource), the room's miners, and its harvesters while
+// they stand at it (they stand back from it while helpers are in the room: creep.workV2's bootstrap
+// harvester, helpersIn).
 function claimed(source, self) {
     let n = 0;
     for (const c of runtimeCache.find(source.room, FIND_MY_CREEPS)) {
         if (c === self) continue;
         const m = c.memory;
-        if (m.targetSource === source.id || m.mineSource === source.id || m.sourceLocation === source.id) n++;
+        if (m.targetSource === source.id || m.mineSource === source.id) n++;
+        else if (m.sourceLocation === source.id && c.pos && c.pos.isNearTo(source)) n++;
     }
     return n;
+}
+
+// Helpers sent to this room that are in it now. While there are any, the sources are theirs: the room's
+// small carrying harvesters stand back (creep.workV2) and no more are spawned (spawn.BuildCreeps).
+// shardSeason E19S19: six 1-WORK harvesters held every tile at both sources while six 8-WORK helpers
+// stood empty by the spawn.
+function helpersIn(room) {
+    return helpersHere(room).length;
+}
+function helpersHere(room) {
+    if (!room) return [];
+    return runtimeCache.find(room, FIND_MY_CREEPS).filter(c => c.memory && c.memory.priority === 'helper' &&
+        c.memory.destination === room.name && !c.spawning);
+}
+// A helper here found every source tile taken in the last `ticks` ticks (gather: memory.wantSource).
+const WANT_TICKS = 5;
+function helperDemand(room, ticks = WANT_TICKS) {
+    return helpersHere(room).some(c => c.memory.wantSource !== undefined && Game.time - c.memory.wantSource <= ticks);
+}
+// Should a carrying harvester keep off its source for the helpers? While the source's tiles are full without
+// it (helpers on them), and, for each helper asking for a tile at this source (memory.wantAt), one harvester
+// there (the emptiest, then by name). Otherwise it mines. It used to stand aside for as long as helpers were
+// in the room, then whenever any helper asked: every harvester at both sources walked off, one tile was
+// taken, and the rest stood empty for 50 ticks and more beside free tiles (shardSeason E19S19).
+function yieldSource(harvester, source) {
+    if (!source || !helpersIn(harvester.room)) return false;
+    if (claimed(source, harvester) >= harvestSlots(source)) return true;
+    const asking = helpersHere(harvester.room).filter(c => c.memory.wantAt === source.id &&
+        c.memory.wantSource !== undefined && Game.time - c.memory.wantSource <= WANT_TICKS).length;
+    if (!asking) return false;
+    const used = c => (c.store && typeof c.store.getUsedCapacity === 'function' ? c.store.getUsedCapacity() : 0);
+    const mates = runtimeCache.find(harvester.room, FIND_MY_CREEPS).filter(c => c.memory && c.memory.sourceLocation === source.id &&
+        (c.memory.priority === 'harvester' || c.memory.priority === 'harvesterNearDeath'))
+        .sort((a, b) => used(a) - used(b) || (a.name < b.name ? -1 : 1));
+    return mates.indexOf(harvester) < asking;
 }
 
 function energyIn(target) {
@@ -169,8 +207,18 @@ function gather(creep) {
     }
     if (!source) {
         source = pickSource(creep);
-        if (!source) return false;
+        if (!source) {
+            // Sources with energy but every tile taken: a harvester at the nearest one makes way (yieldSource).
+            const full = runtimeCache.find(room, FIND_SOURCES).filter(s => s.energy > 0);
+            if (full.length) {
+                creep.memory.wantSource = Game.time;
+                creep.memory.wantAt = creep.pos.findClosestByRange(full).id;
+            }
+            return false;
+        }
         creep.memory.targetSource = source.id;
+        delete creep.memory.wantSource;
+        delete creep.memory.wantAt;
     }
     delete creep.memory.lootTarget;
     const result = creep.harvest(source);
@@ -281,7 +329,13 @@ function* jobs(creep) {
     // spawn, the tower and the controller walls are built before then. Sites placed meanwhile (an
     // attack-blocked controller lets the builder place everything) wait for the tower.
     if (!stage.established(room) && !towers.length) {
-        const early = pickSite(creep, s => s.structureType === STRUCTURE_SPAWN || s.structureType === STRUCTURE_TOWER || s.structureType === STRUCTURE_WALL);
+        // Source containers too: once one stands the room mines from it with static miners (spawn.BuildCreeps
+        // leaves bootstrap) instead of six 1-WORK harvesters walking to the spawn, and the sources stop
+        // refilling with energy unmined (shardSeason E19S19, up to 1,400 a refill).
+        const sourceContainer = s => s.structureType === STRUCTURE_CONTAINER &&
+            runtimeCache.find(room, FIND_SOURCES).some(src => s.pos.inRangeTo(src.pos, 1));
+        const early = pickSite(creep, s => s.structureType === STRUCTURE_SPAWN || s.structureType === STRUCTURE_TOWER || s.structureType === STRUCTURE_WALL ||
+            sourceContainer(s));
         if (early) yield { k: 'build', id: early.id };
         if (canUpgrade(controller)) yield { k: 'upgrade' };
     }
@@ -408,5 +462,9 @@ function occupiedWork(creep) {
     return true;
 }
 creep_Helper.occupiedWork = occupiedWork;
+creep_Helper.helpersIn = helpersIn;
+creep_Helper.helperDemand = helperDemand;
+creep_Helper.yieldSource = yieldSource;
+creep_Helper.claimed = claimed;
 
 module.exports = creep_Helper;

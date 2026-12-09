@@ -78,3 +78,36 @@ test('RCL8 rooms can get an on-demand salvager, which retires after 100 idle tic
     salvager.run(creep);
     assert.equal(died, true);
 });
+
+test('a far mule keeps off the miner\'s tile: the one open tile by the source (shardSeason E18S21 42,24), or the container\'s', () => {
+    const { h, g, pos } = setup();
+    // Source at 42,24; open beside it only 41,23 (the container site). Everything else round it is wall.
+    const open = new Set(['41,23', '40,22', '40,23', '40,24', '41,22', '39,25', '39,24']);
+    const room = { name: 'R', find: () => [], getTerrain: () => ({ get: (x, y) => (open.has(x + ',' + y) ? 0 : g.TERRAIN_MASK_WALL) }),
+        lookForAt: () => [] };
+    g.Game.rooms.R = room;
+    g.Game.flags.HFarMining = { pos: pos(42, 24) };
+    const moves = [], travels = [];
+    const mule = (x, y) => ({ name: 'm', room, pos: Object.assign(pos(x, y), { lookFor: () => (x === 41 && y === 23 ? [{ structureType: g.STRUCTURE_CONTAINER }] : []),
+        getDirectionTo: (tx, ty) => tx + ',' + ty }), ticksToLive: 1000,
+        memory: { targetFlag: 'HFarMining', storing: false, homeRoom: 'H', deathWarn: 0 }, store: storeOf({}, 1000), getActiveBodyparts: () => 20,
+        move: d => moves.push(d), travelTo: (t, o) => travels.push([t.pos ? t.pos.x : t.x, o && o.range]), pickup: () => g.OK, withdraw: () => g.OK });
+    const farMule = h.load('creep.farMule');
+    farMule.run(mule(41, 23), true);
+    assert.equal(moves.length, 1, 'on the container site: steps off');
+    assert.notEqual(moves[0], '41,23');
+    assert.equal(Math.max(Math.abs(+moves[0].split(',')[0] - 42), Math.abs(+moves[0].split(',')[1] - 24)), 2, 'two from the source');
+    moves.length = 0;
+    farMule.run(mule(39, 25), true);
+    assert.deepEqual(moves, [], 'clear of it: no step');
+    assert.deepEqual(travels.pop(), [42, 2], 'and it waits 2 from the source, not beside it');
+    // With a container: off its tile, onto one still beside it.
+    const container = { id: 'c', structureType: g.STRUCTURE_CONTAINER, pos: pos(41, 23), store: { energy: 0, getUsedCapacity: () => 0 } };
+    g.Game.getObjectById = id => (id === 'c' ? container : null);
+    const m = mule(41, 23);
+    m.memory.containerTarget = 'c';
+    farMule.run(m, true);
+    assert.equal(moves.length, 1);
+    const [tx, ty] = moves[0].split(',').map(Number);
+    assert.ok(Math.max(Math.abs(tx - 41), Math.abs(ty - 23)) === 1, 'still beside the container: ' + moves[0]);
+});

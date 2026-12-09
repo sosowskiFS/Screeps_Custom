@@ -31,9 +31,11 @@
 // Rooms that never had a closed ring get only the last two (and tower.Operate's proximity rule).
 //
 // Reserved safe mode: the game allows one room in safe mode per shard at a time, for 20,000 ticks.
-// Where one room is clearly the shard's most developed (the only one at the top RCL, RCL6+), the
-// shard's safe mode is kept for it: no other room there activates one (they latch guard squads
-// instead). Memory.safeModeReserve = a room name overrides the choice; false turns it off.
+// Memory.safeModeReserve = a room name keeps the shard's safe mode for that room: no other room there
+// activates one (they latch guard squads instead). Only when set by hand: it used to be kept for the
+// shard's one most developed room (the only one at the top RCL, RCL6+) by default, and shardSeason
+// E15S21 (a real room, not a decoy) was wiped extension by extension with its charges unused, the
+// shard's safe mode kept for E18S22 (RCL6). Decoys (system.bait) never take it, reserved or not.
 const stage = require('room.stage');
 const runtimeCache = require('runtime.cache');
 
@@ -296,16 +298,10 @@ function lastResort(room) {
 
 // The room the shard's safe mode is kept for, or null.
 function reservedRoom() {
-    if (Memory.safeModeReserve === false) return null;
-    if (typeof Memory.safeModeReserve === 'string' && Game.rooms[Memory.safeModeReserve]) return Memory.safeModeReserve;
-    let top = 0, at = [];
-    for (const name in Game.rooms) {
-        const c = Game.rooms[name].controller;
-        if (!c || !c.my || require('system.bait').isBait(name)) continue;
-        const level = c.level || 0;
-        if (level > top) { top = level; at = [name]; } else if (level === top) at.push(name);
-    }
-    return top >= 6 && at.length === 1 ? at[0] : null;
+    const name = Memory.safeModeReserve;
+    if (typeof name !== 'string') return null;
+    const room = Game.rooms[name];
+    return room && room.controller && room.controller.my ? name : null;
 }
 function mayActivate(room) {
     const reserved = reservedRoom();

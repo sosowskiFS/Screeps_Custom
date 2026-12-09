@@ -269,10 +269,18 @@ function theirsInSight(roomName) {
 // harass it (a contested or lost record of another home's is left to them). shardSeason (2026-12-07):
 // Shylo132 owns E16S22, reserves E16S23, E15S23 and E15S19 and mines E15S22, and has struck our remotes
 // round E18S22 and E15S21 (E18S21: 9 strikes) until none was mined. E18S22 takes the three south of
-// E15S21; E15S21 takes E15S19 (as asked).
+// E15S21; E15S21 takes E15S19 (as asked). Cancelled 2026-12-09 with all harassing there (STOPPED).
 const ORDERS = {
-    shardSeason: { E16S23: ['E18S22'], E15S23: ['E18S22'], E15S22: ['E18S22'], E15S19: ['E15S21'] },
+    shardSeason: {},
 };
+
+// Shards where we harass nobody: no harassers, contest reservers or decoy guards are ordered, and the
+// harassers still out go home and are recycled (creep.harasser). shardSeason (2026-12-09): E15S21 was
+// wiped by Shylo132 and given up; E18S22 is left alone.
+const STOPPED = ['shardSeason'];
+function stopped() {
+    return STOPPED.includes(Game.shard && Game.shard.name);
+}
 function orderedRooms(homeName) {
     const table = ORDERS[Game.shard && Game.shard.name] || {};
     return Object.keys(table).filter(room => table[room].includes(homeName));
@@ -285,6 +293,7 @@ function ordered(room) {
 // Spawning hook (system.spawning): { kind, body, room, name, memory } for this home, or null.
 function spawnOrder(homeName) {
     if (Game.time % 100 === 0) expire();
+    if (stopped()) return null;
     const governor = require('runtime.cpuGovernor');
     if (!governor.allows('harasser')) return null;
     const home = Game.rooms[homeName];
@@ -360,4 +369,4 @@ function spawned(room, kind) {
 }
 
 module.exports = { observeDecoy, decoyHome, decoyGuards, DECOY_RANGE, spawned, observe, contest, white, spawnOrder, body, reserverBody, reserverOrder, minerHome, expire,
-    STRONG, ORDERS, orderedRooms, harassGap, LOST_TTL, HARASS_GAP, MAX_GAP_FACTOR, CONTEST_TTL, RESERVER_GAP };
+    STRONG, ORDERS, orderedRooms, stopped, STOPPED, harassGap, LOST_TTL, HARASS_GAP, MAX_GAP_FACTOR, CONTEST_TTL, RESERVER_GAP };

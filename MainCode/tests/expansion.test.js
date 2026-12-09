@@ -353,3 +353,28 @@ test('persistent world: no highway or crossroads bonus', () => {
     assert.equal(s.corner, undefined);
     assert.equal(s.score, 3, "distance 3 only");
 });
+
+test('shardSeason E15S21, wiped and unclaimed by hand, is never claimed again; only on that shard', () => {
+    const { g, expansion, candidate } = setup();
+    const ctx = { mine: ['E10N10'], me: 'me', bad: {} };
+    g.Game.shard = { name: 'shardSeason' };
+    assert.match(expansion.invalidReason('E15S21', candidate, ctx), /given up for good/);
+    g.Game.shard = { name: 'shard2' };
+    assert.doesNotMatch(expansion.invalidReason('E15S21', candidate, ctx) || '', /given up/);
+});
+
+test('a helper near the end of its life does not count: its replacement is ordered in time to arrive as it dies (shardSeason E19S19)', () => {
+    const { g, expansion } = setup();
+    expansion.run();
+    expansion.claimed('E14N10');
+    g.Memory.expansion.guardTrip = 200;
+    const s = g.Memory.expansion;
+    const helper = ttl => ({ ticksToLive: ttl, memory: { priority: 'helper', destination: 'E14N10' } });
+    g.Game.creeps = {};
+    for (let i = 0; i < 6; i++) g.Game.creeps['h' + i] = helper(1000);
+    assert.equal(expansion.helpersOnStation(s, 'E10N10'), 6);
+    g.Game.creeps.h0 = helper(250);   // spawn 96 + trip 200 + margin: not there in time
+    assert.equal(expansion.helpersOnStation(s, 'E10N10'), 5, 'the dying one is replaced now');
+    g.Game.creeps.h6 = Object.assign(helper(undefined), { spawning: true });
+    assert.equal(expansion.helpersOnStation(s, 'E10N10'), 6, 'its replacement spawning: counted');
+});

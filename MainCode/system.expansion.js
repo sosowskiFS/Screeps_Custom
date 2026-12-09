@@ -352,7 +352,16 @@ function known(name) {
 // ---------------------------------------------------------------- candidates
 
 // Why a room is not a candidate (null = valid apart from the plan check and route).
+// Rooms never to be claimed again, per shard (the failed-recently cooldown runs out). shardSeason E15S21
+// (2026-12-09): wiped by Shylo132 from E16S22 next door, and unclaimed by hand.
+const NEVER = { shardSeason: ['E15S21'] };
+function never(name) {
+    const list = NEVER[Game.shard && Game.shard.name];
+    return !!list && list.includes(name);
+}
+
 function invalidReason(name, entry, ctx) {
+    if (never(name)) return 'given up for good';
     if (!entry || !fresh(entry, INTEL_MAX_AGE)) return 'no intel';
     if (!require('room.status').open(name)) return 'closed (cannot be entered)';
     if (!entry.c) return entry.o ? 'owned by ' + entry.o : (entry.n >= 2 ? 'no controller' : 'fewer than 2 sources');
@@ -726,7 +735,7 @@ function spawnOrder(roomName) {
         if (guardWanted(s, roomName)) return { type: 'roomGuard', target: s.t };
         // All RCL5 structures built: its own miners take full sources, no more helpers (room.stage).
         const helpers = !require('room.stage').rcl5Built(s.t);
-        if (helpers && countFor('helper', s.t) < HELPERS) return { type: 'helper', target: s.t, max: HELPERS };
+        if (helpers && helpersOnStation(s, roomName) < HELPERS) return { type: 'helper', target: s.t, max: HELPERS };
         if (supplyWanted(s.t, roomName) && countFor('supportHauler', s.t) < HAULERS) return { type: 'supportHauler', target: s.t, max: HAULERS };
         return helpers ? { type: 'helper', target: s.t, max: HELPERS } : null;
     }
@@ -748,6 +757,25 @@ function guardWanted(s, sponsorName) {
         if (c.memory && c.memory.priority === 'roomGuard' && c.memory.destination === s.t) ttls.push(Infinity);
     }
     return !guard.covered(ttls, lead);
+}
+
+// Helpers for the room that will still be there when a new one would arrive: one with less life left than a
+// helper takes to spawn and walk there (the guards' measured trip, else 50 ticks a room) is not counted, so its
+// replacement is ordered in time. Counted only once dead, the next arrived 250-300 ticks after it, and
+// shardSeason E19S19 ran on 2-4 of its 6 while its sources refilled with up to 1,400 energy unmined.
+const HELPER_BODY = 32;
+function helpersOnStation(s, sponsorName) {
+    const lead = require('creep.roomGuard').leadTime(HELPER_BODY, s.guardTrip, linear(sponsorName, s.t));
+    let n = 0;
+    for (const name in Game.creeps) {
+        const c = Game.creeps[name], m = c.memory;
+        if (m.destination !== s.t || (m.priority !== 'helper' && m.priority !== 'helperNearDeath')) continue;
+        if (c.spawning || !(c.ticksToLive <= lead)) n++;
+    }
+    for (const c of require('runtime.cache').pendingCreeps()) {
+        if (c.memory && c.memory.priority === 'helper' && c.memory.destination === s.t) n++;
+    }
+    return n;
 }
 
 function countFor(role, roomName) {
@@ -806,6 +834,7 @@ function report(limit = 10) {
 }
 
 module.exports = {
+    helpersOnStation,
     run, budget, sponsors, sponsorFit, scoutFit, scoutHomes, coverage, pickSponsor, candidates, invalidReason, score, remotePotential, planCheck, seasonBonus, cornerDistance,
     record, observe, observeRequest, scoutTargets, spawnOrder, claimed, claimFailed, pruneIntel, report, supplyWanted,
     onOwn, SEASON, parse, format, linear, around, HARASSER_KEY, CPU_MARGIN, HELPERS, HAULERS, COVERAGE, SCAN_PATIENCE, SPACING,

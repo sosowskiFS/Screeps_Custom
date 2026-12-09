@@ -20,21 +20,34 @@ const LOW_HITS = 0.35;
 const PARK_RANGE = 3;
 
 function pos(x, y, room) { return new RoomPosition(x, y, room); }
-// Target room paths: every rampart and structure blocks.
-function noRamparts(room) {
+// The target room's tiles no path of ours may cross (combat.siege.standable: every rampart, wall and structure),
+// once per tick per room: a list of keys.
+function blocked(room) {
     const v = siege.viewOf(room);
-    if (v._noRamparts) return v._noRamparts;
-    const m = new PathFinder.CostMatrix();
-    for (let k = 0; k < 2500; k++) {
-        const [x, y] = siege.XY(k);
-        m.set(x, y, siege.standable(v, k) ? (v.terrain[k] === 2 ? 10 : 2) : 255);
-    }
-    return (v._noRamparts = m);
+    if (v._blockedTiles) return v._blockedTiles;
+    const out = [];
+    for (let k = 0; k < 2500; k++) if (!siege.standable(v, k)) out.push(k);
+    return (v._blockedTiles = out);
+}
+// Paths through the target room cross no rampart or structure, planned the same way from wherever the creep is:
+// Traveler's own matrix there (roads, exit tiles' cost, creeps) with those tiles blocked on top. The rule was
+// applied only once inside, on a matrix of its own (roads at plain cost, exits free), so outside the base's
+// roads looked cheap and inside they didn't: E17N43's campers and looters, in from the north at 35-38,0, planned
+// back out and round to the west, were carried over the border, planned straight back in, and flipped over the
+// border every tick for hundreds of ticks (2026-12-09).
+function targetCallback(creep) {
+    const name = creep.memory.destination, room = name && Game.rooms[name];
+    if (!room) return undefined;
+    return (roomName, matrix) => {
+        if (roomName !== name) return undefined;
+        const m = matrix || new PathFinder.CostMatrix();
+        for (const k of blocked(room)) { const [x, y] = siege.XY(k); m.set(x, y, 255); }
+        return m;
+    };
 }
 function go(creep, target, range) {
-    const room = creep.room;
-    const inTarget = room.name === creep.memory.destination;
-    creep.travelTo(target, Object.assign({ range }, inTarget ? { roomCallback: name => name === room.name ? noRamparts(room).clone() : undefined } : {}));
+    const cb = targetCallback(creep);
+    creep.travelTo(target, Object.assign({ range }, cb ? { roomCallback: cb } : {}));
 }
 function healSelf(creep) {
     if (creep.hits < creep.hitsMax && creep.getActiveBodyparts(HEAL)) creep.heal(creep);
@@ -47,8 +60,12 @@ function hostiles(room) {
 function camper(creep, o) {
     const target = o.target;
     if (creep.room.name !== target) {
-        // On the way: fight only what comes close, then carry on.
-        if (!tactics.fight(creep, { transit: true })) go(creep, pos(25, 25, target), 20);
+        // On the way: fight only what comes close, then carry on. With the room in sight, straight for where it
+        // will park (as inside: making for the room's middle, it came in by a border whose way to its spot led back
+        // out, and flipped over it every tick, E17N43 2026-12-09).
+        const there = Game.rooms[target];
+        const spot = there && parkSpot(creep, o, there);
+        if (!tactics.fight(creep, { transit: true })) go(creep, spot || pos(25, 25, target), spot ? PARK_RANGE : 20);
         healSelf(creep);
         return;
     }

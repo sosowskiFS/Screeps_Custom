@@ -15,7 +15,7 @@
 // the squad losing hits LOSING_TICKS ticks running (split fire the healing doesn't keep up with),
 // backs the whole quad off to the safest spot (out of the room if none is safe) until all are healed.
 //
-// Targets, in order: armed creeps in range not on a rampart; its structures with no rampart over them
+// Targets, in order: creeps in range not on a rampart (armed ones first); its structures with no rampart over them
 // that the quad can get to; the plan's barriers (the way in); then the ramparts over its towers, its
 // spawns, the rest. Mass attack when beside the target or when it does more.
 // Ramparts are never walked on, open or not: the target room's matrix blocks every one.
@@ -47,6 +47,7 @@ const DISMANTLE_FLOOR = 0.85; // a dismantler heals (and stops dismantling) once
 // the camp phase), only the ramparts over them, after every other.
 const BREAK_PRIORITY = { tower: 0, spawn: 1, storage: 9, terminal: 9 };
 const NEAR_STEPS = 40;        // "immediately accessible": an unramparted structure the quad can get to without breaking anything
+const NEARBY_STEPS = 10;      // ...this close, for dismantlers any spot that holds will do (otherwise only one its healing alone covers)
 // Spots are judged on 25% more than the damage seen coming: a member that drops even once loses its front
 // TOUGH until healed back to full, and the next volley lands on it in full.
 const SAFETY = 1.25;
@@ -194,7 +195,7 @@ function massHits(target) {
     if (target.structureType) return !!target.owner;
     return true;
 }
-// One shot a member: armed creeps not on ramparts first, then unramparted structures, then `wall`
+// One shot a member: creeps not on ramparts first (armed ones first), then unramparted structures, then `wall`
 // (the barrier the squad works on), then the plan's barriers and the ramparts over its core.
 function fire(members, room, wall) {
     if (wall && siege.spared(wall)) wall = null;   // its rampart gone: left for the looters
@@ -217,8 +218,9 @@ function fire(members, room, wall) {
         c._dismantling = false;
         if (!c.getActiveBodyparts || !c.getActiveBodyparts(WORK) || !c.dismantle) continue;
         const beside = list => list.filter(o => range(c, o) <= 1);
-        let t = wall && range(c, wall) <= 1 ? wall : null;
-        if (!t) t = beside(structures).filter(open).sort((a, b) => a.hits - b.hits)[0];
+        // Open structures beside it first (a few ticks each), then the wall it works on.
+        let t = beside(structures).filter(open).sort((a, b) => a.hits - b.hits)[0];
+        if (!t && wall && range(c, wall) <= 1) t = wall;
         const barriers = beside(structures.filter(s => s.structureType === STRUCTURE_RAMPART)).concat(beside(walls));
         if (!t) t = barriers.filter(b => planned.has(b.pos.x * 50 + b.pos.y)).sort((a, b) => a.hits - b.hits)[0];
         if (!t) t = barriers.filter(b => cores.some(s => s.pos.x === b.pos.x && s.pos.y === b.pos.y)).sort((a, b) => a.hits - b.hits)[0];
@@ -229,8 +231,11 @@ function fire(members, room, wall) {
         if (!c.getActiveBodyparts(RANGED_ATTACK)) continue;
         const near = (list, r = 3) => list.filter(o => range(c, o) <= r);
         let target = null;
-        const creeps = near(hostiles).filter(h => !intel.onRampart(h) && (intel.assess(h).dps || intel.assess(h).heal));
-        if (creeps.length) target = creeps.sort((a, b) => a.hits - b.hits)[0];
+        // Any creep of his in range off a rampart, armed ones (or healers) first, then the weakest. Only armed
+        // ones were shot: E17N43's filler kept refilling the tower the dismantlers were breaking (2026-12-08).
+        const armed = h => (intel.assess(h).dps || intel.assess(h).heal ? 1 : 0);
+        const creeps = near(hostiles).filter(h => !intel.onRampart(h));
+        if (creeps.length) target = creeps.sort((a, b) => armed(b) - armed(a) || a.hits - b.hits)[0];
         if (!target) {
             target = near(structures).filter(open).sort((a, b) => corePriority(a) - corePriority(b) || a.hits - b.hits)[0];
         }
@@ -439,8 +444,13 @@ function choose(members, room, v, o, live, heal, close = false, reckless = false
     // walking further into the towers' reach for an extractor is how a member is lost (a member hit once
     // has lost its front TOUGH, and the next volley lands in full). A "no worse than here" rule let the
     // quad creep inland a tile at a time (E27N36 in the test engine).
-    const easy = s => s.dist === 0 || s.worst <= heal;
+    // Dismantlers, nearby (NEARBY_STEPS): the same test as the spots it breaks walls from (safe: what lands is
+    // held, the 25% margin kept) is enough. E17N43's dismantlers ground on the tower's 29M rampart with labs and
+    // extensions (500-1,000 hits, a tick or two each for them) six tiles off, their spots hotter than the healing
+    // alone (2026-12-08, the user's rule). A ranged quad keeps to the stricter rule: it kills them far slower,
+    // and shoots those within 3 of its wall anyway.
     const work = members.some(m => m.getActiveBodyparts && m.getActiveBodyparts(WORK) > 0);
+    const easy = s => s.dist === 0 || s.worst <= heal || (work && s.dist <= NEARBY_STEPS);
     let best = null;
     for (const s of v.structures) {
         if (s.ramparted || siege.spared(s)) continue;

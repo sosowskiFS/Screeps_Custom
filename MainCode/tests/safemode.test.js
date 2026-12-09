@@ -79,3 +79,11 @@ test('no attempt (and no failed-attempt spam) while the controller is attack-blo
     s.run();
     assert.deepEqual(s.activated, []);
 });
+
+test('a young room hit beside a more developed room of ours still gets safe mode (shardSeason E15S21 beside RCL6 E18S22)', () => {
+    const s = setup({ log: [attack('raider', 'extension')], objects: { extension: { my: true, structureType: 'extension', pos: { roomName: 'E29N36' } } } });
+    s.g.Game.rooms.E1N1.controller.level = 6;
+    s.g.Game.rooms.E1N1.storage = {};
+    s.run();
+    assert.deepEqual(s.activated, ['E29N36']);
+});

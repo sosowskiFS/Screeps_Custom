@@ -201,3 +201,26 @@ test('power healers stay after the bank falls to heal damaged collectors, and us
     heal.run(healer);
     assert.deepEqual(plain(intents), [['heal', 'attacker']]);
 });
+
+test('an idle remote guard heals hurt allies in its room only: it does not follow them home (shardSeason E18S21)', () => {
+    const { h, g, pos, creep, intents } = setup();
+    const tactics = h.load('combat.tactics');
+    tactics.fight = () => false;
+    tactics.regroup = () => false;
+    tactics.rally = () => false;
+    const farMining = h.load('creep.farMining');
+    const room = { name: 'R', find: () => [] };
+    g.Game.flags.GFarGuard = { name: 'GFarGuard', pos: pos(25, 25, 'R') };
+    const mule = { id: 'mule', hits: 3000, hitsMax: 4000, room: { name: 'H' }, pos: pos(27, 1, 'H') };
+    g.Game.getObjectById = id => (id === 'mule' ? mule : null);
+    const guard = creep({ body: body(['ranged_attack', 'heal', 'move'], 0), hitsMax: 300, room, pos: pos(25, 25, 'R'),
+        memory: { priority: 'farGuard', targetFlag: 'GFarGuard', destination: 'R', homeRoom: 'H', hurtAllies: ['mule'], lastAllyCheck: g.Game.time, disabledNotify: true } });
+    guard.pos.isEqualTo = p => p.x === 25 && p.y === 25;
+    farMining.run(guard);
+    assert.deepEqual(plain(intents), [], 'the hurt mule has left for home: the guard stays at its post');
+    // Back in the room, 3 off: it heals it from there, staying in the room.
+    mule.room = room;
+    mule.pos = pos(28, 25, 'R');
+    farMining.run(guard);
+    assert.deepEqual(plain(intents), [['travelTo', 'mule'], ['rangedHeal', 'mule']]);
+});

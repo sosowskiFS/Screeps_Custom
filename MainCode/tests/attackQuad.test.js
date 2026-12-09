@@ -551,6 +551,33 @@ test('fire: armed creeps off ramparts first, then unramparted structures, then t
     assert.ok(onRampart);
 });
 
+test('fire: an unarmed creep of his in range off a rampart (a tower filler) is shot before structures; armed ones still first', () => {
+    const w = world('E25N31');
+    formed(w);
+    const [a] = w.ours;
+    const intents = [];
+    for (const c of w.ours) { c.rangedAttack = t => intents.push([c.name, 'shoot', t.id || t.name]); c.rangedMassAttack = () => intents.push([c.name, 'mass']); }
+    const wall = w.structures.filter(s => s.structureType === 'rampart' && s.pos.getRangeTo(a) <= 3)[0];
+    w.structures.push({ id: 'ext', structureType: 'extension', pos: new w.Pos(a.pos.x, a.pos.y - 2, w.room.name), hits: 1000, owner: { username: 'Harabi' } });
+    // A filler (CARRY/MOVE), two tiles off on open ground.
+    const filler = w.defender(a.pos.x - 2, a.pos.y);
+    filler.body = Array(20).fill(0).map((_, i) => ({ type: i % 2 ? 'move' : 'carry', hits: 100 }));
+    w.g.Game.time++;
+    w.quad.fire([a], w.room, wall);
+    assert.deepEqual(intents.pop(), ['m0', 'shoot', filler.id], 'the filler, not the extension');
+    // On a rampart it is left alone (the rampart would take the shot).
+    filler.pos = new w.Pos(wall.pos.x, wall.pos.y, w.room.name);
+    w.g.Game.time++;
+    w.quad.fire([a], w.room, wall);
+    assert.deepEqual(intents.pop(), ['m0', 'shoot', 'ext']);
+    // An armed one in range too: the armed one first, though the filler has fewer hits.
+    filler.pos = new w.Pos(a.pos.x - 2, a.pos.y, w.room.name); filler.hits = 500;
+    const armed = w.defender(a.pos.x + 2, a.pos.y + 2);
+    w.g.Game.time++;
+    w.quad.fire([a], w.room, wall);
+    assert.deepEqual(intents.pop(), ['m0', 'shoot', armed.id]);
+});
+
 test('heal: the most hurt first, otherwise the member most exposed', () => {
     const w = world('E25N31');
     formed(w);
@@ -2222,4 +2249,155 @@ test('forming up: two after each other\'s tiles change places; one in the way st
     const at = [mk('p', 10, 10), mk('q', 11, 10), mk('r', 10, 11), mk('s', 11, 11)];
     assert.equal(JSON.stringify(formation.assign(at, tiles)), '{"p":0,"q":1,"r":2,"s":3}');
     assert.deepEqual(formation.assign(at, tiles, (m, i) => (m.name === 'p' ? i === 3 : true)).p, 3);
+});
+
+test('a dismantler quad breaks an open structure nearby before going back to its wall, though its spot is hotter than the healing alone; nobody dies', () => {
+    const w = world('E17N43');
+    const v = w.siege.viewOf(w.room);
+    v.defense = { cap: 0, plain: 0, boosted: 0, boostShare: 0 }; delete v._plan;
+    const body = w.siege.prepare(v, { kind: 'dismantle' }).body;
+    const x = world('E17N43', { body });
+    const xv = x.siege.viewOf(x.room);
+    xv.defense = { cap: 0, plain: 0, boosted: 0, boostShare: 0 }; delete xv._plan;
+    const { spot } = formed(x);
+    assert.equal(spot.x + ',' + spot.y, '22,3', 'by the north wall');
+    // A lab of his four steps west along the outside of the ring: every spot beside it takes over the squad's
+    // 2,016 healing from the towers (2,070 at best), within what its TOUGH and healing hold.
+    const lab = { id: 'lab', structureType: 'lab', pos: new x.Pos(18, 6, 'E17N43'), hits: 500, hitsMax: 500, owner: { username: 'Harabi' }, my: false };
+    x.structures.push(lab);
+    let brokenAt = null;
+    for (let t = 0; t < 40 && brokenAt === null; t++) { x.tick(); if (lab.hits <= 0) brokenAt = t; }
+    assert.ok(brokenAt !== null && brokenAt <= 15, 'the lab broken first: ' + lab.hits + ' at ' + x.ours.map(c => c.pos.x + ',' + c.pos.y).join(' '));
+    // Then back to the wall.
+    const before = x.log.dismantled || 0;
+    for (let t = 0; t < 30; t++) x.tick();
+    assert.ok((x.log.dismantled || 0) - before > 30000, 'back on the wall: ' + ((x.log.dismantled || 0) - before));
+    assert.equal(x.log.deaths, 0);
+});
+
+test('a dismantler beside its wall and an open structure takes the structure first, then the wall', () => {
+    const w = world('E17N43');
+    const v = w.siege.viewOf(w.room);
+    v.defense = { cap: 0, plain: 0, boosted: 0, boostShare: 0 }; delete v._plan;
+    const body = w.siege.prepare(v, { kind: 'dismantle' }).body;
+    w.siege.OFFSETS.forEach((_, i) => w.member(i, 20, 20, body));
+    const [d] = w.ours;
+    const wall = w.structures.find(s => s.structureType === 'rampart');
+    d.pos = new w.Pos(wall.pos.x, wall.pos.y - 1, 'E17N43');
+    const got = [];
+    d.dismantle = t => { got.push(t.id); return 0; };
+    const ext = { id: 'ext', structureType: 'extension', pos: new w.Pos(wall.pos.x + 1, wall.pos.y - 2, 'E17N43'), hits: 1000, hitsMax: 1000, owner: { username: 'Harabi' }, my: false };
+    w.structures.push(ext);
+    w.quad.fire([d], w.room, wall);
+    assert.deepEqual(got, ['ext']);
+    ext.hits = 0;
+    w.g.Game.time++;
+    w.quad.fire([d], w.room, wall);
+    assert.deepEqual(got, ['ext', wall.id]);
+});
+
+test('assault: declaimers start once every tower is destroyed and the controller can be walked to; not with a tower standing, the controller sealed, or an armed creep of his about', () => {
+    const w = world('E17N43');
+    const { g } = w;
+    g.Memory.attackQuads = undefined;
+    w.attack.command('HOME', 'E17N43');
+    w.hostiles.length = 0;
+    w.attack.run();
+    const o = w.attack.order('E17N43');
+    const towers = w.structures.filter(s => s.structureType === 'tower');
+    const ring = w.structures.filter(s => s.structureType === 'rampart' || s.structureType === 'constructedWall');
+    // His towers standing: nothing.
+    g.Game.time++; w.attack.run();
+    assert.equal(o.phase, 'assault');
+    assert.equal(w.attack.assaultDeclaim(o), false);
+    // Towers gone, but the controller still inside the ring: nothing.
+    for (const t of towers) t.hits = 0;
+    g.Game.time++; w.attack.run();
+    assert.equal(o.intel.towersLeft, 0);
+    assert.equal(o.intel.controllerOpen, false, 'sealed by the ring');
+    assert.equal(w.attack.declaimerDue(o), false);
+    // The ring broken (his spawns, extensions and labs still standing: still the assault): a declaimer.
+    for (const s of ring) s.hits = 0;
+    g.Game.time++; w.attack.run();
+    assert.equal(o.phase, 'assault', 'structures left to break');
+    assert.equal(o.intel.controllerOpen, true);
+    const req = w.attack.spawnOrder('HOME');
+    assert.ok(req && req.memory.attackRole === 'declaimer' && req.memory.priority === 'attackDeclaimer', JSON.stringify(req && req.memory) + ' ' + o.status);
+    assert.equal(req.body.filter(p => p === 'claim').length, 19);
+    // One out: no other.
+    w.creep('d1', 26, 18, req.memory, req.body);
+    g.Game.time++; w.attack.run();
+    assert.equal(w.attack.declaimerDue(o), false, 'one on its way');
+    // Its attack lands: counted, and the next waits for the block to run out.
+    w.attack.attacked('E17N43');
+    assert.equal(o.declaims, 1);
+    // An armed creep of his seen: no declaimer for SECURE_TICKS.
+    delete g.Game.creeps.d1;
+    const guard = w.defender(30, 30);
+    g.Game.time++; w.attack.run();
+    assert.equal(w.attack.assaultDeclaim(o), false, 'armed creep about');
+    guard.hits = 0;
+    for (let t = 0; t < 50; t++) { g.Game.time++; w.attack.run(); }
+    assert.equal(w.attack.assaultDeclaim(o), true, 'quiet again');
+    // Declaimed in the assault: the order ends 'declaimed'.
+    w.room.controller.owner = undefined;
+    g.Game.time++; w.attack.run();
+    assert.equal(w.attack.order('E17N43'), undefined);
+    assert.equal(g.Memory.attackQuads.done[0].result, 'declaimed');
+});
+
+test('campers, looters and declaimers plan through the target the same way from outside as inside: his ramparts blocked on Traveler\'s own matrix (roads, exit costs kept)', () => {
+    const w = world('E17N43');
+    const { g } = w;
+    const campMod = w.h.load('creep.attackCamp');
+    const rampart = w.structures.find(s => s.structureType === 'rampart');
+    const opts = [];
+    const mk = (name, roomObj, x, y) => {
+        const c = w.creep(name, x, y, { priority: 'attackLooter', attackRole: 'looter', homeRoom: 'HOME', destination: 'E17N43' }, ['carry', 'move'], roomObj);
+        c.travelTo = (t, o) => { opts.push(o); return 0; };
+        return c;
+    };
+    const outside = mk('out', w.next('E17N44'), 35, 49);
+    const inside = mk('in', w.room, 35, 1);
+    campMod.go(outside, new w.Pos(30, 15, 'E17N43'), 1);
+    campMod.go(inside, new w.Pos(30, 15, 'E17N43'), 1);
+    assert.ok(opts.every(o => typeof o.roomCallback === 'function'), 'a callback from outside too');
+    for (const o of opts) {
+        // Traveler's matrix for the target: a road at 1, an exit tile at 10.
+        const m = new g.PathFinder.CostMatrix();
+        m.set(31, 14, 1); m.set(35, 0, 10);
+        const out = o.roomCallback('E17N43', m);
+        assert.equal(out.get(rampart.pos.x, rampart.pos.y), 255, 'his rampart blocked');
+        assert.equal(out.get(31, 14), 1, 'road cost kept');
+        assert.equal(out.get(35, 0), 10, 'exit cost kept');
+        assert.equal(o.roomCallback('E17N44', m), undefined, 'other rooms: Traveler\'s own');
+    }
+});
+
+test('looters and campers next door head for their own goal in the target (the store they keep, the park spot), not its middle: the same goal outside and in', () => {
+    const { w, g, o } = camp();
+    const looterMod = w.h.load('creep.attackLooter');
+    const campMod = w.h.load('creep.attackCamp');
+    w.h.load('combat.intel').roomIntel = () => ({ threats: [] });
+    const store = (id, x, y, n) => ({ id, structureType: id === 'term' ? 'terminal' : 'storage', pos: new w.Pos(x, y, 'E17N43'), hits: 3000, owner: { username: 'Harabi' }, my: false,
+        store: { XKHO2: n, getUsedCapacity() { return n; } } });
+    const terminal = store('term', 30, 15, 20000), storage = store('stor', 36, 2, 500);
+    w.structures.push(terminal, storage);
+    for (const s of w.structures) if (s.structureType === 'rampart' && ((s.pos.x === 30 && s.pos.y === 15) || (s.pos.x === 36 && s.pos.y === 2))) s.hits = 0;
+    o.camp.inSince = g.Game.time - 100;
+    const stage = w.next('E17N44');
+    const lt = w.creep('lt', 35, 49, { priority: 'attackLooter', attackRole: 'looter', homeRoom: 'HOME', destination: 'E17N43' }, ['carry', 'move'], stage);
+    lt.store = { getUsedCapacity: () => 0, getFreeCapacity: () => 100 };
+    looterMod.run(lt);
+    assert.deepEqual(lt.calls.find(x => x[0] === 'travel'), ['travel', 30, 15, 1], 'outside: straight for the terminal (the most in it)');
+    // In, by the north edge, with the small storage nearer: still the terminal (kept until empty).
+    lt.room = w.room; lt.pos = new w.Pos(35, 1, 'E17N43'); lt.calls.length = 0;
+    looterMod.run(lt);
+    assert.deepEqual(lt.calls.find(x => x[0] === 'travel'), ['travel', 30, 15, 1], 'inside: the same store');
+    // A camper outside: for its park spot (the first parks by the controller), as it would inside.
+    const cp = w.creep('cp', 35, 49, { priority: 'attackCamper', attackRole: 'camper', homeRoom: 'HOME', destination: 'E17N43' }, ['ranged_attack', 'move'], stage);
+    w.h.load('combat.tactics').fight = () => false;   // nothing to fight next door
+    campMod.camper(cp, o);
+    const ctl = w.room.controller.pos;
+    assert.deepEqual(cp.calls.find(x => x[0] === 'travel'), ['travel', ctl.x, ctl.y, 3]);
 });

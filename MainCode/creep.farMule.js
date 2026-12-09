@@ -54,7 +54,10 @@ let creep_farMule = {
             }
 
             let targetContainer = Game.getObjectById(creep.memory.containerTarget);
-            if (targetContainer && creep.pos.isNearTo(targetContainer) && !readyToWithdraw(creep, targetContainer, carryCapacity - carryUsed)) {
+            // Never on the miner's tile (minerTile): it steps off first.
+            if (creep.room.name === workRoom && offMinerTile(creep, targetFlag, targetContainer)) {
+                // stepped aside this tick
+            } else if (targetContainer && creep.pos.isNearTo(targetContainer) && !readyToWithdraw(creep, targetContainer, carryCapacity - carryUsed)) {
                 // Parked at a container the miner is still filling: wait instead of
                 // paying for a small withdraw every tick.
             } else if (targetContainer) {
@@ -75,9 +78,10 @@ let creep_farMule = {
                     }
                 }
             } else {
-                // Travel to flag position to find container
+                // No container yet: wait 2 tiles from the source (MINE_CLEAR), off its tiles, picking up
+                // what the miner drops (collectSalvage) from there.
                 if (targetFlag) {
-                    creep.travelTo(targetFlag);
+                    creep.travelTo(targetFlag, { range: MINE_CLEAR });
                 } else {
                     // Fallback: travel to destination room center
                     creep.travelTo(new RoomPosition(25, 25, creep.memory.destination));
@@ -113,6 +117,42 @@ let creep_farMule = {
         }
     }
 };
+
+// The tiles a miner works from are its own: the container's tile (built, or a site beside the source), and
+// with no container at all, every tile beside the source. A mule waiting there kept the miner out: shardSeason
+// E18S21's source at 42,24 has one open tile beside it (41,23, its container site), and a mule waiting
+// within 1 of the source stood on it while the miner stood 3 tiles off. True when it stepped away.
+const MINE_CLEAR = 2;
+function minerTile(creep, source, container) {
+    if (container) return creep.pos.x === container.pos.x && creep.pos.y === container.pos.y;
+    if (!creep.pos.inRangeTo(source, 1)) return false;
+    return true;
+}
+function offMinerTile(creep, targetFlag, container) {
+    const source = targetFlag && targetFlag.pos;
+    if (!source || source.roomName !== creep.room.name) return false;
+    if (!container) {
+        const site = creep.pos.lookFor(LOOK_CONSTRUCTION_SITES).some(s => s.structureType === STRUCTURE_CONTAINER);
+        if (!site && !minerTile(creep, source)) return false;
+    } else if (!minerTile(creep, source, container)) return false;
+    // Off it: to a tile that keeps the container in reach, if there is one; else out to MINE_CLEAR.
+    const goal = container ? { pos: container.pos, range: 1 } : null;
+    const terrain = creep.room.getTerrain();
+    let best = null;
+    for (let dx = -1; dx <= 1; dx++) for (let dy = -1; dy <= 1; dy++) {
+        const x = creep.pos.x + dx, y = creep.pos.y + dy;
+        if ((!dx && !dy) || x < 1 || y < 1 || x > 48 || y > 48 || terrain.get(x, y) & TERRAIN_MASK_WALL) continue;
+        const d = Math.max(Math.abs(x - source.x), Math.abs(y - source.y));
+        if (goal ? (x === goal.pos.x && y === goal.pos.y) || Math.max(Math.abs(x - goal.pos.x), Math.abs(y - goal.pos.y)) > 1 : d < MINE_CLEAR) continue;
+        if (creep.room.lookForAt(LOOK_CREEPS, x, y).length) continue;
+        if (creep.room.lookForAt(LOOK_STRUCTURES, x, y).some(st => OBSTACLE_TYPES.includes(st.structureType))) continue;
+        if (!best || d > best.d) best = { x, y, d };
+    }
+    if (best) creep.move(creep.pos.getDirectionTo(best.x, best.y));
+    else creep.travelTo(source, { range: MINE_CLEAR + 1 });
+    return true;
+}
+const OBSTACLE_TYPES = typeof OBSTACLE_OBJECT_TYPES !== 'undefined' ? OBSTACLE_OBJECT_TYPES : ['constructedWall', 'spawn', 'extension', 'link', 'storage', 'tower', 'observer', 'powerSpawn', 'lab', 'terminal', 'nuker', 'factory'];
 
 // One withdraw per useful load. Takes whatever is there once enough has built up to
 // fill the mule (or half a container), when the mule has waited 25 ticks, or when it
@@ -181,4 +221,5 @@ function getCarryCapacity(creep) {
     return creep.carryCapacity;
 }
 
+creep_farMule.offMinerTile = offMinerTile;
 module.exports = creep_farMule;
