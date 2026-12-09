@@ -1427,6 +1427,8 @@ test('at home, quad members give way: swapped aside, answering a stuck creep, pa
     c.room = w.g.Game.rooms.HOME; c.pos = new w.Pos(20, 20, 'HOME');
     const asker = { id: 'asker', name: 'asker', saying: '20;20', pos: new w.Pos(21, 20, 'HOME'), memory: { priority: 'mule' } };
     c.pos.findInRange = (type) => (type === w.g.FIND_MY_CREEPS ? [asker] : []);
+    let asking = [asker];   // the room's creeps (Traveler.askersFor indexes them)
+    c.room.find = type => (type === w.g.FIND_MY_CREEPS ? asking : []);
     c.pos.getDirectionTo = () => w.g.RIGHT;
     c.say = () => 0;
     w.h.load('combat.tactics').unsafeFor = () => false;
@@ -1436,7 +1438,7 @@ test('at home, quad members give way: swapped aside, answering a stuck creep, pa
     assert.deepEqual(c.calls[0], ['move', w.g.RIGHT], 'steps onto the asker\'s tile');
     assert.equal(parked, 0);
     // Nobody asking: parks like any idle creep (off roads, 4-8 from the storage).
-    c.calls = []; c.pos.findInRange = () => [];
+    c.calls = []; c.pos.findInRange = () => []; asking = [];
     w.g.Game.time++;
     quad.waitAtHome(c);
     assert.equal(parked, 1);

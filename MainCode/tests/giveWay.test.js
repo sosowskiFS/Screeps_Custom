@@ -13,7 +13,8 @@ function setup({ unsafe = false } = {}) {
     const others = [];
     const moves = [];
     const at = (x, y) => ({ x, y, roomName: 'R' });
-    const room = { name: 'R', find: () => [] };
+    // The room lists our creeps (Traveler.askersFor indexes who asks for which tile, once a tick).
+    const room = { name: 'R', find: type => (type === g.FIND_MY_CREEPS ? others : []) };
     const pos = Object.assign(at(10, 10), {
         getRangeTo: o => range(pos, o.pos || o), isNearTo: o => range(pos, o.pos || o) <= 1, lookFor: () => [],
         getDirectionTo: o => ({ '1,0': g.RIGHT, '-1,0': g.LEFT, '0,1': g.BOTTOM, '0,-1': g.TOP })[((o.pos || o).x - 10) + ',' + ((o.pos || o).y - 10)],
@@ -70,7 +71,8 @@ test('a builder repairing a new rampart gives way and is not parked that tick; w
     const rampart = { id: 'ramp', structureType: s.g.STRUCTURE_RAMPART, hits: 300, hitsMax: 1000000, pos: s.at(12, 12) };
     s.room.controller = { my: true, level: 8, ticksToDowngrade: 200000, pos: s.at(30, 30) };
     s.g.CONTROLLER_DOWNGRADE = { 8: 200000 };
-    s.room.find = type => (type === s.g.FIND_STRUCTURES ? [rampart] : []);
+    const roomFind = s.room.find;
+    s.room.find = type => (type === s.g.FIND_STRUCTURES ? [rampart] : roomFind(type));
     s.creep.pos.findClosestByRange = (type, opts) => [rampart].filter(opts.filter)[0] || null;
     Object.assign(s.creep, { carryCapacity: 200, carry: { energy: 100 }, store: { energy: 100 },
         memory: { priority: 'builder', homeRoom: 'R', structureTarget: 'ramp' },
@@ -101,4 +103,22 @@ test('a repairer at its wall answers every tick, not every 5th', () => {
     s.asker(10, 9, '10;10', 'mule');
     s.h.load('creep.repair').run(s.creep);
     assert.deepEqual(s.moves, [s.g.TOP], 'stepped onto the mule\'s tile');
+});
+
+// CPU: who asks for which tile is indexed once per room per tick, not scanned by every working creep.
+test('askers are indexed once a room a tick: only those beside the creep asking for its tile', () => {
+    const s = setup();
+    let scans = 0;
+    const find = s.room.find;
+    s.room.find = type => { if (type === s.g.FIND_MY_CREEPS) scans++; return find(type); };
+    const near = s.asker(11, 10, '10;10');
+    s.asker(13, 10, '10;10');   // asking from out of reach
+    s.asker(9, 10, '10;11');    // another tile
+    assert.equal(s.Traveler.askersFor(s.creep).map(c => c.name).join(), near.name);
+    const other = Object.assign({}, s.creep, { id: 'w2', name: 'w2', pos: Object.assign({}, s.creep.pos, { x: 10, y: 11 }) });
+    assert.equal(s.Traveler.askersFor(other).map(c => c.name).join(), 'a2');
+    assert.equal(scans, 1, 'one scan for both');
+    s.g.Game.time++;
+    s.Traveler.askersFor(s.creep);
+    assert.equal(scans, 2, 'a new index next tick');
 });

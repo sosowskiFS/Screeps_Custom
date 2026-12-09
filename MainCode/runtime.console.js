@@ -14,6 +14,7 @@
 // Output is split into console-sized chunks so nothing gets cut off.
 const maintenance = require('system.maintenance');
 const heapMemory = require('runtime.heapMemory');
+const segments = require('runtime.segments');
 
 const CHUNK = 1000;   // characters per console line
 
@@ -53,6 +54,16 @@ function size(value) {
 }
 
 function resolve(path) {
+    // Segment keys (runtime.segments: basePlan, xs.tag, xs.seen) are not on Memory between ticks either.
+    const seg = segments.KEYS.find(k => path === k.name || path.startsWith(k.name + '.'));
+    if (seg) {
+        let value = segments.get(seg.name);
+        for (const key of path.slice(seg.name.length).split('.').filter(Boolean)) {
+            if (value === undefined || value === null) return undefined;
+            value = value[key];
+        }
+        return value;
+    }
     const keys = path.split('.');
     // Heap-only keys (runtime.heapMemory) are not on Memory between ticks.
     let value = heapMemory.HEAP_KEYS.includes(keys[0]) ? { [keys[0]]: heapMemory.get(keys[0]) } : Memory;
@@ -69,6 +80,8 @@ function mem(path) {
             .map(key => [key, size(Memory[key])])
             .concat(heapMemory.HEAP_KEYS.filter(key => !(key in Memory) && heapMemory.get(key) !== undefined)
                 .map(key => [key + ' (heap only)', size(heapMemory.get(key))]))
+            .concat(segments.KEYS.filter(k => segments.get(k.name) !== undefined)
+                .map(k => [k.name + ' (segment ' + k.id + ')', size(segments.get(k.name))]))
             .sort((a, b) => b[1] - a[1]);
         const total = rows.reduce((sum, row) => sum + Math.max(0, row[1]), 0);
         print('Memory: ' + rows.length + ' keys, ~' + total + ' characters\n' +
@@ -123,10 +136,10 @@ function liveState(room) {
 // Every Memory entry that mentions the room: keyed by it, or a list containing it.
 function memoryMentions(roomName) {
     const out = {};
-    const keys = Object.keys(Memory).concat(heapMemory.HEAP_KEYS.filter(key => !(key in Memory)));
+    const keys = Object.keys(Memory).concat(heapMemory.HEAP_KEYS.filter(key => !(key in Memory)), 'basePlan' in Memory ? [] : ['basePlan']);
     for (const key of keys) {
         if (key === 'creeps' || key === 'flags' || key === 'powerCreeps') continue;
-        const value = key in Memory ? Memory[key] : heapMemory.get(key);
+        const value = key in Memory ? Memory[key] : key === 'basePlan' ? segments.get(key) : heapMemory.get(key);
         if (Array.isArray(value)) {
             const hits = [];
             value.forEach((item, i) => { if (item === roomName) hits.push(i); });

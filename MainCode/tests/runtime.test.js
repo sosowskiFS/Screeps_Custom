@@ -167,3 +167,36 @@ test('unit/room profile: nothing stored while off, bounded sums while on', () =>
     assert.equal(profile.measure('y', () => 7), 7);
     assert.ok(!('y' in h.context.Memory.profile.fns));
 });
+
+test('findShared hands out the tick\'s own list (read-only callers), find a copy of it', () => {
+    const { harness } = require('./harness');
+    const h = harness(), g = h.context;
+    let calls = 0;
+    const room = { name: 'R', find: () => { calls++; return [{ id: 1 }, { id: 2 }]; } };
+    const cache = h.load('runtime.cache');
+    const shared = cache.findShared(room, g.FIND_STRUCTURES);
+    assert.equal(cache.findShared(room, g.FIND_STRUCTURES), shared, 'the same array');
+    const copy = cache.find(room, g.FIND_STRUCTURES);
+    assert.notEqual(copy, shared);
+    assert.deepEqual(copy.map(o => o.id), [1, 2]);
+    assert.equal(calls, 1, 'one engine find for all three');
+});
+
+// The main loop itself moves the segment keys (runtime.segments) and creeps' travel data out of the saved Memory.
+// The first deploy of the segments missed this wiring: every module loaded runtime.segments, but nothing ran it.
+test('main loop: segment keys go to their segments, travel data to heap, nothing of either saved with Memory', () => {
+    const h = harness(), g = h.context;
+    const raw = { segments: {}, active: null, setActiveSegments(ids) { this.active = ids.slice(); } };
+    g.RawMemory = raw;
+    g.Memory.basePlan = { W1N1: { v: 1 } };
+    g.Memory.creeps = {};
+    const main = h.load('main');
+    main.loop();
+    assert.ok(raw.active && [80, 81, 82].every(id => raw.active.includes(id)), 'segments requested');
+    assert.deepEqual(plain(g.Memory.basePlan), { W1N1: { v: 1 } }, 'kept in Memory until its segment is loaded');
+    raw.segments = { 80: '', 81: '', 82: '' };
+    g.Game.time++;
+    main.loop();
+    assert.equal(g.Memory.basePlan, undefined, 'not saved with Memory');
+    assert.deepEqual(JSON.parse(raw.segments[80]), { W1N1: { v: 1 } });
+});

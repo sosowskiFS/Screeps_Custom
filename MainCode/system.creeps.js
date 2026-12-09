@@ -29,11 +29,13 @@ function handleCreepOperations() {
     // Each creep's CPU is charged to its home room (remote creeps count toward their base).
     const cpu = roomCpu.timer();
     const prof = profile.on();   // per-role CPU (runtime.profile), only while profiling
+    // Nothing shed (shed 0): every creep runs, so no tier is worked out.
+    const everyone = governor.thinsNothing();
     for (const name in Game.creeps) {
         const creep = Game.creeps[name];
         // Over budget, the governor thins optional (then economy) creeps on a staggered share of
         // ticks; essential creeps always run.
-        if (!creep.spawning && governor.shouldRun(name, tierOf(creep))) {
+        if (!creep.spawning && (everyone || governor.shouldRun(name, tierOf(creep)))) {
             // Harassers are a bonus role that only uses free CPU: tracked apart from room costs
             // (system.expansion subtracts them when deciding whether a new room fits).
             const home = HARASSER_ROLES.has(creep.memory.priority) ? HARASSER_KEY : (creep.memory.homeRoom || creep.room.name);

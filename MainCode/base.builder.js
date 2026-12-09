@@ -20,6 +20,7 @@
 //
 // Memory.basePlan[room] = { v, t, m: mode, a: anchor, f: {flag: tile}, s: {kind: packed tiles},
 //                           r: packed roads, p: packed kept-clear paths } or { v, fail: tick }
+const segments = require('runtime.segments');
 const runtimeCache = require('runtime.cache');
 const governor = require('runtime.cpuGovernor');
 const planner = require('base.planner');
@@ -186,6 +187,7 @@ function planRoom(room) {
         return null;
     }
     Memory.basePlan[room.name] = encode(result);
+    segments.touch('basePlan');   // a new plan is saved this tick (runtime.segments), not up to 10 ticks later
     // Fresh layouts use the supply-spawn handling of auto-built rooms (spawn.BuildCreeps*).
     if (result.mode === 'fresh') {
         if (!Memory.autoBuildRooms) Memory.autoBuildRooms = [];
@@ -215,6 +217,7 @@ function planMigration(room) {
     if (nuker) result.structures.nuker = [tileOf(nuker.pos)];
     Memory.basePlan[room.name] = encode(result, true);
     if (stored.dx) Memory.basePlan[room.name].dx = 1;   // a promoted decoy still straightening
+    segments.touch('basePlan');
     // A new target, a new migration: a step or done mark left from an earlier target (the room re-planned
     // since) would carry on toward that one, or never start.
     if (Memory.baseMigrate) delete Memory.baseMigrate[room.name];
@@ -1930,6 +1933,9 @@ function enabled(roomName) {
 
 function run() {
     if (Memory.settings && Memory.settings.basePlanning === false) return;
+    // The plans live in a memory segment (runtime.segments): on a tick it isn't loaded yet, wait rather
+    // than take every room for unplanned.
+    if (!segments.ready('basePlan')) return;
     let planned = false;
     let built = false;
     let migrating = false;

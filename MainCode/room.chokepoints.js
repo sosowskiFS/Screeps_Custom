@@ -40,7 +40,7 @@ function grids(room) {
             if (x >= 0 && y >= 0 && x <= 49 && y <= 49) important[x * 50 + y] = 1;
         }
     };
-    for (const s of runtimeCache.find(room, FIND_STRUCTURES)) {
+    for (const s of runtimeCache.findShared(room, FIND_STRUCTURES)) {
         const t = s.pos.x * 50 + s.pos.y;
         if (s.my && !noService.has(s.structureType)) mark(s.pos);
         if (s.structureType === STRUCTURE_CONTAINER) mark(s.pos);
@@ -117,8 +117,13 @@ function cutTiles(walkable, important) {
     return cut;
 }
 
+// Once per room per tick: every isChoke used to copy the room's structure list to read its length.
+let keyTick = -1, keys = Object.create(null);
 function key(room) {
-    return runtimeCache.find(room, FIND_STRUCTURES).length + ':' + runtimeCache.find(room, FIND_MY_CONSTRUCTION_SITES).length;
+    if (keyTick !== Game.time) { keyTick = Game.time; keys = Object.create(null); }
+    const known = keys[room.name];
+    if (known !== undefined) return known;
+    return (keys[room.name] = runtimeCache.findShared(room, FIND_STRUCTURES).length + ':' + runtimeCache.find(room, FIND_MY_CONSTRUCTION_SITES).length);
 }
 
 // A room we cannot map (no structure list or terrain): no chokes.

@@ -31,6 +31,16 @@ function find(room, type, options) {
     }
     return _.filter(entry.values, filter);
 }
+// The tick's shared list itself, not a copy: for hot read-only callers (path matrices, choke maps,
+// kite grids). Never sort, splice or push it, and never hand it on to code that might.
+function findShared(room, type) {
+    if (type === FIND_CONSTRUCTION_SITES || type === FIND_MY_CONSTRUCTION_SITES) return room.find(type);
+    const rooms = current().rooms;
+    const queries = rooms[room.name] || (rooms[room.name] = Object.create(null));
+    let entry = queries[type];
+    if (!entry) entry = queries[type] = { values: room.find(type), types: null };
+    return entry.values;
+}
 // Used during spawning, before roles can reassign homeRoom.
 function homeCreeps(roomName) {
     const data = current();
@@ -84,4 +94,4 @@ function invalidateRoom(roomName) {
     delete current().rooms[roomName];
     delete current().roomCreeps[roomName];
 }
-module.exports = { current, find, homeCreeps, marketOrders, invalidateRoom, notePending, pendingCreeps };
+module.exports = { current, find, findShared, homeCreeps, marketOrders, invalidateRoom, notePending, pendingCreeps };

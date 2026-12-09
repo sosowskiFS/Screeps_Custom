@@ -258,3 +258,78 @@ test('a distributor never plans out of its room for a target in it; other roles 
     Traveler.travelTo(dist, new g.RoomPosition(30, 10, 'W1N1'), { stuckValue: 2 });
     assert.ok(searched.length > 0 && searched.every(m => m === 1), 'replanned within the room');
 });
+
+// CPU: the edge-cost matrix is cached. Out of sight (no portals) it is kept for good; a shared base
+// matrix gets one edge copy, never written to itself.
+test('exit-cost matrices are cached: terrain-only rooms for good, shared base matrices per object', () => {
+    const { harness } = require('./harness');
+    const h = harness(), g = h.context;
+    h.load('runtime.memory').ensureInitialized();
+    let built = 0;
+    g.Game.map.getRoomTerrain = () => ({ get: () => 0 });
+    g.PathFinder = { CostMatrix: function () {
+        built++;
+        const m = {};
+        this.get = (x, y) => m[x * 50 + y] || 0;
+        this.set = (x, y, v) => { m[x * 50 + y] = v; };
+        this.clone = () => { const c = new g.PathFinder.CostMatrix(); for (const k in m) c.set(Math.floor(k / 50), k % 50, m[k]); return c; };
+    } };
+    const { Traveler } = h.load('traveler');
+    const blind = Traveler.withExitCost('R', undefined);
+    assert.equal(blind.get(30, 0), 10);
+    g.Game.time += 50;
+    assert.equal(Traveler.withExitCost('R', undefined), blind, 'the same matrix on a later tick');
+    const base = new g.PathFinder.CostMatrix();
+    const first = Traveler.withExitCost('S', base);
+    const count = built;
+    assert.equal(Traveler.withExitCost('S', base), first, 'one copy per base matrix');
+    assert.equal(built, count, 'no new matrix the second time');
+    assert.equal(base.get(30, 0), 0, 'the base matrix itself is not changed');
+    assert.notEqual(Traveler.withExitCost('S', new g.PathFinder.CostMatrix()), first, 'another base matrix: its own copy');
+});
+
+test('a target that needed the widened search starts there next time; one that failed everywhere skips the costly retries', () => {
+    const { g, Traveler } = setup();
+    const attempts = [];
+    let needs = 'W2N2';   // reachable only through the detour room
+    g.PathFinder.search = (origin, goal, opts) => {
+        const allowed = ['W1N1', 'W2N1', 'W3N1', 'W2N2', 'E0N1'].filter(r => opts.roomCallback(r) !== false);
+        attempts.push(opts.maxOps);
+        return { path: [], incomplete: !needs || !allowed.includes(needs) };
+    };
+    const go = () => Traveler.findTravelPath(new g.RoomPosition(1, 25, 'W1N1'), new g.RoomPosition(25, 25, 'W3N1'), {});
+    assert.equal(go().incomplete, false);
+    assert.equal(attempts.length, 2, 'route, then widened');
+    attempts.length = 0;
+    assert.equal(go().incomplete, false);
+    assert.equal(attempts.length, 1, 'straight to the widened search');
+
+    // Cut off entirely now: the remembered search fails, so the whole sequence runs, then it is remembered.
+    needs = null;
+    attempts.length = 0;
+    assert.equal(go().incomplete, true);
+    assert.equal(attempts.length, 4, 'remembered widened search, then route, widened, open');
+    assert.equal(attempts[3], 40000, 'the open search at twice the ops');
+    attempts.length = 0;
+    assert.equal(go().incomplete, true);
+    assert.equal(attempts.length, 1, 'failed a moment ago: only the route search');
+    g.Game.time += 101;
+    attempts.length = 0;
+    go();
+    assert.equal(attempts.length, 3, 'tried in full again once the memory expires');
+});
+
+test('searches around creeps never use or set the search memory', () => {
+    const { g, Traveler } = setup();
+    const attempts = [];
+    g.PathFinder.search = (origin, goal, opts) => {
+        const allowed = ['W1N1', 'W2N1', 'W3N1', 'W2N2', 'E0N1'].filter(r => opts.roomCallback(r) !== false);
+        attempts.push(1);
+        return { path: [], incomplete: !allowed.includes('W2N2') };
+    };
+    const go = () => Traveler.findTravelPath(new g.RoomPosition(1, 25, 'W1N1'), new g.RoomPosition(25, 25, 'W3N1'), { ignoreCreeps: false });
+    go();
+    go();
+    assert.equal(attempts.length, 4, 'route then widened, both times');
+    assert.deepEqual(Object.keys(Traveler._searchMemo), []);
+});

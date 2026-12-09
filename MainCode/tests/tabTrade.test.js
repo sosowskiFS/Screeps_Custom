@@ -70,7 +70,9 @@ test('off shardX nothing is traded, and simpleAllies\' segment 90 is emptied and
     const { g, raw, trade } = setup({ E1N1: {} }, { shard: 'shard2' });
     g.Memory.allySeen = { kirk: {} };
     trade.run();
-    assert.deepEqual(plain(raw.active), [90], 'segment 90 opened to be cleared');
+    // runtime.segments keeps its own segments (80-82) in every request; only TabTrade's are checked here.
+    const theirs = () => plain(raw.active).filter(id => id < 80 || id > 82);
+    assert.deepEqual(theirs(), [90], 'segment 90 opened to be cleared');
     raw.segments = { 90: '{"requests":{}}' };
     g.Game.time++;
     trade.run();
@@ -79,7 +81,7 @@ test('off shardX nothing is traded, and simpleAllies\' segment 90 is emptied and
     assert.equal(g.Memory.allySeen, undefined);
     g.Game.time++;
     trade.run();
-    assert.deepEqual(plain(raw.active), [], 'then closed');
+    assert.deepEqual(theirs(), [], 'then closed');
     assert.equal(g.Memory.tabtrade, undefined, 'no TabTrade state off shardX');
     assert.equal(trade.enabled(), false);
     g.Memory.settings.tabTrade = true;

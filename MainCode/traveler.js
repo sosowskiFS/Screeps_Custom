@@ -307,14 +307,17 @@ class Traveler {
     static giveWay(creep, fits = () => true) {
             if (!creep || !creep.pos || typeof creep.pos.findInRange !== 'function' || creep.fatigue > 0 ||
                 creep.spawning || Traveler.movedThisTick(creep)) return false;
-            const asksHere = other => {
-                if (!other || other.id === creep.id || typeof other.saying !== 'string') return false;
-                const m = /^(\d+);(\d+)$/.exec(other.saying);
-                return !!m && +m[1] === creep.pos.x && +m[2] === creep.pos.y;
-            };
-            let askers = creep.pos.findInRange(FIND_MY_CREEPS, 1, { filter: asksHere }) || [];
-            if (typeof FIND_MY_POWER_CREEPS !== 'undefined') {
-                askers = askers.concat(creep.pos.findInRange(FIND_MY_POWER_CREEPS, 1, { filter: asksHere }) || []);
+            let askers = Traveler.askersFor(creep);
+            if (!askers) {
+                const asksHere = other => {
+                    if (!other || other.id === creep.id || typeof other.saying !== 'string') return false;
+                    const m = SAY_TILE.exec(other.saying);
+                    return !!m && +m[1] === creep.pos.x && +m[2] === creep.pos.y;
+                };
+                askers = creep.pos.findInRange(FIND_MY_CREEPS, 1, { filter: asksHere }) || [];
+                if (typeof FIND_MY_POWER_CREEPS !== 'undefined') {
+                    askers = askers.concat(creep.pos.findInRange(FIND_MY_POWER_CREEPS, 1, { filter: asksHere }) || []);
+                }
             }
             for (const asker of askers) {
                 const priority = asker.memory && asker.memory.priority;
@@ -326,6 +329,36 @@ class Traveler {
                 return true;
             }
             return false;
+        }
+    /**
+         * our creeps (then power creeps) beside this one asking for its tile ("x;y", said last tick). Indexed once
+         * per room per tick by the tile asked for: every working creep used to scan its neighbours every tick.
+         * Null without a room to index (giveWay then scans as before).
+         */
+    static askersFor(creep) {
+            const room = creep.room;
+            if (!room || typeof room.find !== 'function') return null;
+            if (Traveler._askTick !== Game.time) {
+                Traveler._askTick = Game.time;
+                Traveler._askers = Object.create(null);
+            }
+            let index = Traveler._askers[room.name];
+            if (!index) {
+                index = Traveler._askers[room.name] = Object.create(null);
+                const add = other => {
+                    if (!other || typeof other.saying !== 'string') return;
+                    const m = SAY_TILE.exec(other.saying);
+                    if (!m) return;
+                    const k = +m[1] * 50 + +m[2];
+                    (index[k] || (index[k] = [])).push(other);
+                };
+                for (const other of runtimeCache.findShared(room, FIND_MY_CREEPS)) add(other);
+                if (typeof FIND_MY_POWER_CREEPS !== 'undefined') for (const other of runtimeCache.findShared(room, FIND_MY_POWER_CREEPS)) add(other);
+            }
+            const list = index[creep.pos.x * 50 + creep.pos.y];
+            if (!list) return [];
+            return list.filter(o => o.id !== creep.id && o.pos && o.pos.roomName === creep.pos.roomName &&
+                Math.max(Math.abs(o.pos.x - creep.pos.x), Math.abs(o.pos.y - creep.pos.y)) <= 1);
         }
     static wasPushed(creep) {
             const at = Traveler._pushed[creep.name];
@@ -355,7 +388,22 @@ class Traveler {
                 Traveler._edges[roomName] = edges;
             }
             if (!edges.length) return matrix;
-            const m = matrix ? matrix.clone() : new PathFinder.CostMatrix();
+            // Cached: every room of every search used to copy its matrix and set the edges again.
+            // A room out of sight with no portals depends on terrain only: kept for good. Any other
+            // base matrix is shared for its tick (getStructureMatrix / getCreepMatrix): memoised on
+            // the object itself. PathFinder never writes to a matrix, and roomCallback gets a clone.
+            if (!matrix) {
+                const kept = Traveler._exitTerrain[roomName];
+                if (kept) return kept;
+                return (Traveler._exitTerrain[roomName] = Traveler.markEdges(new PathFinder.CostMatrix(), edges));
+            }
+            const memo = Traveler._exitMemo.get(matrix);
+            if (memo) return memo;
+            const m = Traveler.markEdges(matrix.clone(), edges);
+            Traveler._exitMemo.set(matrix, m);
+            return m;
+        }
+    static markEdges(m, edges) {
             for (const t of edges) {
                 const x = Math.floor(t / 50), y = t % 50;
                 if (m.get(x, y) === 0) m.set(x, y, EXIT_COST);
@@ -519,18 +567,48 @@ class Traveler {
                 flee: options.flee,
                 roomCallback: callback,
             });
-            let ret = search(options.maxOps);
-            if (ret.incomplete && allowedRooms && !options.route && !options.flee) {
-                // The route's rooms are cut off by walls (findRoute only knows room links):
-                // widen to the neighbours (never bad rooms), then search without a route.
-                allowedRooms = Traveler.widenRoute(allowedRooms, options);
-                const wider = search(options.maxOps);
-                if (!wider.incomplete) {
-                    ret = wider;
+            // Which search reached this target last time (_searchMemo): a route walled off needs the widened
+            // search, or none at all, and every creep going the same way used to pay for all three searches
+            // on every repath (50-70 CPU in one turn on shardX). Not for searches around creeps (transient).
+            const widenable = allowedRooms && !options.route && !options.flee;
+            const memoKey = widenable && options.ignoreCreeps !== false ? Traveler.searchKey(origin, destination, options) : undefined;
+            const memo = memoKey && Traveler._searchMemo[memoKey];
+            const known = memo && memo.until > Game.time ? memo.m : undefined;
+            let ret;
+            if (known === 'wide' || known === 'open') {
+                const routeRooms = allowedRooms;
+                allowedRooms = known === 'wide' ? Traveler.widenRoute(routeRooms, options) : undefined;
+                const quick = search(known === 'wide' ? options.maxOps : options.maxOps * 2);
+                if (!quick.incomplete) {
+                    ret = quick;
                 } else {
-                    allowedRooms = undefined;
-                    const open = search(options.maxOps * 2);
-                    if (!open.incomplete) ret = open;
+                    allowedRooms = routeRooms;   // no longer works: the full sequence below
+                    delete Traveler._searchMemo[memoKey];
+                }
+            }
+            if (!ret) {
+                ret = search(options.maxOps);
+                if (!ret.incomplete && known === 'fail') delete Traveler._searchMemo[memoKey];
+                // Every search failed a moment ago: the route's result is what they would end with anyway.
+                if (ret.incomplete && widenable && known !== 'fail') {
+                    // The route's rooms are cut off by walls (findRoute only knows room links):
+                    // widen to the neighbours (never bad rooms), then search without a route.
+                    let mode;
+                    allowedRooms = Traveler.widenRoute(allowedRooms, options);
+                    const wider = search(options.maxOps);
+                    if (!wider.incomplete) {
+                        ret = wider;
+                        mode = 'wide';
+                    } else {
+                        allowedRooms = undefined;
+                        const open = search(options.maxOps * 2);
+                        if (!open.incomplete) ret = open;
+                        mode = open.incomplete ? 'fail' : 'open';
+                    }
+                    if (memoKey) {
+                        const ttl = options.roomCallback ? SEARCH_MEMO_TTL_CALLBACK : mode === 'fail' ? SEARCH_FAIL_TTL : SEARCH_MEMO_TTL;
+                        Traveler._searchMemo[memoKey] = { m: mode, until: Game.time + ttl };
+                    }
                 }
             }
             if (ret.incomplete && options.ensurePath) {
@@ -558,6 +636,12 @@ class Traveler {
          * @param options
          * @returns {{}}
          */
+    // findTravelPath's memo key: the origin room, the target tile and what decides whether a search can reach it.
+    static searchKey(origin, destination, options) {
+            return origin.roomName + '>' + destination.roomName + ':' + destination.x + ',' + destination.y + '|' + options.range + '|' +
+                options.maxOps + '|' + (options.maxRooms || 0) + '|' + (options.allowHostile ? 1 : 0) + (options.ignoreStructures ? 1 : 0) +
+                (options.roomCallback ? 1 : 0) + (options.obstacles ? 1 : 0) + '|' + badRooms.version();
+        }
     static widenRoute(allowedRooms, options) {
             const wider = Object.assign({}, allowedRooms);
             for (const roomName in allowedRooms) {
@@ -682,7 +766,7 @@ class Traveler {
             }
             // Validate topology every used tick; retain only matrices/signatures,
             // never last tick's structure objects. Hits/energy do not affect paths.
-            const structures = runtimeCache.find(room, FIND_STRUCTURES);
+            const structures = runtimeCache.findShared(room, FIND_STRUCTURES);   // read only: no copy
             const sites = runtimeCache.find(room, FIND_MY_CONSTRUCTION_SITES);
             let entry = Traveler._topologyCache[key];
             let unchanged = entry && entry.structures.length === structures.length && entry.sites.length === sites.length;
@@ -716,6 +800,9 @@ class Traveler {
                 }
                 for (const key in Traveler._routeCache) {
                     if (Game.time - Traveler._routeCache[key].tick >= ROUTE_CACHE_TTL) delete Traveler._routeCache[key];
+                }
+                for (const key in Traveler._searchMemo) {
+                    if (Traveler._searchMemo[key].until <= Game.time) delete Traveler._searchMemo[key];
                 }
                 Traveler._lastTopologyCleanup = Game.time;
             }
@@ -813,7 +900,7 @@ class Traveler {
          */
     static addStructuresToMatrix(room, matrix, roadCost) {
             let impassibleStructures = [];
-            for (let structure of runtimeCache.find(room, FIND_STRUCTURES)) {
+            for (let structure of runtimeCache.findShared(room, FIND_STRUCTURES)) {
                 if (structure instanceof StructureRampart) {
                     if (!structure.my && !structure.isPublic) {
                         impassibleStructures.push(structure);
@@ -979,6 +1066,9 @@ Traveler._cacheTick = -1;
 Traveler._movedTick = -1;
 Traveler._pushed = Object.create(null);   // creep name -> tick it was swapped out of the way
 const PUSH_SETTLE = 3;
+const SAY_TILE = /^(\d+);(\d+)$/;   // a stuck creep asking for a tile (travelTo): "x;y"
+Traveler._askTick = -1;
+Traveler._askers = Object.create(null);
 Traveler._moved = Object.create(null);
 // Creeps working from a fixed tile: never pushed out of the way.
 const PARKED_ROLES = new Set(['supplier', 'supplierNearDeath', 'miner', 'minerNearDeath', 'mineralMiner',
@@ -990,6 +1080,12 @@ const FIGHTERS = new Set(['defender', 'roomGuard', 'guardQuad', 'ranger', 'farGu
 const WORK_PEERS = new Set(['builder', 'builderNearDeath', 'upgrader', 'upgraderNearDeath', 'repair', 'repairNearDeath', 'helper']);
 Traveler._structureMatrixCache = {};
 Traveler._edges = {};               // heap: room -> non-wall edge tiles (terrain never changes)
+Traveler._exitTerrain = Object.create(null);   // heap: room -> edge-cost matrix of a room out of sight (terrain only)
+Traveler._exitMemo = new WeakMap();            // base matrix -> its edge-cost copy (dies with the base matrix)
+Traveler._searchMemo = Object.create(null);    // findTravelPath: which search reached a target last time
+const SEARCH_MEMO_TTL = 500;        // a route that needed widening (or no route) stays so for a while
+const SEARCH_FAIL_TTL = 100;        // every search came back incomplete: don't repeat the costly ones
+const SEARCH_MEMO_TTL_CALLBACK = 20;   // searches with a roomCallback (danger zones move): shorter
 Traveler._creepMatrixCache = {};
 const STATE_PREV_X = 0;
 const STATE_PREV_Y = 1;

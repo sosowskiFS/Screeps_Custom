@@ -185,7 +185,7 @@ function kiteRoom(room) {
             if (x >= 0 && y >= 0 && x <= 49 && y <= 49) havens.add(x * 50 + y);
         }
     };
-    for (const s of runtimeCache.find(room, FIND_STRUCTURES)) {
+    for (const s of runtimeCache.findShared(room, FIND_STRUCTURES)) {
         const k = s.pos.x * 50 + s.pos.y;
         if (s.structureType === STRUCTURE_ROAD) { if (cost[k]) cost[k] = kite.TERRAIN.road; continue; }
         if (obstacles.has(s.structureType)) { walk[k] = threatWalk[k] = 0; continue; }

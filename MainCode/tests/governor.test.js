@@ -163,3 +163,29 @@ test('creep tiers keep spawn energy, towers and urgent work running', () => {
     assert.equal(tierOf(creep('labWorker')), 'essential', 'boosts being staged');
     assert.equal(tierOf(creep('upSupplier', { room: { name: 'A', controller: { my: true, ticksToDowngrade: 5000 } } })), 'essential');
 });
+
+// CPU: at shed 0 every tier runs on every tick, so the creep loop skips working out each creep's tier.
+test('nothing shed: no creep tier is worked out; shedding: every creep is asked again', () => {
+    const { g, gov } = setup();
+    assert.equal(gov.thinsNothing(), true, 'shed 0');
+    const tiers = [];
+    const ran = [];
+    const local = harness({
+        'creep.registry': { roles: { work: c => ran.push(c.name) }, fallback() {}, tierOf: c => { tiers.push(c.name); return 'optional'; } },
+        'creep.baseOp': { run() {} },
+    });
+    local.context.Memory = g.Memory;
+    local.context.Game = g.Game;
+    const creeps = local.load('system.creeps');
+    g.Game.creeps = {
+        a: { name: 'a', memory: { priority: 'work', homeRoom: 'R' }, room: { name: 'R' } },
+        b: { name: 'b', memory: { priority: 'work', homeRoom: 'R' }, room: { name: 'R' } },
+    };
+    creeps.handleCreepOperations();
+    assert.deepEqual(tiers, [], 'no tier asked at shed 0');
+    assert.deepEqual(ran, ['a', 'b'], 'everyone ran');
+    g.Memory.cpuGov.shed = 1;
+    assert.equal(gov.thinsNothing(), false, 'optional creeps are thinned at shed 1');
+    creeps.handleCreepOperations();
+    assert.deepEqual(tiers, ['a', 'b'], 'tiers asked while shedding');
+});

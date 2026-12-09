@@ -955,6 +955,9 @@ function spawned(roomName) {
 }
 
 function run() {
+    // Its scouting records live in memory segments (runtime.segments): wait for them rather than start over.
+    const segments = require('runtime.segments');
+    if (!segments.ready('xs.tag') || !segments.ready('xs.seen')) return;
     if (!enabled()) {
         if (Memory.xs && Memory.xs.queue && Object.keys(Memory.xs.queue).length) Memory.xs.queue = {};
         return;

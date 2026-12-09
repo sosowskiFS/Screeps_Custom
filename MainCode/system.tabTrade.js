@@ -154,12 +154,12 @@ function activeIds() {
 // simpleAllies' segment 90: emptied and made private once per shard, then closed.
 function retireOldSegment() {
     if (Memory.allySegmentRetired) {
-        if (RawMemory.segments[OLD_SEGMENT] !== undefined) RawMemory.setActiveSegments(activeIds());
+        if (RawMemory.segments[OLD_SEGMENT] !== undefined) require('runtime.segments').activate(activeIds());
         return;
     }
     delete Memory.allySeen;
     if (RawMemory.segments[OLD_SEGMENT] === undefined) {
-        RawMemory.setActiveSegments(activeIds());
+        require('runtime.segments').activate(activeIds());
         return;
     }
     RawMemory.segments[OLD_SEGMENT] = '';
@@ -191,7 +191,7 @@ function instance() {
         username,
         segmentByTabTrade: true,
         send,
-        activate: () => RawMemory.setActiveSegments(activeIds()),
+        activate: () => require('runtime.segments').activate(activeIds()),
         onDelivery: i => console.log('[tabtrade] delivered ' + i.qty + ' ' + i.resource + ' to ' + i.partner + ' ' + i.to + ' from ' + i.room + ' at ' + i.price),
         onReceipt: i => console.log('[tabtrade] ' + i.partner + ' delivered ' + i.qty + ' ' + i.resource + ' to ' + i.room + ' (' + Math.round(i.value) + ' credits)'),
         settings: () => ({

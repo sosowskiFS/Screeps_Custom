@@ -99,6 +99,14 @@ function shouldRun(name, tier) {
     return (Game.time + nameSlot(name)) % 4 < slots;
 }
 
+// True while no tier is thinned at the current shed level: every creep runs, so its tier needn't be
+// worked out (creep.registry.tierOf costs a threat scan per room and per-role checks).
+function thinsNothing() {
+    const shed = state().shed;
+    for (const tier in RUN_SLOTS) if (RUN_SLOTS[tier][shed] < 4) return false;
+    return true;
+}
+
 // The account has deluxe pixel generation: a pixel takes DELUXE_PIXEL_COST (9,000) of the bucket,
 // not the standard 10,000. One is made at PIXEL_AT: the bucket stops at 10,000, so waiting for it to
 // fill only loses CPU, and PIXEL_KEEP (800) stays as the critical reserve for the next ticks (a tick
@@ -143,4 +151,4 @@ function maybeGeneratePixel() {
     }
 }
 
-module.exports = { update, shedLevel, allows, shouldRun, maybeGeneratePixel, RUN_SLOTS, FEATURES, DELUXE_PIXEL_COST, PIXEL_KEEP, PIXEL_AT };
+module.exports = { update, shedLevel, allows, shouldRun, thinsNothing,maybeGeneratePixel, RUN_SLOTS, FEATURES, DELUXE_PIXEL_COST, PIXEL_KEEP, PIXEL_AT };

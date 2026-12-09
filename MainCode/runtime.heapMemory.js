@@ -15,11 +15,22 @@ const HEAP_KEYS = ['labList', 'linkList', 'sourceList', 'mineralList', 'extracto
 
 const heap = Object.create(null);
 
+// Each creep's Traveler data (creep.memory._trav: its path and travel state) lives in heap too: it
+// changes on every move and was ~10% of Memory. After a global reset a moving creep plans its path
+// once more. Readers keep using creep.memory._trav.
+let trav = Object.create(null);   // 'c:name' (creep) / 'p:name' (power creep) -> its _trav
+const TRAV_LISTS = { c: 'creeps', p: 'powerCreeps' };
+
 // Start of tick (after memory initialization): put the heap copies on Memory.
 function attach() {
     for (const key of HEAP_KEYS) {
         if (heap[key] === undefined && Memory[key] !== undefined) heap[key] = Memory[key];   // first tick
         if (heap[key] !== undefined) Memory[key] = heap[key];
+    }
+    for (const id in trav) {
+        const list = Memory[TRAV_LISTS[id[0]]];
+        const m = list && list[id.slice(2)];
+        if (m && m._trav === undefined) m._trav = trav[id];
     }
 }
 
@@ -30,6 +41,18 @@ function detach() {
         if (Memory[key] !== undefined) heap[key] = Memory[key];
         delete Memory[key];
     }
+    const next = Object.create(null);
+    for (const prefix in TRAV_LISTS) {
+        const list = Memory[TRAV_LISTS[prefix]];
+        for (const name in list) {
+            const m = list[name];
+            if (m && m._trav !== undefined) {
+                next[prefix + ':' + name] = m._trav;
+                delete m._trav;
+            }
+        }
+    }
+    trav = next;
 }
 
 // Read a heap-only key from outside the tick loop (console commands, tests).
@@ -37,4 +60,11 @@ function get(key) {
     return Memory[key] !== undefined ? Memory[key] : heap[key];
 }
 
-module.exports = { attach, detach, get, HEAP_KEYS };
+// A creep's heap-only travel data from outside the tick loop (console, tests).
+function travOf(name, power = false) {
+    const list = Memory[power ? 'powerCreeps' : 'creeps'];
+    const m = list && list[name];
+    return m && m._trav !== undefined ? m._trav : trav[(power ? 'p:' : 'c:') + name];
+}
+
+module.exports = { attach, detach, get, travOf, HEAP_KEYS };
