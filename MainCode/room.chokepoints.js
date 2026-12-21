@@ -147,6 +147,12 @@ function chokes(room) {
     return entry ? entry.cut : null;
 }
 
+// The room's walkable tiles (Uint8Array, x * 50 + y), or null for a room we cannot map.
+function walkable(room) {
+    const entry = entryOf(room);
+    return entry ? entry.walkable : null;
+}
+
 function isChoke(room, x, y) {
     const cut = chokes(room);
     return !!(cut && cut[x * 50 + y]);
@@ -222,4 +228,4 @@ function inRangeOf(target, range) {
     return (x, y) => !!p && Math.max(Math.abs(x - p.x), Math.abs(y - p.y)) <= range;
 }
 
-module.exports = { isChoke, chokes, cutTiles, grids, stepOff, inRangeOf, serviceTile, clearTile };
+module.exports = { walkable, isChoke, chokes, cutTiles, grids, stepOff, inRangeOf, serviceTile, clearTile };

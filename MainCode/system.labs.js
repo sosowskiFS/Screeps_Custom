@@ -86,9 +86,12 @@ const QUAD_STICKY = 1;
 const QUAD_SWITCH = 3;
 // The dismantle boost (XZH2O) joins them while an attack order's quads are dismantlers (combat.defenseProfile).
 const DISMANTLE = () => RESOURCE_CATALYZED_ZYNTHIUM_ACID;
+// ...and the attack boost (XUH2O) while they carry ATTACK in place of WORK (combat.siege.arm).
+const MELEE = () => RESOURCE_CATALYZED_UTRIUM_ACID;
 function quadList() {
     const orders = Object.values((Memory.attackQuads && Memory.attackQuads.orders) || {});
-    return orders.some(o => o.phase === 'assault' && o.body && o.body.work > 0) ? QUAD.concat(DISMANTLE()) : QUAD;
+    const has = part => orders.some(o => o.phase === 'assault' && o.body && o.body[part] > 0);
+    return QUAD.concat(has('work') ? DISMANTLE() : [], has('attack') ? MELEE() : []);
 }
 function quadUnits(goal) {
     const per = {};
@@ -97,7 +100,7 @@ function quadUnits(goal) {
         if (o.phase !== 'assault' || !o.body) continue;
         const sq = require('combat.siege').squadParts(o.body);   // all four members (a dismantler's pairs differ)
         const parts = { [RESOURCE_CATALYZED_GHODIUM_ALKALIDE]: sq.tough, [RESOURCE_CATALYZED_KEANIUM_ALKALIDE]: sq.ranged,
-            [RESOURCE_CATALYZED_ZYNTHIUM_ALKALIDE]: sq.move, [RESOURCE_CATALYZED_LEMERGIUM_ALKALIDE]: sq.heal, [DISMANTLE()]: sq.work };
+            [RESOURCE_CATALYZED_ZYNTHIUM_ALKALIDE]: sq.move, [RESOURCE_CATALYZED_LEMERGIUM_ALKALIDE]: sq.heal, [DISMANTLE()]: sq.work, [MELEE()]: sq.attack };
         for (const r in parts) per[r] = Math.max(per[r] || 0, (parts[r] || 0) * perPart);
     }
     const out = {};
@@ -122,7 +125,7 @@ function lineOf(product) {
             const r = recipeOf(p);
             if (r) { walk(r[0], line, depth + 1); walk(r[1], line, depth + 1); }
         };
-        for (const q of QUAD.concat(DISMANTLE())) walk(q, q, 0);
+        for (const q of QUAD.concat(DISMANTLE(), MELEE())) walk(q, q, 0);
         for (const p in seen) lines[p] = seen[p].size === 1 && recipeOf(p) ? [...seen[p]][0] : null;
     }
     return lines[product] || null;
@@ -155,6 +158,32 @@ function recipeOf(product) {
         }
     }
     return recipes[product];
+}
+
+// How much of each product the stock could become: what is held plus what its inputs could still make,
+// down the recipe tree (memoised per stock). An upper bound: a reagent shared by several reactions is
+// counted for each. Demand for one input of a reaction is capped at what the other input can supply
+// (partnerCap): the whole-tree count asked for ~248k OH on shardX (2026-12-09) with 222k in stock, for
+// acids and alkalides whose other inputs (the oxides and hydrides of Z 4.6k, G 5.7k, L 15.5k) were far
+// short. Its labs made OH for days and the buyer kept buying H and O for it, while those other inputs waited.
+function makeable(stock) {
+    const memo = Object.create(null);
+    const can = (product, depth = 0) => {
+        if (memo[product] !== undefined) return memo[product];
+        const recipe = recipeOf(product);
+        let amount = stock[product] || 0;
+        if (recipe && depth < 7) amount += Math.min(can(recipe[0], depth + 1), can(recipe[1], depth + 1));
+        return (memo[product] = amount);
+    };
+    return can;
+}
+// The demand for each input of `product` when `amount` of it is missing: no more of one than the other
+// can be matched with, when that other is a compound. A base mineral partner can be bought
+// (system.mineralBuy), so it caps nothing: with both inputs base minerals (H + O, Z + K, U + L) a cap
+// would leave the buyer buying neither once both ran out. [amount for recipe[0], amount for recipe[1]].
+function partnerCap(product, amount, can) {
+    const [a, b] = recipeOf(product);
+    return [recipeOf(b) ? Math.min(amount, can(b)) : amount, recipeOf(a) ? Math.min(amount, can(a)) : amount];
 }
 
 function labRooms() {
@@ -243,6 +272,7 @@ function candidates(stock, goal, surplus, avail = stock) {
     const byProduct = {};
     const list = [];
     const wanted = new Set();
+    const can = makeable(stock);
 
     function want(product, amount, depth) {
         const have = virtual[product] || 0;
@@ -262,8 +292,10 @@ function candidates(stock, goal, surplus, avail = stock) {
                 list.push(byProduct[product]);
             }
         }
-        want(a, missing, depth + 1);
-        want(b, missing, depth + 1);
+        // Each input only as far as the other one can be matched (partnerCap).
+        const [needA, needB] = partnerCap(product, missing, can);
+        want(a, needA, depth + 1);
+        want(b, needB, depth + 1);
     }
 
     const guardNeed = require('system.guardBoosts').empireNeed();
@@ -537,4 +569,4 @@ function sellable() {
     return SELLABLE.concat(Object.keys(Memory.labForSale || {}).filter(res => !SELLABLE.includes(res)));
 }
 
-module.exports = { PRIORITY, QUAD, QUAD_SWITCH, quadSupply, lineOf, targetPerRoom, MIN_RUN, sellable, profitList, freeStock, sellLine, PROFIT_CAP, PROFIT_KEEP, DRY_TICKS, DRY_COOLDOWN, run, plan, jobFor, surplus, recipeOf, candidates, targets, empireStock, stockCached, labRooms, SELLABLE, TARGET_PER_ROOM, COMBAT, AFTER_COMBAT };
+module.exports = { PRIORITY, QUAD, QUAD_SWITCH, quadSupply, lineOf, makeable, partnerCap, targetPerRoom, MIN_RUN, sellable, profitList, freeStock, sellLine, PROFIT_CAP, PROFIT_KEEP, DRY_TICKS, DRY_COOLDOWN, run, plan, jobFor, surplus, recipeOf, candidates, targets, empireStock, stockCached, labRooms, SELLABLE, TARGET_PER_ROOM, COMBAT, AFTER_COMBAT };

@@ -86,7 +86,8 @@ var spawn_BuildInstruction = {
                 
             case 'farScout':
                 // params: preset target rooms (bad-room re-check), else remote-mining targets
-                this.spawnFarScout(spawn, energyIndex, roomName, Array.isArray(params) ? params : undefined);
+                // params2 'burst': one of several expansion scouts out at once (system.expansion.burstScoutTargets).
+                this.spawnFarScout(spawn, energyIndex, roomName, Array.isArray(params) ? params : undefined, params2 === 'burst');
                 break;
                 
             case 'harasser':
@@ -505,12 +506,13 @@ var spawn_BuildInstruction = {
     },
     
     // Optimized method to spawn far scouts
-    spawnFarScout: function(spawn, energyIndex, roomName, targets) {
+    spawnFarScout: function(spawn, energyIndex, roomName, targets, burst) {
+        // Burst scouts (expansion intel while a GCL slot waits) have their own cap; the usual one is alone.
         const mScouts = _.filter(runtimeCache.homeCreeps(roomName), (creep) =>
-            creep.memory.priority == 'farScout' && creep.memory.homeRoom == roomName
+            creep.memory.priority == 'farScout' && creep.memory.homeRoom == roomName && !!creep.memory.expandScout === !!burst
         );
         
-        if (mScouts.length < 1) {
+        if (mScouts.length < (burst ? require('system.expansion').BURST_SCOUTS : 1)) {
             // MOVE parts never generate fatigue, so one is as fast as six (50 energy).
             const mConfig = [MOVE];
             const configCost = calculateConfigCost(mConfig);
@@ -523,7 +525,8 @@ var spawn_BuildInstruction = {
                         homeRoom: roomName,
                         deathWarn: mConfig.length * 4,
                         targets: targets,
-                        badRoomCheck: targets ? true : undefined
+                        badRoomCheck: targets ? true : undefined,
+                        expandScout: burst ? 1 : undefined
                     }
                 });
                 global.setSpawnBusy(spawn);

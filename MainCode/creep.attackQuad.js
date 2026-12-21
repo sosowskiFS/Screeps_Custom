@@ -26,6 +26,8 @@ const guard = require('creep.guardQuad');
 const intel = require('combat.intel');
 const staffing = require('defense.staffing');
 const formation = require('combat.formation');
+const skirmish = require('combat.skirmish');
+const scavenge = require('combat.scavenge');
 
 const OFFSETS = siege.OFFSETS;
 const STEPS = [[0, 0], [0, -1], [1, -1], [1, 0], [1, 1], [0, 1], [-1, 1], [-1, 0], [-1, -1]];
@@ -52,8 +54,27 @@ const NEARBY_STEPS = 10;      // ...this close, for dismantlers any spot that ho
 // TOUGH until healed back to full, and the next volley lands on it in full.
 const SAFETY = 1.25;
 
-let tick = -1, handled = new Set(), views = {};
-function begin() { if (tick !== Game.time) { tick = Game.time; handled = new Set(); views = {}; } }
+// Split squads (dismantlers in front, only the back pair heals): a member under this is healed before any
+// pre-heal, and by the healers of another squad of ours beside it when theirs are whole.
+const HELP_HITS = 0.9;
+const RESET_LONG = 20;        // a split squad's reset ends this late with everyone over LOSING_FLOOR, calm or not
+const SAFE_WAIT_LEFT = 500;   // a safe mode is waited out next door only with this much life left after it
+const REBOUND_HITS = 0.75;    // one uncovered volley takes less than this leaves: over it, judged on its whole body
+
+let tick = -1, handled = new Set(), views = {}, claims = {};
+function begin() { if (tick !== Game.time) { tick = Game.time; handled = new Set(); views = {}; claims = {}; } }
+// Tiles squads that acted before this one this tick step onto (claim, from run): { room: Set of KEYs }. With two
+// squads in a room, both stepped onto one tile, each lost a member's move and was torn, and the eight of them stood
+// tangled up for good (E17N43, test engine, 2026-12-16).
+function claimed(room) { return claims[room] || NONE; }
+const NONE = new Set();
+function claim(members) {
+    for (const c of members) {
+        const d = c._moved && STEPS[c._dir];
+        if (!d || !c.room) continue;
+        (claims[c.room.name] || (claims[c.room.name] = new Set())).add(siege.KEY(c.pos.x + d[0], c.pos.y + d[1]));
+    }
+}
 function view(room) { return views[room.name] || (views[room.name] = siege.viewOf(room)); }
 function pos(x, y, room) { return new RoomPosition(x, y, room); }
 function range(a, b) { return guard.range(a, b); }
@@ -70,7 +91,9 @@ function hostileCreeps(room) {
 function anchorGrid(room, v, members, opts = {}) {
     const own = new Set(members.map(c => c.name));
     const creeps = new Set();
-    if (opts.dynamic !== false) for (const c of room.find(FIND_CREEPS)) if (!own.has(c.name)) creeps.add(siege.KEY(c.pos.x, c.pos.y));
+    // (dynamic: false: his creeps don't count, they move. Another squad of ours holds its spot: always in the way.)
+    for (const c of room.find(FIND_CREEPS)) if (!own.has(c.name) && (opts.dynamic !== false || (c.memory && c.memory.attackSquad))) creeps.add(siege.KEY(c.pos.x, c.pos.y));
+    for (const t of claimed(room.name)) creeps.add(t);
     const m = new PathFinder.CostMatrix();
     for (let x = 0; x < 50; x++) for (let y = 0; y < 50; y++) {
         if (!siege.anchorOk(x, y, 2)) { m.set(x, y, 255); continue; }
@@ -129,6 +152,7 @@ function assemble(members, room, v, x, y, q) {
     const m = tileGrid(room, v);
     const own = new Set(members.map(c => c.name));
     for (const c of room.find(FIND_CREEPS)) if (!own.has(c.name)) m.set(c.pos.x, c.pos.y, 255);
+    for (const t of claimed(room.name)) m.set(...siege.XY(t), 255);
     return formation.gather(members, room, tiles, f.slots, m);
 }
 // Tile costs in room `name` for a member of the squad (255 blocked, 10 swamp, 2 plain), for crossing a border:
@@ -139,7 +163,7 @@ function tilesIn(name, members, o) {
     if (room && name === o.target) {
         const v = view(room);
         const own = new Set(members.map(c => c.name));
-        const others = new Set(room.find(FIND_CREEPS).filter(c => !own.has(c.name)).map(c => siege.KEY(c.pos.x, c.pos.y)));
+        const others = new Set(room.find(FIND_CREEPS).filter(c => !own.has(c.name)).map(c => siege.KEY(c.pos.x, c.pos.y)).concat([...claimed(name)]));
         return (x, y) => {
             const k = siege.KEY(x, y);
             return !siege.standable(v, k) || others.has(k) ? 255 : v.terrain[k] === 2 ? 10 : 2;
@@ -172,19 +196,55 @@ function healOn(members, c) {
     }
     return heal;
 }
+// The front pair of a dismantler squad: WORK, or ATTACK in its place (combat.siege.arm: against a player whose creeps
+// live off the energy dismantling drops). Either works from beside the wall, and can't heal the tick it does.
+function breaks(c) { return !!(c.getActiveBodyparts && (c.getActiveBodyparts(WORK) > 0 || c.getActiveBodyparts(ATTACK) > 0)); }
+// Only some of the squad heal (a split squad, combat.siege.dismantler): two pre-heals for four members.
+function splitSquad(members) {
+    const has = (c, type) => (c.body || []).some(p => p.type === type);
+    return members.some(c => breaks(c) && !has(c, HEAL)) && members.some(c => has(c, HEAL));
+}
+// The raw damage a tick member c may stand in on a split squad: what it can be healed back from when a volley
+// finds it uncovered (combat.siege.rebounds), by its whole TOUGH. Judged whole, not as it is now: hit once, it
+// is on its way back up where this holds, and backing off would only cost the wall.
+function reboundRaw(c, heal) {
+    if (nerve) return staffing.rawNeeded(wholeOf(c), heal);
+    return siege.rebounds((c.body || []).filter(p => p.type === TOUGH && p.boost).length, heal);
+}
+// Uncovered once more (no heal on it this tick), would the volley after that beat all the squad's healing on it?
+function atRisk(c, raw, heal) {
+    let lost = staffing.effectiveDamage(c, raw);
+    const body = c.body.map(p => { const take = Math.min(p.hits || 0, lost); lost -= take; return { type: p.type, boost: p.boost, hits: (p.hits || 0) - take }; });
+    return lost > 0 || staffing.effectiveDamage({ body }, raw) > heal;
+}
+function wholeOf(c) { return { body: (c.body || []).map(p => ({ type: p.type, boost: p.boost, hits: 100 })) }; }
+// The most on the cautious map (liveMap x SAFETY) split-squad member c may stand in. The rebound rule is the worst
+// case already, so without the margin. Under REBOUND_HITS, what it holds as it is now counts too: above, judged as
+// it was after one uncovered volley, every spot by the wall turned unsafe, and the squad stepped away and back
+// every few ticks without breaking anything (E28N33, test engine).
+function splitRaw(c, heal) {
+    const now = c.hits >= c.hitsMax * REBOUND_HITS ? wholeOf(c) : c;
+    return Math.min(staffing.rawNeeded(now, heal), reboundRaw(c, heal) * margin());
+}
 function formationHeal(members) { return members.reduce((n, c) => n + healOf(c), 0); }
 // Does what can land on member i standing at tile (x, y) stick past the formation's healing?
 function beaten(c, live, x, y, heal) {
     return staffing.effectiveDamage(c, live[siege.KEY(x, y)]) > heal;
 }
 function anchorUnsafe(members, live, heal) {
+    if (splitSquad(members)) {
+        const most = new Map(members.map(c => [c.name, splitRaw(c, heal)]));
+        return (x, y) => members.some(c => live[siege.KEY(x + off(c)[0], y + off(c)[1])] > most.get(c.name));
+    }
     return (x, y) => members.some(c => beaten(c, live, x + off(c)[0], y + off(c)[1], heal));
 }
 // What sticks on the member at (x, y) past the heal (for picking the safest place).
 function anchorRisk(members, live, heal, x, y) {
     let worst = 0;
+    const split = splitSquad(members);
     for (const c of members) {
-        worst = Math.max(worst, staffing.effectiveDamage(c, live[siege.KEY(x + off(c)[0], y + off(c)[1])]) - heal);
+        const raw = live[siege.KEY(x + off(c)[0], y + off(c)[1])];
+        worst = Math.max(worst, split ? raw - splitRaw(c, heal) : staffing.effectiveDamage(c, raw) - heal);
     }
     return worst;
 }
@@ -197,7 +257,7 @@ function massHits(target) {
 }
 // One shot a member: creeps not on ramparts first (armed ones first), then unramparted structures, then `wall`
 // (the barrier the squad works on), then the plan's barriers and the ramparts over its core.
-function fire(members, room, wall) {
+function fire(members, room, wall, focus) {
     if (wall && siege.spared(wall)) wall = null;   // its rampart gone: left for the looters
     const hostiles = hostileCreeps(room);
     const structures = room.find(FIND_HOSTILE_STRUCTURES).filter(s => s.structureType !== STRUCTURE_CONTROLLER &&
@@ -216,16 +276,22 @@ function fire(members, room, wall) {
     // dismantling can't heal that tick (heal: only when someone needs it).
     for (const c of members) {
         c._dismantling = false;
-        if (!c.getActiveBodyparts || !c.getActiveBodyparts(WORK) || !c.dismantle) continue;
+        if (!breaks(c)) continue;
+        const melee = !c.getActiveBodyparts(WORK);
         const beside = list => list.filter(o => range(c, o) <= 1);
+        // With ATTACK: a creep of his beside it off the ramparts, the weakest (on one, the rampart takes it). Not one with
+        // ATTACK of its own, which strikes back.
+        const prey = melee ? beside(hostiles).filter(h => !intel.onRampart(h) && !intel.assess(h).melee).sort((a, b) => a.hits - b.hits)[0] : null;
         // Open structures beside it first (a few ticks each), then the wall it works on.
-        let t = beside(structures).filter(open).sort((a, b) => a.hits - b.hits)[0];
+        let t = prey || beside(structures).filter(open).sort((a, b) => a.hits - b.hits)[0];
         if (!t && wall && range(c, wall) <= 1) t = wall;
         const barriers = beside(structures.filter(s => s.structureType === STRUCTURE_RAMPART)).concat(beside(walls));
         if (!t) t = barriers.filter(b => planned.has(b.pos.x * 50 + b.pos.y)).sort((a, b) => a.hits - b.hits)[0];
         if (!t) t = barriers.filter(b => cores.some(s => s.pos.x === b.pos.x && s.pos.y === b.pos.y)).sort((a, b) => a.hits - b.hits)[0];
         if (!t) t = barriers.sort((a, b) => a.hits - b.hits)[0];
-        if (t && c.dismantle(t) === OK) c._dismantling = true;
+        if (!t || (melee ? c.attack(t) : c.dismantle(t)) !== OK) continue;
+        c._dismantling = true; c._worked = Game.time;
+        if (!melee) scavenge.dropped(room.name, c, t);
     }
     for (const c of members) {
         if (!c.getActiveBodyparts(RANGED_ATTACK)) continue;
@@ -235,7 +301,7 @@ function fire(members, room, wall) {
         // ones were shot: E17N43's filler kept refilling the tower the dismantlers were breaking (2026-12-08).
         const armed = h => (intel.assess(h).dps || intel.assess(h).heal ? 1 : 0);
         const creeps = near(hostiles).filter(h => !intel.onRampart(h));
-        if (creeps.length) target = creeps.sort((a, b) => armed(b) - armed(a) || a.hits - b.hits)[0];
+        if (creeps.length) target = creeps.includes(focus) ? focus : creeps.sort((a, b) => armed(b) - armed(a) || a.hits - b.hits)[0];
         if (!target) {
             target = near(structures).filter(open).sort((a, b) => corePriority(a) - corePriority(b) || a.hits - b.hits)[0];
         }
@@ -254,6 +320,7 @@ function fire(members, room, wall) {
                 barriers.sort((a, b) => a.hits - b.hits)[0] || near(hostiles).sort((a, b) => a.hits - b.hits)[0];
         }
         if (!target) continue;
+        c._worked = Game.time;
         // Mass attack beside the target (the same damage on it, and some on the rest) or when it does 1.5x
         // a single shot on what is worth hitting: creeps off ramparts and structures with no rampart
         // over them. Ramparts in range don't count: spread over a wall of 45M ramparts it is wasted
@@ -281,13 +348,30 @@ function fire(members, room, wall) {
 //   - Missing hits first, then pre-heals: whole heals (about 624 each) went to members grazed for 30 by a mass
 //     attack while the member under fire lost a little TOUGH every tick, until it broke (E27N36, test engine).
 //   - Pre-heals spread over all four: more deaths in the test engine's arrival runs, less on the wall.
+// A split squad has two healers for four members, and he picks whom to shoot. By exposure alone the pre-heals
+// went to the dismantlers, whole, tick after tick (the tiles nearest his towers); E7N12's towers shot the healer
+// instead (shardX, 9300642 and 9301156). So there: first a member that couldn't come back from one more
+// volley with no heal on it (atRisk) or is under HELP_HITS, then the healers (without them the rest can't come
+// back), then the dismantlers. A graze alone doesn't come first: a healer healed a dismantler missing 108 and took
+// the next volley bare (9301163).
 const FOCUS_WEIGHT = [1, 0.5];
+// Members of other squads of ours in the room, down under HELP_HITS, in reach of healer h: the lowest.
+// E7N12's old squad had two healers healing themselves, whole, three tiles from the healer that died.
+function neighbour(h, members) {
+    if (!h.room || !h.room.find) return null;
+    return (h.room.find(FIND_MY_CREEPS) || []).filter(c => c.memory && c.memory.attackSquad && !members.includes(c) &&
+        c.hits < c.hitsMax * HELP_HITS && range(h, c) <= 3).sort((a, b) => a.hits - b.hits)[0] || null;
+}
 function heal(members, now) {
     const same = members.filter(c => c.room.name === members[0].room.name);
     // Every action costs CPU: with nobody hurt and nothing to see coming (travel), no heals.
     if (!now && same.every(c => c.hits >= c.hitsMax)) return;
     const incoming = c => now ? staffing.effectiveDamage(c, now[siege.KEY(c.pos.x, c.pos.y)] || 0) : 0;
-    const order = same.slice().sort((a, b) => (incoming(b) + b.hitsMax - b.hits) - (incoming(a) + a.hitsMax - a.hits));
+    const split = splitSquad(members);
+    const all = split ? formationHeal(same) : 0;
+    const broken = c => c.hits < c.hitsMax && (c.hits < c.hitsMax * HELP_HITS || !!now && atRisk(c, now[siege.KEY(c.pos.x, c.pos.y)] || 0, all));
+    const rank = new Map(same.map(c => [c.name, !split ? 0 : broken(c) ? 2 : healOf(c) > 0 ? 1 : 0]));
+    const order = same.slice().sort((a, b) => rank.get(b.name) - rank.get(a.name) || (incoming(b) + b.hitsMax - b.hits) - (incoming(a) + a.hitsMax - a.hits));
     const need = new Map(same.map(c => [c.name, c.hitsMax - c.hits]));
     order.forEach((c, i) => { if (FOCUS_WEIGHT[i]) need.set(c.name, need.get(c.name) + incoming(c) * FOCUS_WEIGHT[i]); });
     const given = {};
@@ -295,9 +379,15 @@ function heal(members, now) {
     // is sized for the back pair alone to hold the planned damage (siege.tolerance); counting what is about
     // to land too, the towers' every volley had the front pair healing two ticks in three.
     const pressed = same.some(c => c.hits < c.hitsMax * DISMANTLE_FLOOR);
+    const needy = same.some(c => c.hits < c.hitsMax * HELP_HITS);
+    // Split: the missing hits of a graze don't outbid a pre-heal (ranked order first, then the need left).
+    const first = (a, b) => (split ? rank.get(b.name) - rank.get(a.name) : 0) || need.get(b.name) - need.get(a.name);
     for (const h of same.filter(c => c.getActiveBodyparts(HEAL) && (pressed || !c._dismantling)).sort((a, b) => healOf(b) - healOf(a))) {
         const st = intel.assess(h);
-        const patients = same.filter(c => range(h, c) <= 3 && need.get(c.name) > 0).sort((a, b) => need.get(b.name) - need.get(a.name));
+        // Nobody of its own down: a member of another squad of ours that is.
+        const other = needy ? null : neighbour(h, members);
+        if (other) { if (range(h, other) <= 1) h.heal(other); else h.rangedHeal(other); continue; }
+        const patients = same.filter(c => range(h, c) <= 3 && need.get(c.name) > 0).sort(first);
         const p = patients[0];
         if (!p) continue;
         const amount = range(h, p) <= 1 ? st.heal : st.rangedHeal;
@@ -419,26 +509,52 @@ function hop(members, h, o, q) {
 }
 
 // ---------------------------------------------------------------- the siege
+const PICK_HOLD = 10;
+const LEFT_HOLD = 10;
+const DRIVEN_HOLD = 50;
+const ROOMY = 3;              // members in range of a wall another squad is on, for this one to join it there
 // The goal this tick: the anchor to stand on and the wall to fire at. null: nothing to do here.
-function choose(members, room, v, o, live, heal, close = false, reckless = false) {
+function choose(members, room, v, o, live, heal, close = false, reckless = false, q = null) {
     // The 2x2's corner, from the first member's place in it (fit): once the corner member aged out, its first
     // member's tile put every spot a tile off, and the squad walked along the wall.
     const a = { x: members[0].pos.x - off(members[0])[0], y: members[0].pos.y - off(members[0])[1] };
-    const dist = siege.reach(v, { x: a.x, y: a.y }, 2);
+    // Another squad of the order in the room: its tiles, and those it is making for, are in the way.
+    const beside = q ? others(o, q.id, room.name) : [];
+    const theirs = new Set();
+    for (const { s, at } of beside) {
+        for (const c of at) theirs.add(siege.KEY(c.pos.x, c.pos.y));
+        if (s.spot && Game.time - s.spot.t <= 2) for (const t of siege.footprint(s.spot.x, s.spot.y, 2)) theirs.add(t);
+    }
+    for (const t of siege.footprint(a.x, a.y, 2)) theirs.delete(t);
+    const dist = siege.reach(v, { x: a.x, y: a.y }, 2, theirs.size ? theirs : undefined);
     const tol = OFFSETS.map(() => Infinity);
-    for (const c of members) tol[c._off] = staffing.rawNeeded(c, heal);
+    const split = splitSquad(members);
+    for (const c of members) tol[c._off] = split ? splitRaw(c, heal) : staffing.rawNeeded(c, heal);
     // Short of a member (aged out): its tile neither fires nor takes damage. Counted as one that fires, the
     // three left stepped along the wall after a structure only the empty corner was in range of.
     const slots = members.length < OFFSETS.length ? OFFSETS.map((_, i) => members.some(c => c._off === i)) : undefined;
     const opts = { dist, damage: live, tolerance: tol, slots };
     // Only spots nobody else stands on (the squad before this one may still be at the wall).
     const own = new Set(members.map(c => c.name));
-    const taken = new Set(room.find(FIND_CREEPS).filter(c => !own.has(c.name)).map(c => siege.KEY(c.pos.x, c.pos.y)));
+    const taken = new Set(room.find(FIND_CREEPS).filter(c => !own.has(c.name)).map(c => siege.KEY(c.pos.x, c.pos.y)).concat([...theirs]));
     const free = s => !taken.size || siege.footprint(s.x, s.y, 2).every(t => !taken.has(t));
     // Walls: with no defender about, from beside them where that still holds (opts.close).
     const wallOpts = close ? Object.assign({}, opts, { close: true }) : opts;
-    // reckless (pressing): the best spot, safe or not (safe ones still rank first).
-    const wallSpot = k => siege.spots(v, k, wallOpts).find(s => (s.safe || reckless) && free(s));
+    // reckless (pressing, and in its last PRESS_LAST ticks): the best spot, safe or not (safe ones still rank first).
+    // Not the anchor it was just driven off (LEFT_HOLD): what it learns of the towers' damage (learn) rises after a volley
+    // and eases off over the next ticks, and on the edge of holding it stepped back on two ticks later, again and again.
+    const tower = q && !reckless ? towersHold(members, v, q.surprise || 1, heal) : () => true;
+    const left = q && q.left && Game.time - q.left.t < LEFT_HOLD ? q.left : null;
+    const holds = (x, y) => tower(x, y) && !(left && left.x === x && left.y === y);
+    // One it will not be sent off again for his creeps on the ramparts (steady: threatened's own test) before one it
+    // steps onto and back from every few ticks. Alone in the room only: two squads keep to a wall by q.pick, below, and
+    // with this they worked the same one for half as long (E17N43, test engine).
+    const stays = q && !reckless && !beside.length ? towersHold(members, v, q.surprise || 1, heal, true) : () => true;
+    const wallSpot = k => {
+        const list = siege.spots(v, k, wallOpts).filter(s => (s.safe || reckless) && free(s) && holds(s.x, s.y));
+        const s = list.find(s => (!list[0].adjacent || s.adjacent) && stays(s.x, s.y));
+        return s ? Object.assign(s, { steady: true }) : list[0];
+    };
     // Its structures with no rampart over them that we can get to: towers, then spawns, then the nearest.
     // Only from where the quad stands, or from a spot its healing covers even with the TOUGH broken:
     // walking further into the towers' reach for an extractor is how a member is lost (a member hit once
@@ -449,13 +565,17 @@ function choose(members, room, v, o, live, heal, close = false, reckless = false
     // extensions (500-1,000 hits, a tick or two each for them) six tiles off, their spots hotter than the healing
     // alone (2026-12-08, the user's rule). A ranged quad keeps to the stricter rule: it kills them far slower,
     // and shoots those within 3 of its wall anyway.
-    const work = members.some(m => m.getActiveBodyparts && m.getActiveBodyparts(WORK) > 0);
-    const easy = s => s.dist === 0 || s.worst <= heal || (work && s.dist <= NEARBY_STEPS);
+    const work = members.some(breaks);
+    // The plan's way in all open (nothing left of it to break): any distance. Their body is sized for the fight at
+    // its end (combat.siege.planNeed), and there is no wall of the plan to keep to: held to NEARBY_STEPS, a squad
+    // stood at the border, 19 steps from a tower in the open, for the rest of its life (E7N12, test engine).
+    const barriers = (o.plan.barriers || []).filter(([x, y]) => v.barriers.has(siege.KEY(x, y)) || v.blocking.has(siege.KEY(x, y)));
+    const easy = s => s.dist === 0 || s.worst <= heal || (work && (!barriers.length || s.dist <= NEARBY_STEPS));
     let best = null;
     for (const s of v.structures) {
         if (s.ramparted || siege.spared(s)) continue;
         // Dismantlers take it apart from beside it (one RANGED_ATTACK each would take ages from range 3).
-        const spot = siege.spots(v, siege.KEY(s.x, s.y), work ? wallOpts : opts).find(sp => sp.safe && easy(sp) && free(sp) && (!work || sp.adjacent > 0));
+        const spot = siege.spots(v, siege.KEY(s.x, s.y), work ? wallOpts : opts).find(sp => sp.safe && easy(sp) && free(sp) && (!work || sp.adjacent > 0) && holds(sp.x, sp.y));
         // "Immediately accessible": a safe spot for it the quad can walk to (only through spots that hold),
         // nothing to break first. Cheap kills before grinding a wall.
         if (!spot || spot.dist > NEAR_STEPS) continue;
@@ -464,19 +584,118 @@ function choose(members, room, v, o, live, heal, close = false, reckless = false
     }
     if (best) return { spot: best.spot, wall: null, kind: 'structure', target: { x: best.x, y: best.y } };
     // The plan's barriers, in order: the first one there is a safe spot for.
-    const barriers = (o.plan.barriers || []).filter(([x, y]) => v.barriers.has(siege.KEY(x, y)) || v.blocking.has(siege.KEY(x, y)));
-    for (const [x, y] of barriers) {
-        const spot = wallSpot(siege.KEY(x, y));
-        if (spot) return { spot, wall: { x, y }, kind: 'barrier' };
-    }
+    // With another squad in: the wall that one is on, if there is room for (nearly) the whole squad to fire on it;
+    // else the plan's walls, then the second breach's, the first with as much room; else the one with the most.
+    if (beside.length) {
+        const standing = ([x, y]) => v.barriers.has(siege.KEY(x, y)) || v.blocking.has(siege.KEY(x, y));
+        const shared = beside.map(x => x.s.wall && x.s.wall.split(',').map(Number)).filter(w => w && standing(w));
+        const second = ((o.plan.fallback && o.plan.fallback.barriers) || []).filter(standing);
+        const roomy = Math.min(ROOMY, members.length);
+        // It keeps to the wall it picked (q.pick) until that has had no room for PICK_HOLD ticks: the other squad
+        // stepping back and in again closed and opened its spot, and it turned round between two walls every few
+        // ticks without firing on either (E17N43, test engine). Driven off its spot by the wall within DRIVEN_HOLD
+        // ticks, it fires from where it stands if all are in range there, rather than step up and be driven off again.
+        const pick = q.pick && standing(q.pick.at) ? q.pick : null;
+        const at = ([x, y], spot) => ({ spot, wall: { x, y }, kind: 'barrier' });
+        const driven = q.backedAt !== undefined && Game.time - q.backedAt < DRIVEN_HOLD;
+        const here = w => siege.spots(v, siege.KEY(w[0], w[1]), opts).find(s => s.x === a.x && s.y === a.y && s.safe && s.inRange >= members.length);
+        if (pick) {
+            const spot = (driven && here(pick.at)) || wallSpot(siege.KEY(pick.at[0], pick.at[1]));
+            if (spot && spot.inRange >= roomy) { pick.ok = Game.time; return at(pick.at, spot); }
+        }
+        let most = null, choice = null;
+        for (const w of shared.concat(barriers, second)) {
+            const spot = wallSpot(siege.KEY(w[0], w[1]));
+            if (!spot) continue;
+            if (spot.inRange >= roomy) { choice = at(w, spot); break; }
+            if (!most || spot.inRange > most.spot.inRange) most = at(w, spot);
+        }
+        choice = choice || most;
+        if (pick && choice && Game.time - pick.ok < PICK_HOLD) {
+            const k = siege.KEY(a.x, a.y);
+            return at(pick.at, { x: a.x, y: a.y, k, inRange: 0, adjacent: 0, worst: live[k], safe: true, dist: 0 });
+        }
+        if (choice) { q.pick = { at: [choice.wall.x, choice.wall.y], ok: Game.time }; return choice; }
+    } else if (q) delete q.pick;
     // Past the plan: the ramparts over its towers, then spawns, then the rest.
     const cores = v.structures.filter(s => s.ramparted).sort((s1, s2) =>
         (BREAK_PRIORITY[s1.type] !== undefined ? BREAK_PRIORITY[s1.type] : 2) - (BREAK_PRIORITY[s2.type] !== undefined ? BREAK_PRIORITY[s2.type] : 2));
-    for (const s of cores) {
-        const spot = wallSpot(siege.KEY(s.x, s.y));
-        if (spot) return { spot, wall: { x: s.x, y: s.y }, kind: 'core' };
+    const list = barriers.map(([x, y]) => ({ x, y, kind: 'barrier' })).concat(cores.map(s => ({ x: s.x, y: s.y, kind: 'core' })));
+    const picked = pickWall(v, list, wallSpot, work, q || {}, siege.damageOf((q && q.body) || o.body || { ranged: 20 }) || 1);
+    if (picked) return picked;
+    // Every wall held: what of his is outside his walls (his structures with no rampart over them, containers, his
+    // creeps with no weapon: miners, haulers, claimers), from a spot that holds, the nearest. E25N31's second squad
+    // stood by the border for its life while a miner, its link and container worked outside his walls (2026-12-17).
+    const loose = looseTargets(room, v);
+    let near = null;
+    for (const t of loose) {
+        const spot = siege.spots(v, siege.KEY(t.x, t.y), opts).find(s => s.safe && free(s) && holds(s.x, s.y) && s.dist <= NEAR_STEPS && siege.footprint(s.x, s.y, 2).every(k => openGround(v)[k]));
+        if (spot && (!near || spot.dist < near.spot.dist)) near = { spot, t };
     }
+    if (near) return { spot: near.spot, wall: near.t.container ? { x: near.t.x, y: near.t.y } : null, kind: 'loose', target: { x: near.t.x, y: near.t.y },
+        held: barriers[0] ? { x: barriers[0][0], y: barriers[0][1] } : null };
     return { spot: null, wall: barriers[0] ? { x: barriers[0][0], y: barriers[0][1] } : null, kind: barriers.length ? 'blocked' : 'none' };
+}
+// The wall to work on, of `list` (the plan's, then those over his structures: in that order) or, with none of them to
+// be had, any other he has: { spot, wall, kind } or null.
+//   - One the front pair can stand beside before one only the healers' few RANGED_ATTACK reach (work: a dismantler squad).
+//   - It stays with the wall it is on (q.on) while a spot there holds, until the plan's first wall is another one.
+//   - A wall it lost every spot at is left alone for SHUT_HOLD ticks (q.shut) if there is any other.
+// Taking the first wall with a safe spot, afresh every tick, E27N36's squad (shardX, 2026-12-21, 9530126-9530799) walked
+// between the walls at 3,18 and 22,14, fifteen tiles apart, for its last 670 ticks: his one boosted defender followed it
+// west, each time it turned back east he went back in, and 3,18 was the plan's first and safe again. Nothing came off either.
+const SHUT_HOLD = 100;
+const LOOK_AGAIN = 10;         // ticks between looks at every wall he has while none will do (q.none; it costs CPU)
+function pickWall(v, list, wallSpot, work, q, damage) {
+    const id = w => w.x + ',' + w.y;
+    const standing = w => v.barriers.has(siege.KEY(w.x, w.y)) || v.blocking.has(siege.KEY(w.x, w.y));
+    const spots = new Map();
+    const spotOf = w => { if (!spots.has(id(w))) spots.set(id(w), wallSpot(siege.KEY(w.x, w.y)) || null); return spots.get(id(w)); };
+    const good = w => { const s = spotOf(w); return !!s && (!work || s.adjacent > 0); };
+    const best = w => good(w) && spotOf(w).steady;
+    const shut = q.shut || {};
+    for (const k in shut) if (Game.time - shut[k] >= SHUT_HOLD) delete shut[k];
+    const open = w => shut[id(w)] === undefined;
+    const first = list[0] && id(list[0]);
+    const take = w => {
+        if (!q.on || q.on.x !== w.x || q.on.y !== w.y) q.on = { x: w.x, y: w.y, kind: w.kind };
+        q.on.first = first;
+        return { spot: spotOf(w), wall: { x: w.x, y: w.y }, kind: w.kind };
+    };
+    const on = q.on;
+    if (on && standing(on)) {
+        const moved = on.first !== first && list[0] && good(list[0]) && open(list[0]);
+        if (!moved && good(on)) return take(on);
+        if (!spotOf(on)) shut[id(on)] = Game.time;
+    }
+    if (Object.keys(shut).length) q.shut = shut; else delete q.shut;
+    // Any other wall: the least work, the walk to it counted as what the squad would have done meanwhile.
+    let rest = null;
+    const others = () => rest || (rest = [...v.barriers.keys()].map(k => { const [x, y] = siege.XY(k); return { x, y, kind: 'barrier', hits: v.barriers.get(k).hits || 0 }; })
+        .filter(w => !list.some(l => l.x === w.x && l.y === w.y) && spotOf(w)).sort((a, b) => a.hits + spotOf(a).dist * damage - b.hits - spotOf(b).dist * damage));
+    let w = list.find(w => open(w) && best(w));
+    if (!w && work && !(Game.time - q.none < LOOK_AGAIN)) {
+        w = others().find(w => open(w) && best(w));
+        if (w) delete q.none; else q.none = Game.time;
+    }
+    w = w || list.find(w => open(w) && good(w)) || list.find(w => open(w) && spotOf(w)) || list.find(good) || list.find(spotOf);
+    if (w) return take(w);
+    delete q.on;
+    return null;
+}
+function openGround(v) { return v._outside || (v._outside = siege.outside(v)); }
+// His things the squad can get at outside his walls: { x, y, container } (on open ground or beside it).
+function looseTargets(room, v) {
+    const out = [], open = openGround(v), white = Memory.whiteList || [];
+    const reachable = (x, y) => siege.neighbours(siege.KEY(x, y)).some(k => open[k]) || open[siege.KEY(x, y)];
+    for (const s of v.structures) if (!s.ramparted && !siege.spared(s) && reachable(s.x, s.y)) out.push({ x: s.x, y: s.y });
+    for (const s of room.find(FIND_STRUCTURES)) if (s.structureType === STRUCTURE_CONTAINER && !v.ramparted.has(siege.KEY(s.pos.x, s.pos.y)) && reachable(s.pos.x, s.pos.y)) out.push({ x: s.pos.x, y: s.pos.y, container: true });
+    for (const c of room.find(FIND_HOSTILE_CREEPS)) {
+        if (c.owner && white.includes(c.owner.username)) continue;
+        if ((c.body || []).some(p => p.type === ATTACK || p.type === RANGED_ATTACK) || !open[siege.KEY(c.pos.x, c.pos.y)]) continue;
+        out.push({ x: c.pos.x, y: c.pos.y });
+    }
+    return out;
 }
 function wallAt(room, w) {
     if (!w) return null;
@@ -545,51 +764,63 @@ function noteHeals(q, given) {
 const LOOKAHEAD = 5;
 const OPEN_KILL_TICKS = 2;
 const BOLD_SCALE = 1.1;       // learnt surprise (learn) above this: no holding beside the wall
-function threatened(members, v, scale, heal) {
-    heal = heal / 2;
+// On a split squad, also by what a member can't be healed back from once a volley has found it uncovered
+// (reboundRaw), which is what counts for a whole one; and the member furthest down is sure of all the healing
+// (heal() puts both healers on it), so it is judged on that: half called every uncovered volley a threat and sent
+// the squad off a spot that held. Others down at the same time: half, as before.
+// Would the towers alone have threatened() send it off the anchor at (x, y)? (Its first test: what each member is
+// sure of, half the healing, against what the towers do there.) choose keeps to anchors where they don't: picked by the
+// whole healing, a spot by E7N12's wall was stepped onto, backed off from the next tick and stepped onto again, every
+// three ticks for a hundred (2026-12-17).
+// parked: his creeps on his ramparts or behind them counted too, as threatened() does: a spot it won't be sent off again.
+function towersHold(members, v, scale, full, parked = false) {
+    const split = splitSquad(members);
+    const down = split ? members.filter(c => c.hits < c.hitsMax).sort((a, b) => a.hits - b.hits)[0] : null;
+    const towers = siege.towerMap(v);
+    const held = parked ? v.hostiles.map(h => [h, siege.heldReach(v, h)]).filter(([, r]) => r) : [];
+    return (x, y) => members.every(c => {
+        const heal = split && (c === down || c.hits >= c.hitsMax) ? full : full * sureShare(split);
+        const [dx, dy] = off(c);
+        const k = siege.KEY(x + dx, y + dy);
+        const tower = towers[k] * scale + held.reduce((n, [h, r]) => n + (r.ranged[k] ? h.ranged || 0 : 0) + (r.melee[k] ? h.melee || 0 : 0), 0);
+        return !(split && tower > reboundRaw(c, full)) && staffing.effectiveDamage(c, tower) <= heal;
+    });
+}
+function threatened(members, v, scale, full) {
+    const split = splitSquad(members);
+    const down = split ? members.filter(c => c.hits < c.hitsMax).sort((a, b) => a.hits - b.hits)[0] : null;
     const towers = siege.towerMap(v);
     const K = siege.KEY;
     const dist = (ax, ay, bx, by) => Math.max(Math.abs(ax - bx), Math.abs(ay - by));
     const armed = v.hostiles.filter(h => members.some(c => dist(c.pos.x, c.pos.y, h.x, h.y) <= LOOKAHEAD));
-    const occupied = new Set(v.hostiles.map(h => K(h.x, h.y)));
     const steps = LOOKAHEAD - 3;
     const quadDps = members.reduce((n, c) => n + intel.assess(c).ranged, 0);
     for (const c of members) {
+        const heal = split && (c === down || c.hits >= c.hitsMax) ? full : full * sureShare(split);
+        const most = split ? reboundRaw(c, full) : Infinity;
         const tower = towers[K(c.pos.x, c.pos.y)] * scale;
-        if (staffing.effectiveDamage(c, tower) > heal) return true;
+        if (tower > most || staffing.effectiveDamage(c, tower) > heal) return true;
         let raw = tower, parked = false, open = 0;
         const openHits = new Set();
-        const taken = new Set();
         for (const h of armed) {
             const r = dist(c.pos.x, c.pos.y, h.x, h.y);
-            if (v.ramparted.has(K(h.x, h.y)) && r <= 3) {
-                raw += (h.ranged || 0) + (r <= 1 ? h.melee || 0 : 0);
-                parked = true;
+            // On his ramparts or behind them: what it can do from where it can get to over them (siege.heldReach): a
+            // melee one only beside his walls. Counted as in the open, a 40-ATTACK one two tiles behind E7N12's wall
+            // drove squads off spots it could never have reached (2026-12-17).
+            const held = siege.heldReach(v, h);
+            if (held) {
+                const k = K(c.pos.x, c.pos.y);
+                const add = (held.ranged[k] ? h.ranged || 0 : 0) + (held.melee[k] ? h.melee || 0 : 0);
+                if (add) { raw += add; parked = true; }
                 continue;
             }
             // In the open and able to walk into reach.
-            if (!v.ramparted.has(K(h.x, h.y)) && ((h.ranged && r <= 3 + steps) || (h.melee && r <= 1 + steps))) {
+            if ((h.ranged && r <= 3 + steps) || (h.melee && r <= 1 + steps)) {
                 open += (h.ranged || 0) + (r <= 1 + steps ? h.melee || 0 : 0);
                 openHits.add(h);
-                continue;
             }
-            if (!h.ranged) continue;
-            // A free post within 3 of the member it can reach in `steps`.
-            let post = -1;
-            for (let dx = -3; dx <= 3 && post < 0; dx++) for (let dy = -3; dy <= 3; dy++) {
-                const x = c.pos.x + dx, y = c.pos.y + dy;
-                if (x < 0 || y < 0 || x > 49 || y > 49) continue;
-                const k = K(x, y);
-                if (!v.posts.has(k) || occupied.has(k) || taken.has(k) || dist(h.x, h.y, x, y) > steps) continue;
-                post = k;
-                break;
-            }
-            if (post < 0) continue;
-            taken.add(post);
-            raw += h.ranged;
-            parked = true;
         }
-        if (!(staffing.effectiveDamage(c, raw + open) > heal)) continue;
+        if (!(raw + open > most || staffing.effectiveDamage(c, raw + open) > heal)) continue;
         if (parked) return true;
         // Only creeps in the open: run unless they all die first.
         const hits = [...openHits].reduce((n, h) => n + (h.hits || 5000), 0);
@@ -600,6 +831,8 @@ function threatened(members, v, scale, heal) {
 // One formation step in direction dir (all members together, none tired).
 function stepDir(members, dir) {
     if (!dir || members.some(c => c.fatigue || !c.getActiveBodyparts(MOVE))) return false;
+    const taken = claimed(members[0].room.name);
+    if (taken.size && members.some(c => taken.has(siege.KEY(c.pos.x + STEPS[dir][0], c.pos.y + STEPS[dir][1])))) return false;
     for (const c of members) c.move(dir);
     return true;
 }
@@ -653,7 +886,7 @@ function siegeTick(members, o, q) {
     const scale = learn(members, q);
     const expectedBefore = q.seen || {};
     const raw = siege.liveMap(v);
-    const live = raw.map(d => d * scale * SAFETY);
+    const live = raw.map(d => d * scale * margin());
     const now = siege.nowMap(v).map(d => d * scale);
     const quadHeal = formationHeal(members);
     // What this tick should cost each member at most (focused), for the next tick's learn().
@@ -680,12 +913,17 @@ function siegeTick(members, o, q) {
     const lost = Object.keys(before).some(n => !q.hits[n] && !(q.aged || []).includes(n));
     if (q.losing || shock || lost) q.calm = 0; else q.calm = (q.calm || 0) + 1;
     const press = pressing(q);
-    if (!press && !q.reset && (shock || lost || members.some(c => c.hits < c.hitsMax * RESET_HITS) ||
-        (q.losing >= LOSING_TICKS && members.some(c => c.hits < c.hitsMax * LOSING_FLOOR)))) {
+    // (With nerve, only for a member that is low: backing off for every hard volley, a spare squad spent its life walking
+    // away from E7N12's wall and back, test engine.)
+    if (!press && !q.reset && ((!nerve && (shock || lost)) || members.some(c => c.hits < c.hitsMax * (nerve ? NERVE_RESET : RESET_HITS)) ||
+        (!nerve && q.losing >= LOSING_TICKS && members.some(c => c.hits < c.hitsMax * (splitSquad(members) ? REBOUND_HITS : LOSING_FLOOR))))) {
         q.reset = Game.time;
         console.log('[attack] ' + o.target + ' ' + q.id + ': backing off to reset');
     }
     if (q.reset && members.every(c => c.hits >= c.hitsMax * RESUME_HITS) && q.calm >= CALM_TICKS) delete q.reset;
+    // A split squad always has two members uncovered: towers that keep picking one take a little off somebody
+    // every other tick, however far it backed off, and it was never calm again (E28N33, test engine).
+    if (q.reset && Game.time - q.reset >= RESET_LONG && splitSquad(members) && members.every(c => c.hits >= c.hitsMax * LOSING_FLOOR)) delete q.reset;
     // Still losing hits where it backed off to: more lands than it can see (operated towers, a nuke,
     // fire from out of sight). Out of the room to heal.
     if (q.reset && Game.time - q.reset >= LOSING_TICKS && (q.losing >= LOSING_TICKS || shock)) { q.out = 1; return outTick(members, o, q); }
@@ -696,7 +934,7 @@ function siegeTick(members, o, q) {
         // Re-form on the safest anchor near the first member (pressing: around the first member where it is).
         const p = members[0].pos;
         const here = press && siege.anchorOk(p.x, p.y, 2) && siege.footprint(p.x, p.y, 2).every(t => siege.standable(v, t));
-        const s = here ? { x: p.x, y: p.y } : safest(members, v, live, quadHeal);
+        const s = here ? { x: p.x, y: p.y } : regroup(members, room, v, live, quadHeal, o, q) || safest(members, v, live, quadHeal);
         if (s) assemble(members, room, v, s.x, s.y, q);
         fire(members, room, null);
         heal(members, now);
@@ -736,7 +974,9 @@ function siegeTick(members, o, q) {
     if (threat && canSwitch(o, q) && switchRoute(o, q, 'outmatched') === 'out') return outTick(members, o, q);
     if (threat && q.switchedAt !== undefined && Game.time - q.switchedAt < SWITCH_HOLD) {
         const r = headOver(members, room, v, o, q, anchor, live, quadHeal);
-        if (r === 'stuck') { q.out = 1; return outTick(members, o, q); }
+        // (A spare squad stays: walking out past them and in again is how E7N12's lost a member each time, test engine. It
+        // backs off to where it holds, below.)
+        if (r === 'stuck' && !q.spare) { q.out = 1; return outTick(members, o, q); }
         if (r === 'moving') { fire(members, room, null); noteHeals(q, heal(members, now)); q.phase = 'siege'; return; }
     }
     if (!press && (q.reset || threat || (!bold && unsafe(anchor.x, anchor.y)))) {
@@ -748,7 +988,7 @@ function siegeTick(members, o, q) {
             return outTick(members, o, q);
         }
         if (s.dir) stepDir(members, s.dir);
-        if (!q.reset && s.dir) q.backedOff = (q.backedOff || 0) + 1;
+        if (!q.reset && s.dir) { q.backedOff = (q.backedOff || 0) + 1; q.backedAt = Game.time; q.left = { x: anchor.x, y: anchor.y, t: Game.time }; }
         if (!q.reset && stalled(members, o, q, room, anchor, null)) return outTick(members, o, q);
         fire(members, room, null);
         noteHeals(q, heal(members, now));
@@ -757,10 +997,13 @@ function siegeTick(members, o, q) {
     }
     // Walls are fired on from beside them (mass attack) wherever that holds (choose, close).
     // Dismantlers always go beside the wall (they work at range 1).
-    const dismantlers = members.some(m => m.getActiveBodyparts(WORK) > 0);
-    const c = choose(members, room, v, o, live, quadHeal, bold || press || dismantlers, press);
+    const dismantlers = members.some(breaks);
+    const c = choose(members, room, v, o, live, quadHeal, bold || press || dismantlers, press && (!!q.charge || lastTicks(members)), q);
     wall = c.wall;
     let goal = c.spot;
+    // Its walls held, it works on what is loose outside them, and gives the wall up to its defenders (shift: only if
+    // they do hold it), so the plan goes to the next breach.
+    if (c.kind === 'loose' && c.held && !press) attack.shift(o.target, c.held.x, c.held.y);
     // Already beside the wall it is breaking, and not threatened: it stays, however the spots rank this
     // tick (the ranking is cautious about defenders a step away; staying is the threatened test's call).
     // Unless a safe spot a step or two away has more members beside it (both front members mass attacking: one
@@ -770,7 +1013,7 @@ function siegeTick(members, o, q) {
     // ...and only out of every armed creep's reach (two steps: live less the towers): with defenders posted by
     // it, a step closer cost a member (E27N36, test engine, towers 1.5x unseen).
     const towersRaw = siege.towerMap(v);
-    const creepsOn = t => live[t] - towersRaw[t] * scale * SAFETY > 1;
+    const creepsOn = t => live[t] - towersRaw[t] * scale * margin() > 1;
     const better = c.spot && c.spot.safe && c.spot.adjacent > besideNow && (c.spot.dist || 0) <= 2 &&
         !siege.footprint(c.spot.x, c.spot.y, 2).some(creepsOn) && !members.some(m => creepsOn(siege.KEY(m.pos.x, m.pos.y)));
     const wallHere = (bold || press) && c.wall && (c.kind === 'barrier' || c.kind === 'core' || c.kind === 'blocked') &&
@@ -787,7 +1030,7 @@ function siegeTick(members, o, q) {
         goal = anchor;
     }
     // Standing to strip a structure in reach is work; standing with its wall out of reach is not.
-    const still = anchor.x === goal.x && anchor.y === goal.y && c.kind !== 'structure';
+    const still = anchor.x === goal.x && anchor.y === goal.y && c.kind !== 'structure' && c.kind !== 'loose';
     if (!press && stalled(members, o, q, room, anchor, still ? wall : undefined)) return outTick(members, o, q);
     // At its spot: a split squad's dismantlers (combat.siege.dismantler: only the front pair has WORK) change
     // places with a healer beside what it breaks, so they are the ones beside it.
@@ -801,13 +1044,14 @@ function siegeTick(members, o, q) {
     noteHeals(q, heal(members, now));
     q.phase = q.reset ? 'reset' : 'siege';
     q.wall = wall ? wall.x + ',' + wall.y : undefined;
+    q.spot = { x: goal.x, y: goal.y, t: Game.time };
 }
-// A member with WORK not beside `target` and one without WORK beside it (each still in the 2x2) swap places:
+// A member with WORK (or ATTACK: breaks) not beside `target` and one without beside it (each still in the 2x2) swap places:
 // both move onto the other's tile in one tick. One pair a tick. True if it moved.
 function arrange(members, target) {
     if (!target || members.some(c => c.fatigue || !c.getActiveBodyparts(MOVE))) return false;
     const t = { pos: pos(target.x, target.y, members[0].room.name) };
-    const works = c => c.getActiveBodyparts(WORK) > 0;
+    const works = breaks;
     const out = members.filter(c => works(c) && range(c, t) > 1);
     const spare = members.filter(c => !works(c) && range(c, t) <= 1);
     if (!out.length || !spare.length) return false;
@@ -852,7 +1096,7 @@ function switchRoute(o, q, why) {
 // spots that hold. 'moving', 'there' (at it: the usual rules again), or 'stuck' (no way through: out, and in
 // by its side).
 function headOver(members, room, v, o, q, anchor, live, quadHeal) {
-    const c = choose(members, room, v, o, live, quadHeal, false);
+    const c = choose(members, room, v, o, live, quadHeal, false, false, q);
     if (!c.spot) return 'stuck';
     if (c.spot.x === anchor.x && c.spot.y === anchor.y) return 'there';
     // By the way that takes least (as when leaving): every tile by the defenders it is leaving is in their
@@ -883,6 +1127,246 @@ function stalled(members, o, q, room, anchor, wall) {
     q.out = 1;
     return true;
 }
+// ---------------------------------------------------------------- in the open
+// A force that comes for the squad in the open (combat.skirmish): true when this handled the tick. The squad stays
+// a 2x2 throughout: its healing only adds up together, and walking out in single file past them is how E7N12's
+// squad was lost (2026-12-16).
+//   - Played out, one of ours dies: out over the border they can't cut off, as one, while there are still SPARE_WORK
+//     ticks in hand (until then it works on). Cut off: it keeps away from their melee as long as it can, firing.
+//   - Nobody dies: it works on until they are ENGAGE tiles off, then fights: all fire on one of them, keeping every
+//     member out of their melee's reach (kite), else within range of the one it fires on.
+const ENGAGE = 7;
+const SPARE_WORK = 8;
+const MELEE_CLEAR = 4;
+const BESIDE = 5;             // another squad of ours this close fights along
+function openFight(members, o, q) {
+    const room = members[0].room, v = view(room);
+    if (pressing(q)) return false;
+    const force = skirmish.foes(room, members, v);
+    if (!force) { delete q.foe; delete q.fleeing; delete q.skirmish; return false; }
+    const towers = siege.towerMap(v);
+    const worker = members.some(breaks);
+    // What else lands where it stands: the towers, and his armed creeps on the ramparts in reach (not of the force).
+    const posted = v.hostiles.filter(h => v.ramparted.has(siege.KEY(h.x, h.y)));
+    const fixed = c => towers[siege.KEY(c.pos.x, c.pos.y)] + posted.reduce((n, h) => {
+        const r = Math.max(Math.abs(h.x - c.pos.x), Math.abs(h.y - c.pos.y));
+        return n + (r <= 3 ? h.ranged || 0 : 0) + (r <= 1 ? h.melee || 0 : 0);
+    }, 0);
+    const worst = Math.max(...members.map(fixed)) * (q.surprise || 1);
+    const friends = [].concat(...others(o, q.id, room.name).map(x => x.at)).filter(c => members.some(m => range(m, c) <= BESIDE));
+    const verdict = skirmish.outlook(members, force.creeps, worst, worker, friends).verdict;
+    attack.resisted(o.target, force.creeps, verdict, q);
+    const own = new Set(members.map(c => c.name));
+    const blocked = new Set(room.find(FIND_CREEPS).filter(c => !own.has(c.name)).map(c => siege.KEY(c.pos.x, c.pos.y)));
+    const anchor = anchorOf(members);
+    const lose = verdict === 'lose';
+    if (!lose) delete q.fleeing;
+    if (!lose && force.near > ENGAGE) return false;
+    // Nobody to keep away from (no melee among them): the siege rules (threatened) know when to stand and shoot
+    // and when to back off. Stepping up to have all in range put the quad between two defenders (E17N43, test engine).
+    const melee = force.creeps.some(h => intel.assess(h).melee > 0);
+    // A fight begun against melee goes on until the rest of them are gone.
+    if (!lose && !melee && !q.skirmish) return false;
+    let way = null;
+    if (lose && anchor) {
+        way = skirmish.flight(v, anchor, force, waysOut(o, v), o.plan.side, blocked);
+        if (way && way.spare >= SPARE_WORK && !q.fleeing) return false;
+        if (!way && !melee) return false;
+        if (!q.fleeing) {
+            q.fleeing = Game.time;
+            console.log('[attack] ' + o.target + ' ' + q.id + ': outmatched in the open by ' + force.creeps.length + ' creeps; ' + (way ? 'out, as one' : 'cut off, holding together'));
+        }
+    } else if (lose && force.near > ENGAGE + SPARE_WORK) return false;
+    const target = skirmish.focus(members, force.creeps, q.foe);
+    q.foe = target ? target.id : undefined;
+    const tired = members.some(c => c.fatigue || !c.getActiveBodyparts(MOVE));
+    q.phase = lose ? 'fleeing' : 'fighting';
+    if (melee) q.skirmish = 1;
+    delete q.out; delete q.reset;
+    let moved = false;
+    if (!anchor) {
+        // Torn: back together where they are, not on some safer spot further off.
+        const a = rally(members, v, force, blocked);
+        if (a) assemble(members, room, v, a.x, a.y, q);
+        moved = true;
+    } else delete q.form;
+    if (!moved && way) {
+        if (!way.dir) {
+            q.cross = { into: way.side, from: room.name, to: v.exits[way.side], since: Game.time };
+            if (crossTick(members, o, q) === 'moving') return true;
+        } else { stepDir(members, way.dir); moved = true; }
+    }
+    if (!moved && !tired) {
+        const dir = skirmish.kite(v, anchor, force, towers, blocked);
+        if (dir) stepDir(members, dir);
+        else if (dir === null && !lose) {
+            // Their melee is out of reach: up to where all of ours reach the one to fire on, but never to within a
+            // step of their melee's reach (walked up to it, the squad took its first swings on full TOUGH).
+            const t = target || force.creeps.slice().sort((a, b) => range(members[0], a) - range(members[0], b))[0];
+            const all = members.every(c => range(c, t) <= 3);
+            // Nor onto a spot the siege rules call unsafe (towers, his defenders on the ramparts): walking up to one
+            // beside E7N12's wall cost two members (9359457-9359464).
+            const live = siege.liveMap(v).map(d => d * (q.surprise || 1) * margin()), held = anchorUnsafe(members, live, formationHeal(members));
+            if (!all) step(members, room, v, anchor, [{ pos: t.pos, range: 2 }], { unsafe: (x, y) => held(x, y) || siege.footprint(x, y, 2).some(k => force.melee[k] <= MELEE_CLEAR), keep: (x, y) => x === anchor.x && y === anchor.y });
+        }
+    }
+    fire(members, room, null, target);
+    noteHeals(q, heal(members, siege.nowMap(v)));
+    q.seen = {}; q.hits = {}; delete q.last;
+    for (const c of members) q.hits[c.name] = c.hits;
+    return true;
+}
+// The borders the squad may leave over: the plan's, and those to a room nobody hostile holds.
+function waysOut(o, v) {
+    const { Traveler } = require('traveler');
+    const out = {};
+    for (const side in v.exits) if (+side === o.plan.side || !Traveler.checkAvoid(v.exits[side])) out[side] = true;
+    return out;
+}
+// Torn with another squad of the order in the room: the free 2x2 that takes the least walking in all, off that squad's
+// members and off the spot it is coming together on, one that holds before one that doesn't; kept while it stays
+// free. null without another squad, or with none within REGROUP: safest, as ever.
+const REGROUP = 8;
+function regroup(members, room, v, live, heal, o, q) {
+    const near = others(o, q.id, room.name);
+    if (!near.length) return null;
+    const own = new Set(members.map(c => c.name));
+    const blocked = new Set(room.find(FIND_CREEPS).filter(c => !own.has(c.name)).map(c => siege.KEY(c.pos.x, c.pos.y)));
+    for (const { s } of near) if (s.form && s.form.room === room.name) for (const t of siege.footprint(s.form.x, s.form.y, 2)) blocked.add(t);
+    const free = (x, y) => siege.anchorOk(x, y, 2) && siege.footprint(x, y, 2).every(t => siege.standable(v, t) && !blocked.has(t));
+    if (q.form && q.form.room === room.name && free(q.form.x, q.form.y)) return q.form;
+    let best = null, score = Infinity;
+    const cx = Math.round(members.reduce((n, c) => n + c.pos.x, 0) / members.length), cy = Math.round(members.reduce((n, c) => n + c.pos.y, 0) / members.length);
+    const dist = siege.reach(v, members[0].pos, 1);
+    for (let x = Math.max(1, cx - REGROUP); x <= Math.min(47, cx + REGROUP); x++) for (let y = Math.max(1, cy - REGROUP); y <= Math.min(47, cy + REGROUP); y++) {
+        if (!free(x, y) || dist[siege.KEY(x, y)] < 0) continue;
+        const walk = members.reduce((n, c) => n + Math.max(Math.abs(c.pos.x - x), Math.abs(c.pos.y - y)), 0);
+        const s = walk + Math.max(0, anchorRisk(members, live, heal, x, y)) / 10;
+        if (s < score) { score = s; best = { x, y }; }
+    }
+    return best;
+}
+// The 2x2 to come back together on: the least walking in all, then the furthest from their melee.
+function rally(members, v, force, blocked) {
+    let best = null, score = Infinity;
+    const xs = members.map(c => c.pos.x), ys = members.map(c => c.pos.y);
+    for (let x = Math.max(1, Math.min(...xs) - 2); x <= Math.min(47, Math.max(...xs) + 2); x++) for (let y = Math.max(1, Math.min(...ys) - 2); y <= Math.min(47, Math.max(...ys) + 2); y++) {
+        const tiles = siege.footprint(x, y, 2);
+        if (!tiles.every(t => siege.standable(v, t) && !blocked.has(t))) continue;
+        const walk = members.reduce((n, c) => n + Math.min(...tiles.map(t => { const [tx, ty] = siege.XY(t); return Math.max(Math.abs(c.pos.x - tx), Math.abs(c.pos.y - ty)); })), 0);
+        const s = walk * 10 - Math.min(8, Math.min(...tiles.map(t => force.melee[t])));
+        if (s < score) { score = s; best = { x, y }; }
+    }
+    return best;
+}
+// Out of the target: a force it would lose to, where it stands (they followed it, or wait on the way): back toward
+// home in file, and EVADE_WAIT ticks' wait there before it comes on again. True when this handled the tick.
+const EVADE_NEAR = 12, EVADE_WAIT = 50;
+function evade(members, o, q) {
+    for (const name of new Set(members.map(c => c.room.name))) {
+        const list = members.filter(c => c.room.name === name), room = list[0].room;
+        if (name === o.target || name === list[0].memory.homeRoom || !hostileCreeps(room).length) continue;
+        const force = skirmish.foes(room, list, view(room));
+        if (!force || force.near > EVADE_NEAR || skirmish.outlook(members, force.creeps, 0, members.some(breaks)).verdict !== 'lose') continue;
+        q.evading = Game.time;
+        selfDefense(members);
+        file(members, pos(25, 25, members[0].memory.homeRoom), o);
+        q.phase = 'evading';
+        return true;
+    }
+    if (q.evading !== undefined && Game.time - q.evading < EVADE_WAIT) { selfDefense(members); q.phase = 'evading'; return true; }
+    delete q.evading;
+    return false;
+}
+// ---------------------------------------------------------------- raids (system.attackQuads.raiding)
+// His defenders out of his spawns (any of his armed creeps worth the name, not still spawning), in sight now; or,
+// out of sight, any still to expire by the order's count (o.guards).
+function guardsOut(o) {
+    const room = Game.rooms[o.target];
+    if (!room) return attack.guardsUntil(o) > Game.time;
+    const profiles = require('combat.defenseProfile'), white = Memory.whiteList || [];
+    return room.find(FIND_HOSTILE_CREEPS).some(h => !h.spawning && !(h.owner && white.includes(h.owner.username)) && profiles.real(profiles.strength(h)));
+}
+// The attack is paused while his defenders are out (the next raid squad waits for them to expire). A squad already
+// bought is not: q.spare from then on, for its life. It goes in and works on his walls by the siege rules, backing off,
+// changing breach and coming back as they say, and its losses don't count (system.attackQuads.countLosses). Made to wait
+// next door, E23N51's stood strung out on the border for its last 700 ticks, T3 boosts and all (shardX, 2026-12-20).
+//   - A raid squad in the target, once his defenders would force it off the wall (forcedOff).
+//   - One next door, his defenders not due to expire within SPARE_WAIT (a raid is timed to come in as they do), or a
+//     force in his room it would lose to (outmatchedInside).
+// True when this handled the tick: next door, waiting out their last SPARE_WAIT ticks.
+const SPARE_WAIT = 50;
+function makeSpare(o, q, why) {
+    if (q.spare) return;
+    q.spare = Game.time;
+    delete q.reset;
+    console.log('[attack] ' + o.target + ' ' + q.id + ': ' + why + '; it fights on as a spare squad (its losses don\'t count)');
+}
+function raid(members, o, q, inTarget) {
+    if (!attack.raiding(o) || q.spare || !guardsOut(o)) return false;
+    if (inTarget.length === members.length) {
+        if (forcedOff(members, q)) makeSpare(o, q, 'his defenders force it off the wall');
+        return false;
+    }
+    if (inTarget.length || members.some(c => c.room.name !== o.plan.staging)) return false;
+    if (attack.guardsUntil(o) - Game.time > SPARE_WAIT) { makeSpare(o, q, 'his defenders are out'); return false; }
+    selfDefense(members);
+    file(members, pos(25, 25, o.plan.staging), o);
+    q.phase = 'waiting';
+    return true;
+}
+// How a spare squad judges a spot. Against boosted defenders, as ever. With none of them boosted it needn't come back
+// whole: without the margins (SAFETY, half the healing, the uncovered volley), only its full healing against what can
+// land there. Test engine, defenders following the squad along his ramparts, three rooms: 0.1-0.3M off his walls by the
+// usual rules, 6-7M so, no more lost; against boosted ones the usual rules do twice as much.
+let nerve = false;
+const NERVE_RESET = 0.4;
+function margin() { return nerve ? 1 : SAFETY; }
+function sureShare(split) { return nerve ? (split ? 0.75 : 1) : 0.5; }
+function setNerve(o, q) {
+    nerve = false;
+    const room = q && q.spare && Game.rooms[o.target];
+    if (!room) return;
+    const white = Memory.whiteList || [], profiles = require('combat.defenseProfile');
+    nerve = !room.find(FIND_HOSTILE_CREEPS).some(h => !(h.owner && white.includes(h.owner.username)) && profiles.armedBody(h) && profiles.strength(h).boosted);
+}
+// Idle in the target (nothing of his fired on for IDLE_CHARGE ticks) in its last PRESS_LAST ticks: at the wall,
+// whatever it takes (q.charge: pressing, and choose takes any spot).
+const IDLE_CHARGE = 20;
+function lastCharge(members, o, q) {
+    if (!q.spare || q.charge || members.some(c => c.room.name !== o.target)) return;
+    if (q.workedAt === undefined || members.some(c => c._worked === Game.time - 1)) q.workedAt = Game.time;
+    else if (Game.time - q.workedAt >= IDLE_CHARGE && lastTicks(members)) { q.charge = Game.time; delete q.out; delete q.reset; }
+}
+// Would the siege rules move the squad off its spot this tick (siegeTick: a reset begun, threatened, or its spot
+// unsafe while its estimates hold)?
+function forcedOff(members, q) {
+    const room = members[0].room, v = view(room), anchor = anchorOf(members);
+    if (!anchor) return false;
+    if (q.reset) return true;
+    const scale = q.surprise || 1, heal = formationHeal(members);
+    // The towers alone don't send a raid out (the siege rules see to them); his defenders do. E7N12's raid squad left
+    // for a defender just out of his spawn ten tiles inside his walls, its spot over the towers' half-healing line.
+    if (!towersHold(members, v, scale, heal)(anchor.x, anchor.y)) return false;
+    if (threatened(members, v, scale, heal)) return true;
+    const live = siege.liveMap(v).map(d => d * scale * margin());
+    return scale >= BOLD_SCALE && anchorUnsafe(members, live, heal)(anchor.x, anchor.y);
+}
+
+// Next door: a force in the target it would lose to, seen now or in the last look (system.attackQuads.resisted).
+function outmatchedInside(members, o) {
+    const room = Game.rooms[o.target];
+    const worker = members.some(breaks);
+    if (room) {
+        const v = view(room);
+        const list = skirmish.atBorder(v, skirmish.roamers(room, v), o.plan.side);
+        if (!list.length) return false;
+        return skirmish.outlook(members, list, 0, worker).verdict === 'lose';
+    }
+    return !!(o.resist && o.resist.verdict === 'lose' && Game.time - o.resist.seen < RESIST_FRESH);
+}
+const RESIST_FRESH = 30;
+
 // Leaving over the plan's side, to reset or hop next door: the 2x2 walks (as one) to a spot against that
 // border it can cross from, then crosses as one (crossTick).
 function outTick(members, o, q) {
@@ -978,7 +1462,7 @@ function byName(members, slots) { const out = {}; members.forEach((c, i) => { ou
 // swapped places under six towers on the first spot (2026-12-07). tiles: the 2x2's (default: where the members
 // stand).
 function stageSlots(members, into, tiles) {
-    const works = c => !!(c.getActiveBodyparts && c.getActiveBodyparts(WORK) > 0);
+    const works = breaks;
     const nWork = members.filter(works).length;
     const split = nWork > 0 && nWork < members.length;
     const [dx, dy] = STEPS[into];
@@ -1001,8 +1485,12 @@ function enterTick(members, o, q) {
     // first tick in E17N43, every landing looked covered and the squad sat next door to the end (2026-12-07).
     if (q.surprise) { q.surprise *= SURPRISE_DECAY; if (q.surprise <= 1.01) delete q.surprise; }
     if (members.every(c => c.room.name === room.name)) fit(members);
-    const near = o.plan.barriers && o.plan.barriers[0];
-    // The landing nearest the first barrier along the border.
+    // One squad forms up at a time: another that is at it goes over first (two at once crossed each other's ways by
+    // the border and jammed there for good: E7N12, test engine, 2026-12-16).
+    if (!q.stage && others(o, q.id, staging).some(x => x.s.stage && Game.time - x.s.stage.t <= 2)) { selfDefense(members); q.phase = 'queueing'; return; }
+    // The landing nearest the first barrier along the border; with none left to break, where the plan comes in
+    // (E7N12, 2026-12-15: its breach open, the squads went in wherever they stood next door, 28 tiles west of it).
+    const near = (o.plan.barriers && o.plan.barriers[0]) || o.plan.entry;
     const prefer = near ? (into === TOP || into === BOTTOM ? near[0] : near[1]) : undefined;
     if (!q.stage) {
         const mirror = near ? { x: side === 7 ? 48 : side === 3 ? 1 : near[0], y: side === 1 ? 48 : side === 5 ? 1 : near[1] } : members[0].pos;
@@ -1017,6 +1505,7 @@ function enterTick(members, o, q) {
         selfDefense(members);
         return;
     }
+    q.stage.t = Game.time;
     const tiles = formation.tilesAt(q.stage.x, q.stage.y);
     if (!q.stage.slots || members.some(c => q.stage.slots[c.name] === undefined)) q.stage.slots = byName(members, stageSlots(members, into, tiles));
     const slots = q.stage.slots;
@@ -1037,9 +1526,11 @@ function enterTick(members, o, q) {
     }
     // Formed: not in while what is set up (or coming) by the landing would beat half its healing. It went back
     // in to the defenders that had just driven it out, and lost a member coming in.
-    if (!pressing(q) && entryCovered(members, o, q, into)) {
+    // (A spare squad is held so once: after that it goes in all the same.)
+    if (!pressing(q) && !(q.spare && q.heldOnce) && entryCovered(members, o, q, into)) {
         if (q.heldSince === undefined) q.heldSince = Game.time;
         if (Game.time - q.heldSince >= ENTRY_HOLD) {
+            q.heldOnce = 1;
             const first = (o.plan.barriers || [])[0];
             if (first) attack.shift(target, first[0], first[1], true);
             delete q.heldSince; delete q.stage;
@@ -1132,7 +1623,23 @@ function noCrossing(o) {
         return matrix;
     };
 }
+// Tiles apart on the world map: side by side over a border counts as 1 (range() has no distance between rooms).
+function apart(a, b) {
+    if (a.pos.roomName === b.pos.roomName) return range(a, b);
+    const at = p => {
+        const m = /^([WE])(\d+)([NS])(\d+)$/.exec(p.roomName);
+        if (!m) return undefined;
+        return [(m[1] === 'E' ? +m[2] : -m[2] - 1) * 50 + p.x, (m[3] === 'S' ? +m[4] : -m[4] - 1) * 50 + p.y];
+    };
+    const p = at(a.pos), q = at(b.pos);
+    return p && q ? Math.max(Math.abs(p[0] - q[0]), Math.abs(p[1] - q[1])) : Infinity;
+}
+const FILE_GAP = 2, FILE_GAP_BORDER = 5;    // the leader waits for a member further than this behind the one ahead (over a border)
 // Single file to goal: the first member leads (waiting for stragglers), each next follows the one before.
+// One standing still on the tile another steps onto trades places with it. E1N10 (shardX, 2026-12-15): the
+// third member's way was over the fourth's tile, and the fourth stood still, being beside the third already:
+// with the one it follows on the move the third's path (and stuck count) started over every tick, so neither
+// ever moved, and the leader did not wait for members left in another room.
 function file(members, goal, o) {
     const cb = noCrossing(o);
     const list = ordered(members);
@@ -1141,8 +1648,18 @@ function file(members, goal, o) {
         if (!c.fatigue && range(c, ahead) > 1) c.travelTo(ahead.pos, { range: 1, roomCallback: cb });
     }
     const leader = list[0];
-    const straggling = list.some((c, i) => i && c.room.name === leader.room.name && range(c, list[i - 1]) > 2);
+    const straggling = list.some((c, i) => {
+        if (!i) return false;
+        const here = c.room.name === leader.room.name && list[i - 1].room.name === leader.room.name;
+        return apart(c, list[i - 1]) > (here ? FILE_GAP : FILE_GAP_BORDER);
+    });
     if (!leader.fatigue && !straggling) leader.travelTo(goal, { range: 3, roomCallback: cb });
+    for (const c of list) {
+        const d = c._moved && STEPS[c._dir];
+        if (!d) continue;
+        const still = list.find(m => !m._moved && !m.fatigue && m.room.name === c.room.name && m.pos.x === c.pos.x + d[0] && m.pos.y === c.pos.y + d[1]);
+        if (still) still.move(still.pos.getDirectionTo(c.pos));
+    }
 }
 
 // ---------------------------------------------------------------- the squad
@@ -1155,6 +1672,7 @@ function recall(c) { require('creep.recall').recall(c); }
 function watchMoves(members) {
     for (const c of members) {
         c._moved = false;
+        c._dir = 0;                 // the direction ordered (file)
         if (c._watched) continue;
         c._watched = true;
         // Only a move ordered counts (Traveler moves through creep.move): a travelTo that found no path, or
@@ -1162,7 +1680,7 @@ function watchMoves(members) {
         // when the forming-up next door had no path for them, were carried back into the target (test
         // engine; E25N31, 2026-12-06, a member then walked in alone and was killed).
         const move = c.move;
-        c.move = function (...args) { this._moved = true; return move.apply(this, args); };
+        c.move = function (...args) { this._moved = true; this._dir = args[0]; return move.apply(this, args); };
     }
 }
 function onExit(c) { return c.pos.x === 0 || c.pos.y === 0 || c.pos.x === 49 || c.pos.y === 49; }
@@ -1202,7 +1720,9 @@ function run(creep) {
     try {
         runSquad(creep, id, all, members);
     } finally {
+        nerve = false;
         offEdge(members);
+        claim(members);
     }
 }
 // Members gone since the last tick with AGED_TTL or less to live aged out (q.aged); q.ttl: each one's life left.
@@ -1218,18 +1738,30 @@ function trackAge(q, members) {
 }
 // A squad of the order other than `id` in the target, all its members there, none about to expire.
 function holding(o, id) {
-    return o.squads.some(s => {
-        if (s.id === id) return false;
+    const spare = o.squads.some(s => s.id === id && s.spare);     // a spare one goes in beside another
+    return o.squads.filter(s => {
+        if (s.id === id || attack.outdated(o, s)) return false;
         const inside = attack.squadMembers(s.id).filter(c => c.room && c.room.name === o.target);
         return inside.length > 0 && inside.length >= (s.size || 4) && inside.every(c => (c.ticksToLive || 0) > EXPIRING);
-    });
+    }).length >= (spare ? Math.max(2, attack.abreast(o)) : attack.abreast(o));
+}
+// ---------------------------------------------------------------- two squads at once (system.attackQuads.abreast)
+// The order's other squads in room `name`: { s, at: its creeps there }, in the order's order.
+function others(o, id, name) {
+    return ((o && o.squads) || []).filter(s => s.id !== id)
+        .map(s => ({ s, at: attack.squadMembers(s.id).filter(c => c.room && c.room.name === name && c.pos) })).filter(x => x.at.length);
 }
 // A squad a member of which aged out presses the attack with what is left: it holds by the wall and fires
 // until its members die, whatever the towers and defenders put on it (no reset, no backing off, no going out,
 // no held entry). A member killed after that is no loss (system.attackQuads.countLosses). Backing off, the
 // remnants of E17N43's squads wandered the room or blinked between two tiles firing at nothing for up to
 // 100 ticks; then (briefly) the last two suicided, and the order counted them as killed (2026-12-06).
-function pressing(q) { return !!(q.aged && q.aged.length); }
+function pressing(q) { return !!(q.aged && q.aged.length) || !!q.charge; }
+// Pressing on, a squad takes spots that don't hold only in its last PRESS_LAST ticks. Anywhere earlier, E7N12's three
+// left walked up to the wall beside his defenders and towers and died in four ticks, with up to 150 ticks of fire in
+// them (9359174-9359187, 2026-12-17). It still doesn't back off or go out (pressing).
+const PRESS_LAST = 60;
+function lastTicks(members) { return Math.min(...members.map(c => c.ticksToLive || 1500)) <= PRESS_LAST; }
 function runSquad(creep, id, all, members) {
     members.forEach((c, i) => { c._off = i; });
     const raw = attack.order(creep.memory.destination);
@@ -1248,15 +1780,30 @@ function runSquad(creep, id, all, members) {
         return;
     }
     trackAge(q, members);
-    // Safe mode: nothing to do there for 20,000 ticks. Home to unboost and recycle.
-    if (attack.safeModeLeft(o) > 0) {
+    setNerve(o, q);
+    lastCharge(members, o, q);
+    // Beaten (system.attackQuads.beaten: the order goes on with ranged squads): what is left of it goes home once out.
+    if (q.beaten && !members.some(c => c.room.name === o.target)) { for (const c of members) { c.memory.attackRecall = 1; recall(c); } return; }
+    // Safe mode: nothing to do there for 20,000 ticks. Home to unboost and recycle. One about to end is waited out
+    // next door: squads are spawned ahead of it (system.attackQuads.blocked), and E7N12's first one, boosted 380
+    // ticks before the end with a 500-tick trip to go, was sent back to unboost (9329908, 2026-12-15).
+    const safeFor = attack.safeModeLeft(o);
+    if (safeFor > 0 && (members.some(c => c.room.name === o.target) || Math.min(...members.map(c => c.ticksToLive || 1500)) < safeFor + SAFE_WAIT_LEFT)) {
         for (const c of members) c.memory.attackRecall = 1;
         for (const c of members) recall(c);
         return;
     }
     // Once a member aged out the rest press on (pressing): no resets, no backing off, no going out.
     if (pressing(q)) { delete q.reset; if (!q.hop) delete q.out; }
-    if (!o.plan || o.plan.none || !o.plan.staging) { selfDefense(members); q.phase = 'waiting'; return; }
+    // No way in by the last plan (his defenders weighed in it): on to the room it was going to meanwhile, not standing
+    // where it is.
+    if (!o.plan || o.plan.none || !o.plan.staging) {
+        selfDefense(members);
+        if (q.staging && members.every(c => c.room.name !== o.target)) file(members, pos(25, 25, q.staging), o);
+        q.phase = 'waiting';
+        return;
+    }
+    q.staging = o.plan.staging;
     if (q.departed === undefined) { q.departed = Game.time; q.size = members.length; }
     const target = o.target, staging = o.plan.staging;
     const inTarget = members.filter(c => c.room.name === target);
@@ -1268,8 +1815,11 @@ function runSquad(creep, id, all, members) {
         // Done or broken off: what to do now, from where they stand.
         return runSquad(creep, id, all, members);
     }
+    if (raid(members, o, q, inTarget)) return;
+    if (inTarget.length === members.length && !q.out && openFight(members, o, q)) return;
     if (q.out && inTarget.length) return outTick(members, o, q);
     delete q.out;
+    if (!inTarget.length && evade(members, o, q)) return;
     if (inTarget.length === members.length) {
         if (q.hop) return outTick(members, o, q);
         return siegeTick(members, o, q);
@@ -1310,6 +1860,8 @@ function runSquad(creep, id, all, members) {
         o.travel = o.travel ? Math.round((o.travel + trip) / 2) : trip;
     }
     q.phase = 'staging';
+    if (safeFor > 0) { selfDefense(members); q.phase = 'waiting'; return; }
+    if (!q.spare && outmatchedInside(members, o)) makeSpare(o, q, 'outmatched by what is in his room');
     // Healing next door after a reset, before going back in.
     if (q.reset && !members.every(c => c.hits >= c.hitsMax * RESUME_HITS)) { heal(members, null); selfDefense(members); return; }
     delete q.reset;
@@ -1335,4 +1887,4 @@ function runSquad(creep, id, all, members) {
     return enterTick(members, o, q);
 }
 
-module.exports = { run, offEdge, inward, trackAge, holding, pressing, routeOf, canSwitch, switchRoute, arrange, stageSlots, attackBoost, fullyBoosted, waitAtHome, threatened, entryCovered, noCrossing, file, choose, fire, heal, hop, hopLine, edgeAnchor, edgeTile, anchorGrid, step, siegeTick, outTick, enterTick, anchorUnsafe, anchorRisk, safest };
+module.exports = { pickWall, makeSpare, raid, guardsOut, openFight, evade, outmatchedInside, run, offEdge, inward, trackAge, holding, pressing, routeOf, canSwitch, switchRoute, arrange, stageSlots, attackBoost, fullyBoosted, waitAtHome, threatened, entryCovered, noCrossing, file, choose, fire, heal, hop, hopLine, edgeAnchor, edgeTile, anchorGrid, step, siegeTick, outTick, enterTick, anchorUnsafe, anchorRisk, safest };

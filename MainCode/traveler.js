@@ -23,6 +23,11 @@
 //    (Memory.portalTiles) and blocked in rooms planned without vision, and a cached path is
 //    replanned when its next step turns out to be a portal (shardX W0N10: a quad's lead member
 //    followed a path planned before the room was seen into a portal to an unrelated shard)
+//  - on entering a room, a cached path that runs into something there is replanned at once
+//    (wallAhead), and the walls of novice/respawn zones are remembered for rooms out of sight
+//    (room.status.zoneMatrix). shardX E1N10: the path into E2N10, planned unseen, stepped from its
+//    exit tile into the zone's wall; the creep was put back over the border, waited out its stuck
+//    count and planned the same path again. Attack quads stood there for over 400 ticks
 const runtimeCache = require('runtime.cache');
 const badRooms = require('system.badRooms');
 const roomStatus = require('room.status');
@@ -155,6 +160,13 @@ class Traveler {
             // A cached path planned without vision can lead onto a portal: replan (portalAhead).
             if (travelData.path && Traveler.portalAhead(creep, travelData.path, state.stuckCount === 0 ? 1 : 0, destination)) {
                 delete travelData.path;
+            }
+            // Just over a border: the path through here may have been planned without seeing the room (wallAhead).
+            if (!doFlee && Traveler.isExit(creep.pos)) {
+                roomStatus.noteZoneWalls(creep.room);
+                if (travelData.path && !options.ignoreStructures && Traveler.wallAhead(creep, travelData.path, state.stuckCount === 0 ? 1 : 0)) {
+                    delete travelData.path;
+                }
             }
             // pathfinding
             let newPath = false;
@@ -497,6 +509,12 @@ class Traveler {
                     allowedRooms = route;
                 }
             }
+            // A long route needs a long search: with the default ops, a route of many rooms came back incomplete, and
+            // the creep walked its partial path into the corner nearest the goal and stood there. shardX E28N38
+            // (2026-12-17): attack squads for E26N36, 21 rooms round by E30N31, needed ~35,000 ops (test).
+            if (allowedRooms && options.maxOps === DEFAULT_MAXOPS) {
+                options.maxOps = Math.min(MAX_ROUTE_OPS, Math.max(DEFAULT_MAXOPS, Object.keys(allowedRooms).length * OPS_PER_ROOM));
+            }
             let roomsSearched = 0;
             let callback = (roomName) => {
                 if (allowedRooms) {
@@ -531,9 +549,10 @@ class Traveler {
                     }
                 }
                 if (!room) {
+                    matrix = roomStatus.zoneMatrix(roomName);
                     const portals = Traveler.portalTiles(roomName);
                     if (portals.size) {
-                        matrix = new PathFinder.CostMatrix();
+                        matrix = matrix ? matrix.clone() : new PathFinder.CostMatrix();
                         for (const tile of portals) {
                             const x = Math.floor(tile / 50), y = tile % 50;
                             if (roomName !== destRoomName || x !== destination.x || y !== destination.y) matrix.set(x, y, 0xff);
@@ -578,7 +597,7 @@ class Traveler {
             if (known === 'wide' || known === 'open') {
                 const routeRooms = allowedRooms;
                 allowedRooms = known === 'wide' ? Traveler.widenRoute(routeRooms, options) : undefined;
-                const quick = search(known === 'wide' ? options.maxOps : options.maxOps * 2);
+                const quick = search(known === 'wide' ? options.maxOps : Math.max(DEFAULT_MAXOPS * 2, options.maxOps));
                 if (!quick.incomplete) {
                     ret = quick;
                 } else {
@@ -601,7 +620,7 @@ class Traveler {
                         mode = 'wide';
                     } else {
                         allowedRooms = undefined;
-                        const open = search(options.maxOps * 2);
+                        const open = search(Math.max(DEFAULT_MAXOPS * 2, options.maxOps));   // no room limit: never more than the route's
                         if (!open.incomplete) ret = open;
                         mode = open.incomplete ? 'fail' : 'open';
                     }
@@ -849,6 +868,24 @@ class Traveler {
             if (!next || (destination && Traveler.samePos(next, destination))) return false;
             return Traveler.portalTiles(next.roomName).has(next.x * 50 + next.y);
         }
+    /**
+         * true when the path from its step at index runs into something in the creep's room (a wall, a closed
+         * rampart, the room's edge) before it leaves the room
+         */
+    static wallAhead(creep, path, index) {
+            const room = Game.rooms[creep.pos.roomName];
+            if (!room) return false;
+            const matrix = Traveler.getStructureMatrix(room);
+            let at = creep.pos;
+            for (let i = index; i < path.length; i++) {
+                const direction = parseInt(path[i], 10);
+                if (!direction) return false;
+                at = Traveler.positionAtDirection(at, direction);
+                if (!at || matrix.get(at.x, at.y) === 0xff) return true;
+                if (Traveler.isExit(at)) return false;
+            }
+            return false;
+        }
     static parkedCreeps(room) {
             return runtimeCache.find(room, FIND_MY_CREEPS).filter(creep => creep.memory && (creep.memory.atSpot || creep.memory.onPoint) && Traveler.holdsTile(creep));
         }
@@ -1055,6 +1092,8 @@ function travelerVisualize() {
 // need to repath to often or they aren't finding valid paths, it can sometimes point to problems elsewhere in your code
 const REPORT_CPU_THRESHOLD = 1000;
 const DEFAULT_MAXOPS = 20000;
+const OPS_PER_ROOM = 2500;         // a route's search: this many ops a room on it (findTravelPath)
+const MAX_ROUTE_OPS = 80000;
 const EXIT_COST = 10;               // path cost of an exit tile (plain 2): see withExitCost
 const DEFAULT_STUCK_VALUE = 5;
 // Internal caches (reset each tick)

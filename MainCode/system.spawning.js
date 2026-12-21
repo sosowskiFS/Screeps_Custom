@@ -199,6 +199,12 @@ function processSpawnCommands(spawn, thisRoom, energyIndex, spawnRoleCache) {
         }
     }
 
+    // A free GCL slot held up only by unseen rooms: several scouts at once (system.expansion.burstScoutTargets).
+    if (!isSpawnBusy(spawn) && governor.allows('scouting')) {
+        const burst = expansion.burstScoutTargets(thisRoom.name);
+        if (burst.length) spawn_BuildInstruction.run(spawn, 'farScout', burst, energyIndex, thisRoom.name, 'burst');
+    }
+
     // Expansion intel for homes without an observer (only while expansion is eligible).
     if (!isSpawnBusy(spawn) && governor.allows('scouting')) {
         const targets = expansion.scoutTargets(thisRoom.name);

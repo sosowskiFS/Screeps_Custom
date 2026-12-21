@@ -50,7 +50,7 @@ module.exports = {
                             //Storing in spawn/extension/tower/link
                             const transferResult = creep.transfer(savedTarget, RESOURCE_ENERGY);
                             if (transferResult == ERR_NOT_IN_RANGE && savedTarget.energy < savedTarget.energyCapacity) {
-                                creep.travelTo(savedTarget, {
+                                require('creep.linkSeat').toLink(creep, savedTarget, {
                                     maxRooms: 1
                                 });
                             } else {
@@ -66,7 +66,7 @@ module.exports = {
                                 var upgraderLink = require('system.links').upgradeLink(creep.room);
                                 if (upgraderLink && upgraderLink.energy < 100) {
                                     if (creep.transfer(upgraderLink, RESOURCE_ENERGY) == ERR_NOT_IN_RANGE) {
-                                        creep.travelTo(upgraderLink, {
+                                        require('creep.linkSeat').toLink(creep, upgraderLink, {
                                             maxRooms: 1
                                         });
                                     }
@@ -221,7 +221,7 @@ module.exports = {
                                                 if (upgraderLink && upgraderLink.energy < 200) {
                                                     creep.memory.structureTarget = upgraderLink.id;
                                                     if (creep.transfer(upgraderLink, RESOURCE_ENERGY) == ERR_NOT_IN_RANGE) {
-                                                        creep.travelTo(upgraderLink, {
+                                                        require('creep.linkSeat').toLink(creep, upgraderLink, {
                                                             maxRooms: 1
                                                         });
                                                     }

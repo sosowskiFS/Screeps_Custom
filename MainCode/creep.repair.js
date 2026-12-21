@@ -117,7 +117,7 @@ function findNewTarget(creep, creepEnergy, repairRange) {
                 creep.memory.priority = 'mule';
                 creep.memory.structureTarget = upgraderLink.id;
                 if (creep.transfer(upgraderLink, RESOURCE_ENERGY) == ERR_NOT_IN_RANGE) {
-                    creep.travelTo(upgraderLink);
+                    require('creep.linkSeat').toLink(creep, upgraderLink);
                 }
             }
         }

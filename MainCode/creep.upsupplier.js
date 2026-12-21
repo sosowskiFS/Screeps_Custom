@@ -106,7 +106,8 @@ var creep_upSupplier = {
                 if (upLink) {
                     var transferResult = creep.transfer(upLink, RESOURCE_ENERGY);
                     if (transferResult == ERR_NOT_IN_RANGE) {
-                        creep.travelTo(upLink, {
+                        // Upgraders holding every tile by the link make way (creep.linkSeat).
+                        require('creep.linkSeat').toLink(creep, upLink, {
                             maxRooms: 1
                         });
                     } else if (transferResult == OK && upLink.structureType == STRUCTURE_LINK){

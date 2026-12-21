@@ -120,29 +120,30 @@ test('the wrapped creep actions count only what succeeds, for the creep\'s home 
 });
 
 // shard1 E19N59: RCL8, 1.07M stored, +112.7 a tick to spend, two repairers and no upgrader; the
-// storage overflowed.
-test('RCL8 with energy to spare and CPU to spare: one 15-a-tick upgrader, then up to 3 repairers; no CPU to spare: 2, no upgrader', () => {
+// storage overflowed. The surplus now goes into walls, never into a GCL upgrader.
+test('RCL8 with energy to spare: no upgrader, the whole budget on repairers (up to 4 with CPU to spare, 2 without)', () => {
     const { g, room, flow } = setup();
     const r = room('E19N59', { controller: { my: true, level: 8, ticksToDowngrade: 190000 } });
     g.Memory.energyFlow = { E19N59: { n: 29794, in: 51.3, up: 0, bu: 0, re: 28.5, sp: 14.5, nb: 1.66, bank: 1075368 } };
     g.Game.cpu.limit = 40;
     g.Memory.cpuGov = { ema: 28.6, shed: 0 };
-    let s = flow.staffing(r, { rcl8Upgrade: true, repair: 20 });
+    let s = flow.staffing(r, { upgrade: 12, repair: 20 });
     assert.ok(Math.abs(s.budget - 112.7) < 0.1, 'budget ' + s.budget);
-    assert.equal(s.rcl8Upgrader, true);
-    assert.equal(s.repairMax, 3, '112.7 - 12 for the upgrader pays six 20-WORK repairers (16 each): capped at 3 (REPAIR_MAX_SURPLUS)');
+    assert.equal(s.rcl8Upgrader, undefined, 'no surplus upgrader at RCL8');
+    assert.equal(s.upgraderModules, undefined, 'the spawner keeps only the upkeep upgrader');
+    assert.equal(s.repairMax, 4, '112.7 pays seven 20-WORK repairers (16 each): capped at 4 (REPAIR_MAX_SURPLUS)');
+    assert.equal(flow.REPAIR_MAX_SURPLUS, 4);
     // shard2-like: shedding work.
     g.Memory.cpuGov = { ema: 137, shed: 3 };
     g.Game.cpu.limit = 145;
-    s = flow.staffing(r, { rcl8Upgrade: true, repair: 20 }, { repairMax: 2 });
-    assert.equal(s.rcl8Upgrader, undefined, 'no CPU to spare: no upgrader');
-    assert.equal(s.repairMax, 2, 'and at most 2 repairers');
-    // Below its reserve: no surplus to burn.
+    s = flow.staffing(r, { upgrade: 12, repair: 20 }, { repairMax: 2 });
+    assert.equal(s.repairMax, 2, 'no CPU to spare: at most 2 repairers');
+    // Below its reserve: nothing to spend.
     g.Memory.cpuGov = { ema: 20, shed: 0 };
     g.Game.cpu.limit = 40;
     g.Memory.energyFlow.E19N59 = { n: 29794, in: 20, up: 0, bu: 0, re: 5, sp: 10, nb: -5, bank: 200000 };
-    s = flow.staffing(r, { rcl8Upgrade: true, repair: 20 });
-    assert.equal(s.rcl8Upgrader, undefined);
+    s = flow.staffing(r, { upgrade: 12, repair: 20 });
+    assert.equal(s.repairMax, 0);
 });
 
 test('lean spawning: stores falling under the reserve until they are back at it (shardX E32N45)', () => {

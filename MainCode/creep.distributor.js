@@ -107,7 +107,7 @@ function upLinkTrip(creep) {
     }
     const result = creep.transfer(link, RESOURCE_ENERGY);
     if (result === ERR_NOT_IN_RANGE) {
-        creep.travelTo(link);
+        require('creep.linkSeat').toLink(creep, link);
         return true;
     }
     delete creep.memory.upLink;

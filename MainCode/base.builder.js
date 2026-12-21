@@ -316,9 +316,34 @@ function clearContainer(room, plan, tile, underAttack) {
     return true;
 }
 
-// PASS_VERSION: a fix to the check looks at every plan again (2: a base cut off altogether gets a lane).
+// PASS_VERSION: a fix to the check looks at every plan again (2: a base cut off altogether gets a lane;
+// 3: walks stay inside the rampart ring, so a corner reached only by going out past the ring is cut off:
+// shardX E27N39's storage miner corner, 2026-12-10).
 const PASS_MIN_BUCKET = 1000;
-const PASS_VERSION = 2;
+const PASS_VERSION = 3;
+
+// Tiles outside the plan's rampart ring (ringTiles): reachable from the room's edges without crossing a ring
+// tile, a terrain wall or a planned structure (roads and open ground are crossed). 1 = outside.
+function outsideRing(walls, plan, ring) {
+    const stop = new Uint8Array(2500);
+    for (let t = 0; t < 2500; t++) if (walls[t]) stop[t] = 1;
+    for (const t of ring) stop[t] = 1;
+    for (const kind in plan.structures) {
+        if (kind === 'container') continue;
+        for (const t of plan.structures[kind]) stop[t] = 1;
+    }
+    const out = new Uint8Array(2500), queue = [];
+    const add = t => { if (!stop[t] && !out[t]) { out[t] = 1; queue.push(t); } };
+    for (let i = 0; i < 50; i++) { add(i); add(49 * 50 + i); add(i * 50); add(i * 50 + 49); }
+    for (let q = 0; q < queue.length; q++) {
+        const x = (queue[q] / 50) | 0, y = queue[q] % 50;
+        for (let dx = -1; dx <= 1; dx++) for (let dy = -1; dy <= 1; dy++) {
+            const nx = x + dx, ny = y + dy;
+            if ((dx || dy) && nx >= 0 && ny >= 0 && nx <= 49 && ny <= 49) add(nx * 50 + ny);
+        }
+    }
+    return out;
+}
 function passDue(stored) {
     return (stored.lp || 0) < PASS_VERSION && !stored.fail && stored.m === 'fresh' && Game.cpu.bucket >= PASS_MIN_BUCKET;
 }
@@ -331,8 +356,12 @@ function layLane(room) {
     const walls = new Uint8Array(2500);
     for (let x = 0; x < 50; x++) for (let y = 0; y < 50; y++) walls[x * 50 + y] = terrain.get(x, y) & TERRAIN_MASK_WALL ? 1 : 0;
     const mineral = runtimeCache.find(room, FIND_MINERALS)[0];
+    // The ring as the plan draws it (not what is built yet). Fresh: the plan's tiles may have moved since.
+    delete plan.ring;
+    const ring = ringTiles(room, plan).r || [];
     const result = corePass.corePass({
         walls, structures: plan.structures, roads: plan.roads, paths: plan.paths, flags: plan.flags,
+        outside: ring.length ? outsideRing(walls, plan, ring) : undefined, ring,
         sources: runtimeCache.find(room, FIND_SOURCES).map(s => tileOf(s.pos)),
         mineral: mineral ? tileOf(mineral.pos) : undefined,
         controller: room.controller && room.controller.pos ? tileOf(room.controller.pos) : undefined,
@@ -341,7 +370,8 @@ function layLane(room) {
     for (const kind in result.structures) stored.s[kind] = pack(result.structures[kind]);
     stored.r = pack(result.roads);
     stored.p = pack(result.paths);
-    stored.ln = pack(result.lane);
+    // Added to a lane an earlier pass laid (base.migrate keeps them all clear).
+    stored.ln = pack([...new Set(unpack(stored.ln).concat(result.lane))]);
     stored.t = Game.time;
     if (Memory.baseMigrate && Memory.baseMigrate[room.name]) delete Memory.baseMigrate[room.name].done;
     if (Memory.baseBuild) delete Memory.baseBuild[room.name];

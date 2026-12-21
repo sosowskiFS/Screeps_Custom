@@ -98,6 +98,37 @@ test('supplier: parked on its tile, not on foot', () => {
     assert.equal(creep.memory.atSpot, true);
 });
 
+// shardX E27N39: the storage miner's corner touched the base only through a planned spawn, and creeps
+// filled its extensions by walking out past the ring and back in. Measured over the whole room it was a
+// mild detour; with walks kept inside the ring (outside), it is cut off and gets a lane.
+test('a corner reached only from outside the ring is cut off: it gets a lane inside (E27N39)', () => {
+    const walls = new Uint8Array(2500);
+    for (let i = 0; i < 50; i++) { walls[I(i, 0)] = walls[I(i, 49)] = walls[I(0, i)] = walls[I(49, i)] = 1; }
+    const structures = {
+        storage: [I(12, 25)], spawn: [I(13, 24), I(10, 21), I(20, 30)],
+        tower: [I(13, 26), I(12, 24), I(12, 26), I(14, 24), I(14, 25), I(14, 26)],
+        extension: [], link: [], lab: [], terminal: [], factory: [], powerSpawn: [], nuker: [], observer: [],
+    };
+    // A line of extensions down x 7 (the ring outside it), open at 7,21; the corner x 8-9, y 20-22 boxed in
+    // by extensions and the spawn at 10,21, with two extensions of its own.
+    for (let y = 10; y <= 40; y++) if (y !== 21) structures.extension.push(I(7, y));
+    for (const [x, y] of [[8, 19], [9, 19], [10, 19], [8, 23], [9, 23], [10, 23], [10, 20], [10, 22], [8, 20], [8, 22]]) structures.extension.push(I(x, y));
+    const outside = new Uint8Array(2500);
+    for (let x = 0; x <= 6; x++) for (let y = 0; y < 50; y++) outside[I(x, y)] = 1;
+    const ring = [I(7, 21)];
+    const s = { walls, structures, roads: [], paths: [], flags: { Supply: I(13, 25) }, sources: [I(30, 10)], mineral: I(40, 40), controller: I(45, 25) };
+    assert.equal(corePass(s), null, 'over the whole room: a mild detour, left alone');
+    const r = corePass(Object.assign({}, s, { outside, ring }));
+    assert.ok(r, 'inside the ring: cut off, a lane');
+    const inside = new Uint8Array(2500);
+    for (let t = 0; t < 2500; t++) inside[t] = walls[t] || outside[t] ? 1 : 0;
+    const origins = [I(11, 24), I(11, 25), I(11, 26)];
+    assert.equal(measure({ walls: inside, fixed: [], flags: s.flags, origins }, s.structures).cut, true, 'cut before');
+    assert.equal(measure({ walls: inside, fixed: [], flags: s.flags, origins }, r.structures).cut, false, 'reached after');
+    for (const t of r.lane) assert.ok(!outside[t], 'the lane stays inside: ' + t);
+    for (const [, , to] of r.moved) assert.ok(!outside[to] && !ring.includes(to), 'nothing moves outside or onto the ring: ' + to);
+});
+
 test('part of the base cut off from the storage altogether gets a lane, however short its terrain distances (E18N22)', () => {
     // The storage in a pocket by the west edge, the core sealing its 3-tile mouth; the rest of the base
     // just beyond it, so a cut-off target's terrain distance (all the mean counts for it) is small.

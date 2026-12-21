@@ -52,6 +52,7 @@ const SUPPORT_ROUTE = 10;         // max route length sponsor -> target (claimer
 const INTEL_REFRESH = 20000;
 const INTEL_MAX_AGE = 100000;
 const CLAIM_TIMEOUT = 5000;
+const CLAIM_CONFIRM = 20;         // ticks after a claim in which an unowned target counts as never claimed
 const FAIL_COOLDOWN = 100000;
 const GCL_BACKOFF = 20000;
 const PLAN_CHECKS = 3;            // planner runs per evaluation
@@ -493,12 +494,27 @@ function candidates() {
 
 const scanQueues = Object.create(null);   // heap: home -> { t, rooms }
 
+// Rooms the home's scout (or observer) should look at, most useful first: rooms never seen that stand next to
+// a candidate held back only by unscouted neighbours (blockers), then the rest by distance. Rooms that can
+// never be claimed (highways, keeper centres: known by name) are left out. The queue was by distance alone,
+// highways included, and shardSeason E19S19's scout set off for E14S14 with E22S24 15th on its list: E22S24
+// alone held back five candidates 3-4 rooms from E18S22, and at GCL 3 nothing was claimed for days.
+// Unseen room -> how many such candidates it holds back.
+function blockers() {
+    const out = new Map();
+    for (const c of candidates()) {
+        if (!c.reason || !/ not scouted$/.test(c.reason)) continue;
+        for (const next of around(c.room, 1)) if (!known(next)) out.set(next, (out.get(next) || 0) + 1);
+    }
+    return out;
+}
 function scanQueue(home) {
     let queue = scanQueues[home];
     if (!queue || Game.time - queue.t > EVAL_EVERY) {
         const table = intelTable();
-        const rooms = around(home, SCAN_RANGE).filter(name => !fresh(table[name]) && !Game.rooms[name]);
-        rooms.sort((a, b) => linear(home, a) - linear(home, b));
+        const first = blockers();
+        const rooms = around(home, SCAN_RANGE).filter(name => !fresh(table[name]) && !Game.rooms[name] && !unclaimable(name));
+        rooms.sort((a, b) => (first.get(b) || 0) - (first.get(a) || 0) || linear(home, a) - linear(home, b));
         queue = scanQueues[home] = { t: Game.time, rooms };
     }
     const table = intelTable();
@@ -527,7 +543,49 @@ function observerCovers(name) {
 // Homes without an observer: rooms for a scout to visit, every SCOUT_EVERY ticks while scanning.
 function scoutTargets(home) {
     if (!scanning() || Game.time % setting('SCOUT_EVERY', SCOUT_EVERY) !== 0 || hasObserver(home) || !scoutFit(Game.rooms[home])) return [];
-    return scanQueue(home).filter(name => !observerCovers(name)).slice(0, SCOUT_TARGETS);
+    return walkOrder(home, scanQueue(home).filter(name => !observerCovers(name)).slice(0, SCOUT_TARGETS));
+}
+
+// A free GCL slot held up only by unseen rooms (blockers): each home without an observer keeps up to
+// BURST_SCOUTS 1-MOVE scouts (50 energy, 3 spawn ticks) out on them at once, BURST_ROOMS each: the most
+// blocking room still unassigned and the blockers nearest it, walked from home. Checked every BURST_EVERY
+// ticks. One scout every 300 ticks with a 20-room list left shardSeason E18S22/E19S19 at GCL 3 with two rooms
+// for days. Returns the next scout's rooms, or [].
+const BURST_SCOUTS = 4;
+const BURST_ROOMS = 5;
+const BURST_EVERY = 20;
+const burstTick = Object.create(null);   // heap: home -> tick a burst scout was last ordered
+function burstScoutTargets(home) {
+    if (Game.time % BURST_EVERY !== 0 || burstTick[home] === Game.time) return [];
+    if (!scanning() || hasObserver(home) || !scoutFit(Game.rooms[home])) return [];
+    if (state().t || myRooms().length >= ((Game.gcl && Game.gcl.level) || 0)) return [];
+    const first = blockers();
+    if (!first.size) return [];
+    const scouts = Object.values(Game.creeps).filter(c => c.memory && c.memory.priority === 'farScout');
+    if (scouts.filter(c => c.memory.homeRoom === home && c.memory.expandScout).length >= BURST_SCOUTS) return [];
+    const taken = new Set();
+    for (const c of scouts) for (const r of c.memory.targets || []) taken.add(r);
+    const rooms = scanQueue(home).filter(r => first.has(r) && !taken.has(r) && !observerCovers(r));
+    if (!rooms.length) return [];
+    const seed = rooms[0];
+    const chunk = [seed].concat(rooms.slice(1).sort((a, b) => linear(seed, a) - linear(seed, b)).slice(0, BURST_ROOMS - 1));
+    burstTick[home] = Game.time;
+    return walkOrder(home, chunk);
+}
+
+// A scout visits its rooms in list order: a walk from home, each next room the nearest left (linear; ties to
+// the one earlier in the queue, the more useful), not the distance-from-home order that sent it back and
+// forth across the area.
+function walkOrder(home, rooms) {
+    const left = rooms.slice(), out = [];
+    let at = home;
+    while (left.length) {
+        let best = 0;
+        for (let i = 1; i < left.length; i++) if (linear(at, left[i]) < linear(at, left[best])) best = i;
+        at = left.splice(best, 1)[0];
+        out.push(at);
+    }
+    return out;
 }
 
 // ---------------------------------------------------------------- state machine
@@ -607,7 +665,16 @@ function progress() {
         // its claimer claimed it, and then got no helpers.
         if (Game.time - s.since > CLAIM_TIMEOUT && !claimerFor(s.t)) return fail('claim timed out');
     } else if (s.st === 'develop') {
-        if (!room || !room.controller || !room.controller.my) return fail('room lost');
+        if (!room || !room.controller || !room.controller.my) {
+            // Just "claimed" and nobody owns it: the claim never went through (a claimer that died on its claim
+            // tick). Back to claiming, no failure. shardSeason E21S23 was marked lost and barred for 100,000 ticks.
+            if (Game.time - s.since < CLAIM_CONFIRM && room && room.controller && !room.controller.owner) {
+                s.st = 'claim';
+                s.since = Game.time;
+                return;
+            }
+            return fail('room lost');
+        }
         if (room.terminal && room.terminal.my) return finish('terminal built, the room develops itself now');
         if (onOwn(room)) return finish('RCL' + room.controller.level + ' with a spawn and a tower, the room develops itself now');
     }
@@ -710,7 +777,15 @@ function adoptYoungRoom() {
     return false;
 }
 
+// One-off (2026-12-11): E21S23's failure mark from the claim that never went through (creep.claimer suicided
+// on its claim tick) is cleared; any other mark stays.
+function clearFalseClaimFailure() {
+    const bad = Memory.expansion && Memory.expansion.bad;
+    if (bad && bad.E21S23 === 271366 && Game.shard && Game.shard.name === 'shardSeason') delete bad.E21S23;
+}
+
 function run() {
+    clearFalseClaimFailure();
     if (!shardAllowed()) {
         abandonOnDisabledShard();
         return;
@@ -834,7 +909,7 @@ function report(limit = 10) {
 }
 
 module.exports = {
-    helpersOnStation,
+    helpersOnStation, blockers, scanQueue, walkOrder, burstScoutTargets, BURST_SCOUTS, BURST_ROOMS,
     run, budget, sponsors, sponsorFit, scoutFit, scoutHomes, coverage, pickSponsor, candidates, invalidReason, score, remotePotential, planCheck, seasonBonus, cornerDistance,
     record, observe, observeRequest, scoutTargets, spawnOrder, claimed, claimFailed, pruneIntel, report, supplyWanted,
     onOwn, SEASON, parse, format, linear, around, HARASSER_KEY, CPU_MARGIN, HELPERS, HAULERS, COVERAGE, SCAN_PATIENCE, SPACING,

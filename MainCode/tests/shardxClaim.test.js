@@ -90,9 +90,10 @@ function claimerAt(controller) {
         pos: { isNearTo: () => true }, travelTo: () => calls.push('travel'), suicide: () => calls.push('suicide'),
         attackController: () => { calls.push('attack'); return g.OK; },
         claimController: () => { calls.push('claim'); return controller.result === undefined ? g.OK : controller.result; } };
-    h.load('creep.claimer').run(creep);
+    const claimer = h.load('creep.claimer');
+    claimer.run(creep);
     const block = (g.Memory.xs && g.Memory.xs.block || {}).E36N36;
-    return { g, calls, block: block ? plain(block) : {} };
+    return { g, calls, creep, again: () => claimer.run(creep), block: block ? plain(block) : {} };
 }
 
 test('shardX claimer: wears down another reservation, never attacks an owned room, reports failures', () => {
@@ -103,7 +104,11 @@ test('shardX claimer: wears down another reservation, never attacks an owned roo
     assert.deepEqual(r.calls, ['suicide'], 'no attack on an owned controller');
     assert.equal(r.block.ow, 'Harabi');
     r = claimerAt({});
-    assert.deepEqual(r.calls, ['claim', 'flag', 'suicide']);
+    assert.deepEqual(r.calls, ['claim'], 'queued: no suicide on the claim tick (it would come first and drop the claim)');
+    r.g.Game.time++;
+    r.creep.room.controller.my = true;
+    r.again();
+    assert.deepEqual(r.calls, ['claim', 'flag', 'suicide'], 'ours next tick: flag, then done');
     r = claimerAt({ result: -15 });
     assert.deepEqual(r.calls, ['claim', 'suicide']);
     assert.equal(r.block.err, -15);
@@ -356,4 +361,38 @@ test('a camped target\'s one helper is a camp helper on the decoy\'s body', () =
     assert.ok(order && order.memory.camp === 1, JSON.stringify(order));
     const made = s.x.spawnOrder('E28N48');
     assert.deepEqual(plain(made.body), plain(s.h.load('system.bait').body(false)));
+});
+
+test('expansion claimer: flags and helpers only once the controller is ours; a claim that never went through is not a lost room (shardSeason E21S23)', () => {
+    const h = harness(), g = h.context;
+    h.load('runtime.memory').ensureInitialized();
+    g.Game.shard = { name: 'shardSeason' }; g.COLOR_GREEN = 5; g.COLOR_WHITE = 10; g.COLOR_BLUE = 3;
+    g.console = { log: () => {} };
+    g.Memory.expansion = { t: 'E21S23', sp: 'E18S22', st: 'claim', since: g.Game.time };
+    const calls = [];
+    const controller = { pos: { createFlag: name => calls.push('flag:' + name) } };
+    const room = { name: 'E21S23', controller };
+    g.Game.rooms.E21S23 = room;
+    const creep = { name: 'c', owner: { username: 'Montblanc' }, room, memory: { priority: 'claimer', destination: 'E21S23', homeRoom: 'E18S22' },
+        pos: { isNearTo: () => true }, travelTo: () => calls.push('travel'), suicide: () => calls.push('suicide'),
+        claimController: () => { calls.push('claim'); return g.OK; } };
+    const claimer = h.load('creep.claimer');
+    claimer.run(creep);
+    assert.deepEqual(calls, ['claim']);
+    assert.equal(g.Memory.expansion.st, 'claim', 'not counted claimed on the strength of OK alone');
+    g.Game.time++;
+    controller.my = true; controller.owner = { username: 'Montblanc' };
+    claimer.run(creep);
+    assert.deepEqual(calls, ['claim', 'flag:InitAutoBuild', 'suicide']);
+    assert.equal(g.Memory.expansion.st, 'develop');
+    // The old way: counted claimed while the room stayed unowned. Expansion goes back to claiming, no failure mark.
+    const expansion = h.load('system.expansion');
+    delete controller.my; delete controller.owner;
+    g.Memory.expansion.since = g.Game.time;
+    g.Game.time++;
+    g.Memory.expansion.bad = { E21S23: 271366 };
+    expansion.run();
+    assert.equal(g.Memory.expansion.st, 'claim');
+    assert.equal(g.Memory.expansion.t, 'E21S23');
+    assert.equal(g.Memory.expansion.bad.E21S23, undefined, 'its false failure mark is cleared');
 });

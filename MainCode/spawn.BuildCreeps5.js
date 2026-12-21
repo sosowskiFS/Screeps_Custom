@@ -133,7 +133,7 @@ var spawn_BuildCreeps5 = {
         // Stores falling under the reserve: spenders spawn small (system.energyFlow.lean).
         const lean = require('system.energyFlow').lean(thisRoom);
         const flow = require('system.energyFlow').staffing(thisRoom,
-            { upgrade: 12, rcl8Upgrade: true, repair: this.repairWork(thisRoom), repairSizes: this.repairSizes(thisRoom), repairCapped },
+            { upgrade: 12, repair: this.repairWork(thisRoom), repairSizes: this.repairSizes(thisRoom), repairCapped },
             { upgraderMax, repairMax });
         // The repairer body the budget picked (fewer, bigger), else the storage tiers (repairWork).
         let repairWork = null;
@@ -149,8 +149,7 @@ var spawn_BuildCreeps5 = {
             let upgraderConfig = upgraderResults[1]
 
         // RCL8 controller upkeep and maintenance-mode staffing (see lowCpuStaffing).
-        const lowCpu = this.lowCpuStaffing(thisRoom, { upgraderMax, upgraderConfig, upSupplierMax, minerMax, repairMax, salvagerMax, muleMax, distributorMax, pNeedDist,
-            surplusUpgrade: !!(flow && flow.rcl8Upgrader) });
+        const lowCpu = this.lowCpuStaffing(thisRoom, { upgraderMax, upgraderConfig, upSupplierMax, minerMax, repairMax, salvagerMax, muleMax, distributorMax, pNeedDist });
         ({ upgraderMax, upgraderConfig, upSupplierMax, minerMax, repairMax, salvagerMax, muleMax, distributorMax } = lowCpu);
         // Under attack at RCL8: no upgrader (upkeep included) unless the controller's timer is critical.
         if (maintenance.attackHold(thisRoom)) upgraderMax = 0;
@@ -175,7 +174,6 @@ var spawn_BuildCreeps5 = {
             }
         }
         const controllerUpkeep = lowCpu.controllerUpkeep;
-        const surplusUpgrade = lowCpu.surplusUpgrade;
             let bareMinConfig = [MOVE, WORK, WORK, CARRY];
         // Supplier spawn directions (see supplierDirections).
         let { buildDirections, supplierDirection } = this.supplierDirections(thisRoom, spawn);
@@ -533,7 +531,7 @@ var spawn_BuildCreeps5 = {
                                 linkSource: connectedLink,
                                 storageSource: storageID,
                                 upkeep: controllerUpkeep || undefined,
-                                hasBoosted: controllerUpkeep || surplusUpgrade || undefined, // no lab boost for upkeep or for burning surplus
+                                hasBoosted: controllerUpkeep || undefined, // no lab boost for upkeep
                                 deathWarn: _.size(upgraderConfig) * 6,
                                 fromSpawn: spawn.id,
                                 homeRoom: thisRoom.name
@@ -1350,14 +1348,8 @@ Object.assign(spawn_BuildCreeps5, {
             result.controllerUpkeep = true;
             result.upgraderMax = maintenance.upkeepDue(room.controller) ? 1 : 0;
             result.upgraderConfig = maintenance.upkeepBody();
-            // Energy to spare (system.energyFlow rcl8Upgrader): one full upgrader burns the
-            // controller's 15 a tick into GCL instead of the storage overflowing (shard1 E19N59).
-            if (limits.surplusUpgrade && !maintenance.inMaintenance(room.name)) {
-                result.controllerUpkeep = false;
-                result.surplusUpgrade = true;
-                result.upgraderMax = 1;
-                result.upgraderConfig = GetUpgraderConfig(1, room.energyCapacityAvailable, 8)[1];
-            }
+            // Energy to spare buys repairers (system.energyFlow.staffing), not a full upgrader: GCL
+            // isn't a goal, walls are.
             const powerSpawnIds = Memory.powerSpawnList[room.name] || [];
             const powerStock = (room.storage ? room.storage.store[RESOURCE_POWER] || 0 : 0) + (room.terminal ? room.terminal.store[RESOURCE_POWER] || 0 : 0);
             const powerToProcess = powerSpawnIds.length > 0 && powerStock >= 100;

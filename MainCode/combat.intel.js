@@ -457,7 +457,7 @@ function focusTarget(room) {
     return intel.focus;
 }
 
-module.exports = {
+module.exports = {boostOf, 
     COMBAT_ROLES, MASS_FACTOR,
     assess, roomIntel, verdictFor, simFighter, simulate, focusTarget, bestOf, onRampart, killTime, supportHealing, onExit, wallThreat, barriersUnderFire, barrierBreachedAt, WALL_FIRST,
     isDangerous, markOutmatched, isOutmatched, remoteThreat,

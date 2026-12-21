@@ -2,14 +2,16 @@
 //
 //   attack('E19N44', 'E17N43')            open an order: E19N44 attacks E17N43 (opts.wall: [x, y] breaks that barrier first)
 //   attackStop('E17N43')                  end it now (its creeps go home: quads unboost, all recycle)
-//   attackQuads()                         orders, plans, squads and the last results
+//   attackQuads()                         a few lines: the orders now, and the last results
+//   attackQuads('E17N43')                 everything on one order
 //
 // An order runs in two phases.
 //   assault   a rolling line of T3 ranged quads (creep.attackQuad) breaks in and destroys its structures.
 //             - Intel: our nearest observer within 10 rooms looks every INTEL_EVERY ticks, every tick while
 //               a squad waits next door; the squad gives vision once inside.
 //             - Plan (combat.siege): the breach of least resistance and the body for it.
-//             - One quad at a time; the next is spawned to arrive as the current one expires. Only with the
+//             - One dismantler squad at a time, or RANGED_ABREAST ranged ones (abreast): the next is spawned to
+//               arrive as one of them expires. Only with the
 //               full T3 stock for a quad at home (after what the guard quads reserve). Each squad keeps the
 //               body it was started with. Nobody leaves home with a part not T3-boosted (creep.attackQuad).
 //             - The home's boost labs are the attack's for the whole assault (system.guardBoosts leases,
@@ -17,8 +19,15 @@
 //             - Safe mode: the squad in the field is recalled; nothing spawns until it is about to end.
 //             - Once every tower of his is destroyed and his controller can be walked to without breaking
 //               anything, declaimers start running its downgrade timer down (assaultDeclaim), between quad members.
+//             - Raids (below): against a room whose defenders outgun the squads, one dismantler squad at a time, timed
+//               to come as his defenders expire; out as soon as new ones are out of his spawns, back once they are gone.
+//             - Scavengers (armSquads): his creeps carrying in the energy our dismantlers drop: the same squads with
+//               ATTACK for WORK from then on (combat.scavenge).
+//             - Resistance (below): a dismantler squad beaten, or driven out in the open by creeps it can't beat,
+//               doesn't end the order: ranged squads come instead, until it has been quiet for a while.
 //             - Ends: boosts dry (BOOSTS_DRY ticks unable to boost the next quad, none out), or too many
-//               losses (LOSS_SQUAD members of one squad, or LOSS_TOTAL over the order, killed).
+//               losses (LOSS_SQUAD members of one squad, or LOSS_TOTAL since the last change of body, killed; of
+//               dismantler squads, the BEATEN_MAXth beaten).
 //   camp      once nothing of its is left but ramparts, walls, roads and his storage and terminal (spared:
 //             combat.siege.spared): unboosted campers (creep.attackCamp) sit in the room so nothing is rebuilt,
 //             and while the room is secure a declaimer is sent each time the controller can be attacked again,
@@ -28,6 +37,7 @@
 //               out (the room isn't held: give it up before it drains our rooms).
 const siege = require('combat.siege');
 const runtimeCache = require('runtime.cache');
+const scavenge = require('combat.scavenge');
 
 const INTEL_EVERY = 100;          // ticks between observer looks with nothing of ours there
 const REPLAN_EVERY = 200;         // ticks between breach plans while the room is in sight
@@ -43,6 +53,17 @@ const FORMING_TIMEOUT = 900;      // ticks for a squad's four members to spawn b
 const BOOSTS_DRY = 1000;          // ticks the next quad can't be boosted (and none is out) before the order ends
 const LOSS_SQUAD = 2;             // members of one squad killed: the plan is wrong about the room
 const LOSS_TOTAL = 4;             // members killed over the whole order
+const BEATEN_MAX = 3;             // dismantler squads beaten before the order ends
+const RESIST_QUIET = 500;         // ticks a ranged squad is in the room with no force seen before dismantlers come again...
+const RESIST_QUIET_MAX = 2000;    // ...twice as long each time they had to give way, up to this
+const RESIST_FORGET = 5000;       // ticks without a force seen: as if there had never been one
+const ROVING_MARGIN = 1.5;        // the ranged squad's body: their damage from range this much over (test engine: 9 TOUGH, 26 RANGED, 5 HEAL
+                                  // lost a member to E7N12's three raiders now and then, 11/22/7 to none, nor to six)
+const RESIST_FRESH = 300;         // a force the next squad would lose to, seen this lately: none is spawned
+const RAID_AFTER = 10;            // a raid arrives this long after his last defender is due to expire
+const RAID_WATCH = 150;           // ...and the observer looks every tick from this long before it
+const SPAWN_LEFT = 150;           // a defender still spawning: this long left to spawn, at most (50 parts)
+const RANGED_ABREAST = 2;         // ranged squads in the target at once
 const CAMPERS = 2;
 const SECURE_TICKS = 50;          // campers in the room and no armed hostile seen this long: secure
 const DECLAIM_FRESH = 2 * INTEL_EVERY;   // in the assault, intel at most this old to send a declaimer on
@@ -132,12 +153,19 @@ function countLosses(o) {
         }
         // Killed once a squadmate aged out: the squad was pressing on short of a member, whatever it took.
         if (sq && sq.aged && sq.aged.length) { log(o, 'quad member ' + name + ' killed pressing on after its squad aged out: not counted'); continue; }
+        // A spare squad (creep.attackQuad.makeSpare: sent in though the attack was paused for his defenders).
+        if (sq && sq.spare) { log(o, 'spare quad member ' + name + ' killed: not counted'); continue; }
         if (s.r === 'quad') {
             o.lost = (o.lost || 0) + 1;
             const q = o.squads.find(sq => sq.id === s.q);
             if (q) q.lost = (q.lost || 0) + 1;
             log(o, 'quad member ' + name + ' killed (' + o.lost + ' so far)');
-            if (o.lost >= LOSS_TOTAL || (q && q.lost >= LOSS_SQUAD)) { end(o, 'too many losses (' + o.lost + ' quad members killed)'); return false; }
+            if (q && q.beaten) { o.lostBefore = (o.lostBefore || 0) + 1; continue; }   // already answered
+            if (o.lost - (o.lostBefore || 0) >= LOSS_TOTAL || (q && q.lost >= LOSS_SQUAD)) {
+                if (beaten(o, q)) continue;
+                end(o, 'too many losses (' + o.lost + ' quad members killed)');
+                return false;
+            }
         } else if (s.r === 'camper' && o.phase === 'camp') {
             end(o, 'a camper was killed: the room is not held');
             return false;
@@ -151,10 +179,215 @@ function countLosses(o) {
     return true;
 }
 
+// ---------------------------------------------------------------- the side to come in by
+// The walk to each side's staging room, in steps (rooms on the room route, a room's width each). The plan picks the
+// barriers that take least to break; a squad's work is its life less the walk. E27N36 from E27N39 (2026-12-17): planned
+// from the west, 21 rooms round (E26N36 can't be reached nearer, his and Bezoka's rooms in the way), the squads would
+// arrive with half their lives gone, when its east side (E28N36) is two rooms from home.
+const NEARER = 150;           // steps less a side must be to be weighed against the plan's
+const WORK_LIFE = 1500 - BOOST_TICKS;
+function tripTo(home, staging) {
+    const { Traveler } = require('traveler');
+    const route = Traveler.findRoute(home, staging);
+    return route ? Object.keys(route).length * 50 : Infinity;
+}
+function nearer(o, v, r, opts, kindFor) {
+    const cost = (p, side) => p.ticks / Math.max(100, WORK_LIFE - tripTo(o.home, v.exits[side]));
+    const own = tripTo(o.home, r.plan.staging);
+    let best = r, bestCost = cost(r.plan, r.plan.side);
+    for (const side of [1, 3, 5, 7]) {
+        const name = v.exits[side];
+        if (!name || side === r.plan.side || !opts.passable(name, side) || tripTo(o.home, name) > own - NEARER) continue;
+        const only = Object.assign({}, opts, kindFor(side), { passable: (n, s) => s === side && opts.passable(n, s) });
+        delete v._plan;
+        const other = siege.prepare(v, only);
+        if (!other || !other.plan || (r.body.feasible && !other.body.feasible)) continue;
+        const c = cost(other.plan, side);
+        if (c < bestCost) { best = other; bestCost = c; }
+    }
+    if (best !== r) log(o, 'in by ' + best.plan.staging + ' (' + tripTo(o.home, best.plan.staging) + ' steps), not ' + r.plan.staging + ' (' + own + ')');
+    return best;
+}
+
+// ---------------------------------------------------------------- raids
+// A room whose defenders outgun every squad we can send (o.raid): his defence profile 'heavy' (boosted defenders), no
+// ranged body that holds his room by the plan, or a ranged squad beaten there. His defenders come when a squad does
+// (Kalgen's: spawned 15-75 ticks after it came in, 150 ticks to spawn) and live CREEP_LIFE_TIME; he spawns none with
+// nobody of ours in his room. So: one dismantler squad, timed to come in as his last defender expires (o.guards),
+// works until new ones are out of his spawns, then out as one, and waits next door until they are gone
+// (creep.attackQuad: raiding). E7N12 (2026-12-17): five defenders, two boosted, 49 ramparts and six towers outgunned
+// pairs of ranged squads.
+function raiding(o) { return !!(o && o.raid); }
+// His armed creeps worth the name (combat.defenseProfile.real) in sight, and when each one expires: o.guards { id: tick }.
+function watchGuards(o, room) {
+    const profiles = require('combat.defenseProfile'), white = Memory.whiteList || [];
+    const g = o.guards || (o.guards = {});
+    for (const id in g) if (g[id] <= Game.time) delete g[id];
+    for (const h of room.find(FIND_HOSTILE_CREEPS)) {
+        if (h.owner && white.includes(h.owner.username)) continue;
+        if (!profiles.real(profiles.strength(h)) && !(h.spawning && profiles.armedBody(h))) continue;
+        g[h.id] = Game.time + (h.spawning || h.ticksToLive === undefined ? SPAWN_LEFT + CREEP_LIFE : h.ticksToLive);
+    }
+    // Gone before their time (killed, recycled): what is in sight is what there is.
+    const seen = new Set(room.find(FIND_HOSTILE_CREEPS).map(h => h.id));
+    for (const id in g) if (!seen.has(id)) delete g[id];
+}
+const CREEP_LIFE = typeof CREEP_LIFE_TIME === 'number' ? CREEP_LIFE_TIME : 1500;
+function guardsUntil(o) { return Math.max(0, ...Object.values(o.guards || {})); }
+// When the next raid squad is due: when it would arrive RAID_AFTER after his last defender expires.
+function raidDue(o) {
+    // (A spare squad with less life left than the next one takes to come doesn't hold it up.)
+    const ahead = lead(o), gone = q => q.spare && Math.min(...squadMembers(q.id).map(c => c.ticksToLive || 1500)) <= ahead;
+    if (o.squads.some(q => !q.done || (squadMembers(q.id).length && !gone(q)))) return false;
+    const until = guardsUntil(o);
+    if (Game.time + lead(o) - LEAD_MARGIN < until + RAID_AFTER) {
+        o.status = 'raiding: next squad spawns in ' + (until + RAID_AFTER - Game.time - lead(o) + LEAD_MARGIN) + ' ticks, as his defenders expire';
+        return false;
+    }
+    return true;
+}
+function startRaids(o, why) {
+    if (o.raid) return;
+    o.raid = { since: Game.time, why };
+    delete o.resist;
+    o.squads = o.squads.filter(s => s.spawned > 0 || s.done);
+    delete o.body;
+    o.replan = 1;
+    log(o, why + ': raids from now on, timed to his defenders\' expiry');
+}
+
+// ---------------------------------------------------------------- resistance
+// o.resist: creeps that come for the squads in the open (combat.skirmish.roamers), whoever's they are. E7N12's order,
+// eleven squads in with the room all but stripped, ended when six T3 creeps of an ally of his (Totalschaden) killed
+// one dismantler squad (9348581, 2026-12-16); combat.defenseProfile only knows the owner's own creeps.
+//   { seen: tick, count, owners, ranged: the most damage from range they did at once, verdict: how the next squad's
+//     body would do against them (combat.skirmish.outlook), mode: 'ranged' while ranged squads are sent, n: times
+//     dismantlers had to give way, quiet: ticks a ranged squad was in with none seen }
+function dismantlers(body) { return !!(body && body.kind === 'dismantle'); }
+function beaten(o, q) {
+    if (!q) return false;
+    // A ranged squad beaten: raids, once.
+    if (!dismantlers(q.body)) {
+        if (o.raid) return false;
+        q.beaten = 1;
+        o.lostBefore = o.lost;
+        startRaids(o, 'ranged squad ' + q.id + ' beaten');
+        return true;
+    }
+    if ((o.beaten || 0) + 1 >= BEATEN_MAX) return false;
+    o.beaten = (o.beaten || 0) + 1;
+    q.beaten = 1;
+    o.lostBefore = o.lost;
+    if (!o.raid) giveWay(o, 'dismantler squad ' + q.id + ' beaten (' + o.beaten + ' of ' + BEATEN_MAX + ')');
+    else log(o, 'raid squad ' + q.id + ' beaten (' + o.beaten + ' of ' + BEATEN_MAX + ')');
+    return true;
+}
+// Ranged squads from now on: the next plan sizes one (makePlan).
+function giveWay(o, why) {
+    if (o.raid) return;
+    const r = o.resist || (o.resist = {});
+    if (r.mode === 'ranged') return;
+    r.mode = 'ranged'; r.n = (r.n || 0) + 1; r.quiet = 0;
+    delete r.verdict;
+    // A dismantler squad not started yet is not started; one on the way waits next door while the force is in.
+    o.squads = o.squads.filter(s => s.spawned > 0 || s.done || !dismantlers(s.body));
+    delete o.body;
+    o.replan = 1;
+    log(o, why + '; ranged squads until it has been quiet for ' + quietFor(r) + ' ticks');
+}
+function quietFor(r) { return Math.min(RESIST_QUIET_MAX, RESIST_QUIET * Math.pow(2, Math.max(0, (r.n || 1) - 1))); }
+function noteForce(o, creeps) {
+    const intel = require('combat.intel'), r = o.resist || (o.resist = {});
+    r.seen = Game.time; r.quiet = 0;
+    r.count = creeps.length;
+    r.owners = [...new Set(creeps.map(h => h.owner && h.owner.username).filter(Boolean))].slice(0, 3);
+    r.ranged = Math.max(r.ranged || 0, creeps.reduce((n, h) => n + intel.assess(h).ranged, 0));
+    return r;
+}
+// creep.attackQuad.openFight: a force on squad q in the open, and how that would go.
+function resisted(target, creeps, verdict, q) {
+    const o = order(target);
+    if (!o || o.phase !== 'assault') return;
+    noteForce(o, creeps);
+    if (verdict === 'lose' && q && dismantlers(q.body)) giveWay(o, 'squad ' + q.id + ' outmatched by ' + creeps.length + ' creeps of ' + (o.resist.owners.join(', ') || 'his'));
+}
+// The squad's bodies as they come out of the labs, for the outlook.
+function recruits(body) {
+    const boosts = require('system.guardSquads').BOOSTS_BY_PART();
+    return [0, 1, 2, 3].map(i => ({ body: siege.parts(siege.memberBody(body, i)).map(type => ({ type, boost: boosts[type], hits: 100 })) }));
+}
+// Every tick the room is in sight (look).
+function watchResistance(o, room, v) {
+    const skirmish = require('combat.skirmish');
+    const found = skirmish.roamers(room, v);
+    const list = found.length && o.plan && o.plan.side ? skirmish.atBorder(v, found, o.plan.side) : found;
+    if (list.length) {
+        const r = noteForce(o, list);
+        if (o.body) r.verdict = skirmish.outlook(recruits(o.body), list, 0, dismantlers(o.body)).verdict;
+        return;
+    }
+    const r = o.resist;
+    if (!r) return;
+    delete r.verdict;
+    if (r.mode === 'ranged') {
+        const inside = o.squads.some(q => !dismantlers(q.body) && squadMembers(q.id).some(c => c.room && c.room.name === o.target));
+        if (inside) r.quiet = (r.quiet || 0) + 1;
+        if (r.quiet < quietFor(r)) return;
+        log(o, 'no resistance for ' + r.quiet + ' ticks; dismantlers again');
+        delete r.mode; delete r.ranged; r.quiet = 0;
+        o.replan = 1;
+    } else if (r.seen !== undefined && Game.time - r.seen > RESIST_FORGET) { delete o.resist; delete o.beaten; }
+}
+// How he defends changed since the plan (combat.defenseProfile: he spawns defenders now, boosts them, or stopped):
+// plan again at once, rather than with the next plan due up to REPLAN_EVERY ticks on.
+function defenseKey(o, profile) { return profile ? profile.class + JSON.stringify(profile.defense) : 'unknown'; }
+function watchDefense(o, room, v) {
+    const profiles = require('combat.defenseProfile'), owner = o.intel.owner || v.owner;
+    const inside = (room.find(FIND_MY_CREEPS) || []).some(c => c.memory && c.memory.attackSquad);
+    if (!inside && !(v.safeMode > 0)) profiles.note(room, owner);
+    if (o.plan && o.planned !== undefined && o.planned !== defenseKey(o, profiles.planFor(owner))) o.replan = 1;
+}
+// A dismantler squad on an order that sends ranged ones now (resistance, or his own defenders): it neither holds up
+// the ranged squad's spawning (due) nor, inside, its entry (creep.attackQuad.holding). E7N12's next ranged squad would
+// have waited out two dismantler squads' lives, about 1,200 ticks, with the breach held against both.
+function outdated(o, q) { return !!(q && dismantlers(q.body) && o.body && !dismantlers(o.body)); }
+// How many squads the order keeps in the target at once. Ranged squads break walls at a third of a dismantler squad's
+// rate, against a room that defends itself: two of them press it from two spots, and split his towers and defenders
+// (creep.attackQuad.choose: the second works on the first's target, or on another where it has room). A spent room
+// (single file: no spawn, no energy) takes one.
+function abreast(o) { return o.body && !dismantlers(o.body) && !(o.plan && o.plan.size === 1) ? RANGED_ABREAST : 1; }
+// His creeps taking in what our dismantlers drop (combat.scavenge): SCAVENGED_MIN of it, and he is known for it.
+function watchScavengers(o, room, v) {
+    const owner = o.intel.owner || v.owner, n = scavenge.watch(room, owner);
+    if (!n) return;
+    o.scavenged = (o.scavenged || 0) + n;
+    if (o.scavenged < scavenge.SCAVENGED_MIN || scavenge.known(owner)) return;
+    scavenge.mark(owner, o.target, o.scavenged);
+    log(o, owner + "'s creeps take in what our dismantlers drop (" + Math.round(o.scavenged) + ' energy): ATTACK instead of WORK from the next squad on');
+}
+// The next squad's body, and that of one not started yet, with ATTACK for its WORK against a player known to do that
+// (or WORK again: scavenger(name, false)). A squad with a member out keeps what it has.
+function armSquads(o) {
+    const melee = scavenge.known(o.intel && o.intel.owner);
+    const armed = siege.arm(o.body, melee);
+    if (armed !== o.body) { o.body = armed; o.replan = 1; }
+    for (const q of o.squads) if (!q.spawned && !q.done) q.body = siege.arm(q.body, melee);
+}
+// The next squad would lose to what was in the room at the last look: none is started.
+function outmatched(o) {
+    const r = o.resist;
+    return !!(r && r.verdict === 'lose' && r.seen !== undefined && Game.time - r.seen < RESIST_FRESH);
+}
+
 // ---------------------------------------------------------------- intel and plan
 function observerFor(o) {
     if (o.observer !== undefined && o.observerAt && Game.time - o.observerAt < 1000) return o.observer;
     let best = null, bestDistance = Infinity;
+    // The home's own observer first, when it reaches: it looks every tick while a squad waits next door (a raid
+    // squad holding off his defenders goes back in by what it sees).
+    const home = Game.rooms[o.home];
+    if (home && home.controller && home.controller.my && Memory.observerList && (Memory.observerList[o.home] || []).length &&
+        Game.map.getRoomLinearDistance(o.home, o.target) <= OBSERVER_RANGE) { o.observer = o.home; o.observerAt = Game.time; return o.home; }
     for (const name in Game.rooms) {
         const room = Game.rooms[name];
         if (!room.controller || !room.controller.my || !(Memory.observerList && (Memory.observerList[name] || []).length)) continue;
@@ -168,8 +401,10 @@ function observerFor(o) {
 function observeRequest(roomName) {
     for (const o of Object.values(orders())) {
         if (observerFor(o) !== roomName || Game.rooms[o.target]) continue;
-        const near = o.squads.some(q => q.phase === 'staging' || q.phase === 'hop' || q.phase === 'out');
-        if (near || !o.intel.at || Game.time - o.intel.at >= INTEL_EVERY || o.replan) return o.target;
+        const near = o.squads.some(q => q.phase === 'staging' || q.phase === 'hop' || q.phase === 'out' || q.phase === 'held' || q.phase === 'waiting');
+        // Raids: every tick from RAID_WATCH before his defenders are due to expire (a raid squad may be on its way).
+        const raidSoon = o.raid && guardsUntil(o) - Game.time < RAID_WATCH && o.squads.some(q => squadMembers(q.id).length);
+        if (near || raidSoon || !o.intel.at || Game.time - o.intel.at >= INTEL_EVERY || o.replan) return o.target;
     }
     return undefined;
 }
@@ -220,6 +455,10 @@ function look(o) {
     // Nothing left to break (his storage and terminal are spared once their ramparts are gone: looted).
     if (o.phase === 'assault' && !siege.toBreak(v).length) { startCamp(o); return; }
     if (o.phase === 'camp') { watchCamp(o, room, v); return; }
+    watchGuards(o, room);
+    watchScavengers(o, room, v);
+    if (!o.raid) watchResistance(o, room, v);
+    watchDefense(o, room, v);
     if (o.avoid) liftAvoid(o, v);
     // The plan's first barrier broken: plan the next step now (a 2x2 gap may still need its neighbour).
     const first = o.plan && o.plan.barriers && o.plan.barriers[0];
@@ -239,19 +478,41 @@ function makePlan(o, v) {
     // been seen to send (combat.defenseProfile, once watched long enough): fewer, weaker ones plan a body with
     // more RANGED_ATTACK; none at all, a dismantler.
     const profile = require('combat.defenseProfile').planFor(o.intel.owner || v.owner);
+    o.planned = defenseKey(o, profile);
+    // Resistance in the open (above): ranged squads, able to take what those creeps do on top.
+    if (!o.raid && profile && profile.class === 'heavy') startRaids(o, 'his defenders are boosted');
+    const resist = !o.raid && o.resist && o.resist.mode === 'ranged' && profile && profile.kind === 'dismantle';
     v.defense = profile ? profile.defense : undefined;
     delete v._plan;
-    const r = siege.prepare(v, { energy, size, passable: pass, extraDamage, prefer, kind: profile && profile.kind });
-    o.defense = profile ? profile.class : 'unknown';
+    const opts = { energy, size, passable: pass, extraDamage, prefer, melee: scavenge.known(o.intel.owner || v.owner) };
+    let r = o.raid ? null : siege.prepare(v, Object.assign({}, opts, {
+        kind: resist ? 'ranged' : profile && profile.kind, roving: resist ? ROVING_MARGIN * (o.resist.ranged || 0) : 0 }));
+    // No ranged body holds his room by the plan: raids (its towers alone are what a raid squad must hold).
+    if (!o.raid && r && !r.body.feasible && profile && profile.kind === 'ranged') startRaids(o, 'no ranged body holds ' + Math.round(r.need));
+    if (o.raid) {
+        v.defense = { cap: 0, plain: 0, boosted: 0, boostShare: 0 };
+        delete v._plan;
+        r = siege.prepare(v, Object.assign({}, opts, { kind: 'dismantle' }));
+    }
+    // Nearer is better: a side whose staging room is a long walk away leaves each squad little life to work with.
+    if (r && r.plan) r = nearer(o, v, r, opts, () => ({ kind: o.raid ? 'dismantle' : resist ? 'ranged' : profile && profile.kind,
+        roving: resist ? ROVING_MARGIN * (o.resist.ranged || 0) : 0 }));
+    o.defense = o.raid ? 'raid' : resist ? 'resist' : profile ? profile.class : 'unknown';
     const p = r && r.plan;
-    if (r) o.body = r.body;
+    if (r) {
+        if (dismantlers(o.body) && !dismantlers(r.body)) log(o, 'ranged squads now (defence: ' + o.defense + ')');
+        else if (o.body && !dismantlers(o.body) && dismantlers(r.body)) log(o, 'dismantlers again (defence: ' + o.defense + ')');
+        o.body = r.body;
+        // One not started yet takes the new body (squadRequest starts it again).
+        o.squads = o.squads.filter(s => s.spawned > 0 || s.done || !outdated(o, s));
+    }
     if (!p) {
         o.plan = { at: Game.time, none: 1 };
         o.status = 'no way in';
         return;
     }
     o.plan = { at: Game.time, size: p.size, side: p.side, staging: p.staging, goal: p.goal, ticks: p.ticks,
-        tolerance: p.tolerance, barriers: p.barriers.map(b => [b.x, b.y, b.mode === 'hop' ? 1 : 0]) };
+        tolerance: p.tolerance, entry: siege.XY(p.entry), barriers: p.barriers.map(b => [b.x, b.y, b.mode === 'hop' ? 1 : 0]) };
     // The second-place breach, more than 3 tiles off the ideal one (combat.siege.fallback): where a squad
     // outmatched at the ideal goes at once (creep.attackQuad). Not needed to launch.
     const f = siege.fallback(v, p, { body: r.body, size, passable: pass, extraDamage, prefer });
@@ -493,7 +754,7 @@ function boostNeed(body, slots = 4) {
 function boostNeeds() {
     const out = [];
     for (const o of Object.values(orders())) {
-        if (o.phase !== 'assault' || !o.body || !(o.body.ranged || o.body.work) || !Game.rooms[o.home]) continue;
+        if (o.phase !== 'assault' || !o.body || !(o.body.ranged || o.body.work || o.body.attack) || !Game.rooms[o.home]) continue;
         const forming = o.squads.find(q => !q.done);
         const need = forming ? remainingNeed(o, forming) : !blocked(o) ? boostNeed(o.body) : {};
         // Leased for the whole assault, not only once the next squad is due: the labs hold its compounds
@@ -518,14 +779,15 @@ function remainingNeed(o, q) {
 function blocked(o) {
     return o.phase !== 'assault' || !o.plan || o.plan.none || !o.body || !o.body.feasible || safeModeLeft(o) > lead(o);
 }
-// Is the next squad due: none on the target, or the current one expiring within the lead.
-function due(o) {
+// Is the next squad due: fewer than `want` on the target (or on the way) that don't expire within the lead.
+function due(o, want = abreast(o)) {
     if (blocked(o)) return false;
-    const live = o.squads.filter(q => squadMembers(q.id).length);
+    if (o.raid) return raidDue(o);
+    if (outmatched(o)) { o.status = 'waiting for ' + o.resist.count + ' creeps of ' + (o.resist.owners.join(', ') || 'his') + ' to go'; return false; }
+    const live = o.squads.filter(q => squadMembers(q.id).length && !outdated(o, q));
     if (o.squads.some(q => !q.done)) return false;
-    if (!live.length) return true;
-    const ttl = Math.max(...live.map(q => Math.min(...squadMembers(q.id).map(c => c.ticksToLive || 1500))));
-    return ttl <= lead(o);
+    const ahead = lead(o);
+    return live.filter(q => Math.min(...squadMembers(q.id).map(c => c.ticksToLive || 1500)) > ahead).length < want;
 }
 // Of `need`, a compound neither the home holds (above the guard quads' reserve) nor the rest of the shard can
 // send it (system.xBoost.donors, each keeping its own reserve: donorSpare; on cooldown or not). Only that is
@@ -554,7 +816,7 @@ function supply(o) {
     const home = Game.rooms[o.home];
     if (!home || !home.terminal) return;
     const want = boostNeed(o.body);
-    for (const r in want) want[r] *= SUPPLY_SQUADS;
+    for (const r in want) want[r] *= SUPPLY_SQUADS * abreast(o);
     if (require('system.xBoost').gather(home, want, new Set(), ' attack on ' + o.target)) o.supplyAt = Game.time;
 }
 function stockShort(o, need) {
@@ -725,7 +987,8 @@ function run() {
         const inside = o.phase === 'assault' ? members(o.target).filter(c => role(c) === 'quad' && c.room && c.room.name === o.target && !c.spawning) : [];
         if (inside.length) {
             const pr = o.progress || (o.progress = { since: Game.time });
-            pr.inside = (pr.inside || 0) + 1;
+            // Spare squads don't count: the attack itself is paused (no-progress would end it on them).
+            if (inside.some(c => !(o.squads.find(q => q.id === c.memory.attackSquad) || {}).spare)) pr.inside = (pr.inside || 0) + 1;
             bodyIn(o, pr, inside);
             // How he defends (combat.defenseProfile): watched only while a quad is in his room.
             const room = Game.rooms[o.target];
@@ -734,6 +997,7 @@ function run() {
         }
         look(o);
         if (!order(o.target)) continue;
+        if (o.phase === 'assault') armSquads(o);
         supply(o);
         if (o.phase === 'assault' && noProgress(o)) { end(o, 'no progress (' + PROGRESS_WINDOW + ' ticks with squads in: no wall damage, none of his boosts spent)'); continue; }
         for (const q of o.squads) {
@@ -755,7 +1019,8 @@ function run() {
         // no boosted quad out. Members waiting at home are recalled (they unboost what they have).
         if (o.phase === 'assault') {
             const forming = o.squads.find(q => !q.done);
-            const short = forming ? empireShort(o, remainingNeed(o, forming)) : due(o) ? empireShort(o, boostNeed(o.body)) : null;
+            // (Of the first squad: short of a second one only, the order goes on with one.)
+            const short = forming ? empireShort(o, remainingNeed(o, forming)) : due(o, 1) ? empireShort(o, boostNeed(o.body)) : null;
             if (!short) delete o.dryAt;
             else if (o.dryAt === undefined) { o.dryAt = Game.time; o.dryOf = short; }
             const out = members(o.target).some(c => role(c) === 'quad' && c.memory.guardBoostDone && c.room && c.room.name !== o.home);
@@ -763,27 +1028,58 @@ function run() {
         }
     }
 }
-function report() {
+// attackQuads(): a line or two an order, then the orders that ended.
+const PARTS = [['tough', 'TOUGH'], ['work', 'WORK'], ['attack', 'ATTACK'], ['ranged', 'RANGED'], ['heal', 'HEAL'], ['move', 'MOVE']];
+function bodyText(b) { return PARTS.filter(([k]) => b[k] > 0).map(([k, name]) => b[k] + ' ' + name).join(' '); }
+function squadText(b) {
+    if (!b) return 'none yet';
+    return b.back ? '2x (' + bodyText(b) + ') + 2x (' + bodyText(b.back) + ')' : '4x (' + bodyText(b) + ')';
+}
+function short(n) { const a = Math.abs(n); return a >= 1e6 ? (n / 1e6).toFixed(1) + 'M' : a >= 1e3 ? Math.round(n / 1e3) + 'k' : String(Math.round(n)); }
+function summary() {
+    const s = state(), lines = [];
+    const list = Object.values(orders());
+    lines.push('Attack orders: ' + (list.length || 'none') + (list.length ? "  (attackQuads('" + list[0].target + "') for everything on one)" : ''));
+    for (const o of list) {
+        lines.push('  ' + o.home + ' -> ' + o.target + (o.intel && o.intel.owner ? ' (' + o.intel.owner + ')' : '') + ', ' + (Game.time - o.since) + ' ticks: ' +
+            (o.phase === 'camp' ? '' : o.raid ? 'raids, ' : 'assault, ') + o.status + '; lost ' + (o.lost || 0));
+        if (o.phase === 'camp') continue;
+        const pr = o.progress && progressWindow(o.progress);
+        lines.push('      body ' + squadText(o.body) + (pr ? '; walls ' + (pr.net > 0 ? 'down ' + short(pr.net) + ' a tick' : 'holding') + ', ' + short(o.progress.dealt || 0) + ' dealt' : ''));
+        for (const q of o.squads) {
+            const out = squadMembers(q.id), lives = out.map(c => c.ticksToLive).filter(n => n > 0);
+            lines.push('      ' + q.id + ': ' + (q.done ? q.phase || 'ready' : 'forming ' + q.spawned + '/4') + (q.spare ? ' (spare)' : '') + ', ' + out.length + ' alive' +
+                (lives.length ? ', ' + Math.min(...lives) + ' ticks left' : '') + (q.wall ? ', on ' + q.wall : ''));
+        }
+    }
+    if (s.done.length) lines.push('Ended:');
+    for (const d of s.done.slice(0, SUMMARY_DONE)) lines.push('  ' + d.home + ' -> ' + d.target + ', ' + (Game.time - d.at) + ' ticks ago after ' + (d.at - d.since) + ': ' + d.result + '; lost ' + d.lost);
+    if (s.done.length > SUMMARY_DONE) lines.push('  ... and ' + (s.done.length - SUMMARY_DONE) + ' before');
+    return lines.join('\n');
+}
+const SUMMARY_DONE = 8;
+// attackQuads(target): everything on one order (or all).
+function report(target) {
     const s = state();
     return {
-        orders: Object.values(orders()).map(o => ({
+        orders: Object.values(orders()).filter(o => !target || o.target === target).map(o => ({
             target: o.target, home: o.home, phase: o.phase, status: o.status, since: o.since, lost: o.lost || 0, progress: progressReport(o),
             defense: o.intel.owner ? require('combat.defenseProfile').classify(o.intel.owner) : undefined,
-            observer: o.observer, safeModeLeft: safeModeLeft(o), intel: o.intel, body: o.body, lead: lead(o), travel: o.travel,
+            raid: o.raid, guardsUntil: o.raid ? guardsUntil(o) : undefined, resist: o.resist, beaten: o.beaten || 0, observer: o.observer, safeModeLeft: safeModeLeft(o), intel: o.intel, body: o.body, lead: lead(o), travel: o.travel,
             plan: o.phase === 'assault' && o.plan && !o.plan.none ? { side: o.plan.side, staging: o.plan.staging, goal: o.plan.goal, size: o.plan.size,
                 ticks: o.plan.ticks, barriers: o.plan.barriers.map(b => b[0] + ',' + b[1] + (b[2] ? ' hop' : '')),
                 fallback: o.plan.fallback ? { side: o.plan.fallback.side, staging: o.plan.fallback.staging, barriers: o.plan.fallback.barriers.map(b => b[0] + ',' + b[1] + (b[2] ? ' hop' : '')) } : null } : o.plan,
-            squads: o.squads.map(q => ({ id: q.id, phase: q.phase, route: q.route ? 'fallback ' + q.route : 'ideal', spawned: q.spawned, done: !!q.done, lost: q.lost || 0,
+            squads: o.squads.map(q => ({ id: q.id, phase: q.phase, spare: !!q.spare, route: q.route ? 'fallback ' + q.route : 'ideal', spawned: q.spawned, done: !!q.done, lost: q.lost || 0,
                 members: squadMembers(q.id).map(c => ({ name: c.name, room: c.room && c.room.name, hits: c.hits, ttl: c.ticksToLive })) })),
             camp: o.camp && Object.assign({}, o.camp, { secure: secure(o), looters: looters(o).length, lootersWanted: lootersWanted(o),
                 campers: campers(o).map(c => ({ name: c.name, room: c.room && c.room.name, hits: c.hits, ttl: c.ticksToLive })),
                 declaimers: declaimers(o).map(c => ({ name: c.name, room: c.room && c.room.name, ttl: c.ticksToLive })) }),
         })),
-        done: s.done,
-        profiles: require('combat.defenseProfile').report(),
+        done: s.done.filter(d => !target || d.target === target),
+        scavengers: Memory.scavengers,
     };
 }
 
-module.exports = { state, orders, order, command, stop, end, run, spawningFrom, homes, remainingNeed, look, makePlan, shift, closeSide, spawnOrder, spawned, boostNeeds,
+module.exports = { summary, armSquads, watchScavengers, raiding, raidDue, startRaids, watchGuards, guardsUntil, abreast, outdated, watchDefense, resisted, watchResistance, giveWay, outmatched, quietFor, state, orders, order, command, stop, end, run, spawningFrom, homes, remainingNeed, look, makePlan, shift, closeSide, spawnOrder, spawned, boostNeeds,
     observeRequest, squadMembers, members, campers, declaimers, looters, looterDue, lootersWanted, looterBody, travelTicks, lead, due, waveOf, liftAvoid, defended, secure, camperDue, declaimerDue, assaultDeclaim, controllerOpen, declaimerRequest, squadRequest, pushedOut, attacked,
     safeModeLeft, report, countLosses, empireShort, supply, SUPPLY_EVERY, startCamp, watchProgress, progressWindow, progressReport, noProgress, bodyIn, BODY_WAIT, PROGRESS_WINDOW, PROGRESS_EVERY };

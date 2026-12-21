@@ -157,7 +157,8 @@ function rehome(s, structures, lane, kept) {
     }
     const taken = new Set(kept);
     for (const t of lane) taken.add(t);
-    const usable = t => X(t) >= 2 && X(t) <= 47 && Y(t) >= 2 && Y(t) <= 47 && !s.walls[t] && !taken.has(t) && !s.nearFixed.has(t);
+    const usable = t => X(t) >= 2 && X(t) <= 47 && Y(t) >= 2 && Y(t) <= 47 && !s.walls[t] && !taken.has(t) && !s.nearFixed.has(t) &&
+        !(s.keepOff && s.keepOff.has(t));
     // Towers and spawns first, nearest: each can push an extension further out, and the extensions go last.
     const order = d => (d.kind === 'extension' ? 2 : d.kind === 'tower' ? 0 : 1);
     while (queue.length) {
@@ -199,8 +200,15 @@ function rehome(s, structures, lane, kept) {
 
 /**
  * s = { walls, structures: {kind: [tile]}, roads: [tile], paths: [tile], flags: {name: tile},
- *       sources: [tile], mineral, controller }
+ *       sources: [tile], mineral, controller,
+ *       outside: Uint8Array[2500] (optional: 1 = outside the rampart ring), ring: [tile] (optional) }
  * Returns { structures, roads, paths, lane, moved: [[kind, from, to]], before, after } or null.
+ *
+ * Walks stay inside the ring (outside counts as terrain wall): a way round outside the walls is no way in.
+ * shardX E27N39 (2026-12-10): its storage miner's corner (a spawn and 3 extensions) touched the base only
+ * through the planned spawn at 5,29, and creeps filled them by walking out past the ring and back in.
+ * Measured over the whole room it was a short detour, so it was never given a lane. Nothing new is placed
+ * on a ring tile either.
  */
 function corePass(s0) {
     if (!s0.structures.storage || !s0.structures.storage.length || !(s0.structures.spawn || []).length) return null;
@@ -208,7 +216,12 @@ function corePass(s0) {
     const nearFixed = new Set();
     for (const t of (s0.sources || []).concat(s0.mineral === undefined ? [] : [s0.mineral])) for (const n of neighbors(t)) nearFixed.add(n);
     if (s0.controller !== undefined) for (let t = 0; t < 2500; t++) if (cheb(t, s0.controller) <= 2) nearFixed.add(t);
-    const s = Object.assign({}, s0, { fixed, nearFixed });
+    let walls = s0.walls;
+    if (s0.outside) {
+        walls = new Uint8Array(2500);
+        for (let t = 0; t < 2500; t++) walls[t] = s0.walls[t] || s0.outside[t] ? 1 : 0;
+    }
+    const s = Object.assign({}, s0, { walls, fixed, nearFixed, keepOff: new Set(s0.ring || []) });
     let structures = s.structures;
     const solid0 = solidOf(s, structures);
     s.origins = neighbors(structures.storage[0]).filter(t => !s.walls[t] && !solid0.has(t));
@@ -233,9 +246,13 @@ function corePass(s0) {
             const result = rehome(s, structures, tiles, kept);
             if (!result) continue;
             const after = measure(s, result.structures);
-            if (after.mean > now.mean * WORTH) continue;
-            // Fewest towers off the core among those nearly as good.
-            const score = after.mean + result.moved.filter(e => e[0] === 'tower').length;
+            // Reaching what was cut off is worth it whatever the mean does: a cut target only counts its
+            // terrain distance there, so a small corner cut off barely moves the mean (E27N39: 1.65 -> 1.5).
+            const joins = now.cut && !after.cut;
+            if (!joins && after.mean > now.mean * WORTH) continue;
+            if (now.cut && after.cut && pick && !pick.after.cut) continue;
+            // Fewest towers off the core among those nearly as good; one that leaves nothing cut off first.
+            const score = after.mean + result.moved.filter(e => e[0] === 'tower').length + (after.cut ? 1000 : 0);
             if (!pick || score < pick.score) pick = { tiles, result, after, score };
         }
         if (!pick) break;

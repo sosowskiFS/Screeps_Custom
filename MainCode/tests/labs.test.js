@@ -54,7 +54,8 @@ test('intermediates on hand move production up the chain; met targets free the l
 });
 
 test('a room keeps finishing a loaded batch after the empire runs out, and overrides pin a reaction', () => {
-    const { g, labs, objects } = world({ A: { [R('HYDROGEN')]: 5000, [R('OXYGEN')]: 5000 }, B: {} });
+    // B's ZO is what makes OH worth making (partnerCap): ZHO2 = ZO + OH.
+    const { g, labs, objects } = world({ A: { [R('HYDROGEN')]: 5000, [R('OXYGEN')]: 5000 }, B: { [R('ZYNTHIUM_OXIDE')]: 5000 } });
     assert.equal(plain(labs.plan()).A.p, R('HYDROXIDE'));
     // Terminal emptied into the labs: no longer a candidate, but the labs still hold a batch.
     g.Game.rooms.A.terminal.store[R('HYDROGEN')] = 0;
@@ -184,7 +185,7 @@ test('inputs only count from storages and terminals, and a job whose inputs neve
 
 
 test('a reaction runs its minimum time before demand can take the room away', () => {
-    const { g, labs } = world({ A: { [R('HYDROGEN')]: 10000, [R('OXYGEN')]: 10000 }, B: {} });
+    const { g, labs } = world({ A: { [R('HYDROGEN')]: 10000, [R('OXYGEN')]: 10000 }, B: { [R('ZYNTHIUM_OXIDE')]: 10000 } });
     assert.equal(plain(labs.plan()).A.p, R('HYDROXIDE'));
     // Every target met at once: nothing is short any more.
     for (const res of Object.keys(labs.TARGET_PER_ROOM)) g.Game.rooms.B.terminal.store[res] = labs.TARGET_PER_ROOM[res] * 2 * 4;
@@ -296,6 +297,10 @@ test('the dismantle boost joins the scarcest-first quad boosts while an attack o
     stock[DI] = 18 * 30 * 4 * 2;
     assert.equal(plain(labs.quadSupply(stock, goal))[DI], 2);
     assert.equal(labs.lineOf(R('ZYNTHIUM_ACID')), DI, 'its line');
+    // With ATTACK in WORK's place (combat.siege.arm): the attack boost instead.
+    const AT = R('CATALYZED_UTRIUM_ACID');
+    g.Memory.attackQuads.orders.E17N43.body = { tough: 10, ranged: 1, work: 0, attack: 18, move: 10, heal: 11 };
+    assert.deepEqual([plain(labs.quadSupply(stock, goal))[DI], plain(labs.quadSupply(stock, goal))[AT]], [undefined, 0]);
 });
 
 test('mineral queue: a head with no terminal is dropped, so the rooms behind it get served', () => {
@@ -314,4 +319,33 @@ test('mineral queue: a head with no terminal is dropped, so the rooms behind it 
     for (let i = 0; i < 2; i++) h.load('market.FindBuyers').run(Object.assign(A, { controller: { my: true, level: 8 } }), terminal, []);
     assert.ok(!g.Memory.mineralNeed[XK].includes('LOW'), 'dropped: ' + JSON.stringify(plain(g.Memory.mineralNeed[XK])));
     assert.ok(sent.some(s => s[0] === XK && s[2] === 'B'), JSON.stringify(sent));
+});
+
+// shardX (2026-12-09): E28N31 and E23N31 made OH for days, 222k in stock, because the whole recipe tree
+// asked for ~248k of it while the acids' and alkalides' other inputs (the Z, G and L oxides and hydrides)
+// were far short. Demand for one input is now capped at what its compound partner can supply.
+test('OH is made only as far as the other inputs of the acids and alkalides can match it', () => {
+    let w = world({ A: { [R('HYDROGEN')]: 20000, [R('OXYGEN')]: 20000 }, B: {} });
+    assert.equal(plain(w.labs.plan()).A, undefined, 'nothing to pair OH with: no OH');
+    w = world({ A: { [R('HYDROGEN')]: 20000, [R('OXYGEN')]: 20000 }, B: { [R('ZYNTHIUM')]: 3000 } });
+    const jobs = plain(w.labs.plan());
+    assert.ok(Object.values(jobs).some(j => j.p === R('HYDROXIDE')), 'Z on hand (ZO, then ZHO2): OH is wanted again');
+    // Plenty of OH already for the ZO there is: no more OH, the room makes ZO instead.
+    w = world({ A: { [R('HYDROGEN')]: 20000, [R('OXYGEN')]: 20000, [R('HYDROXIDE')]: 50000 }, B: { [R('ZYNTHIUM')]: 3000 } });
+    const list = w.labs.candidates(w.labs.empireStock(), w.labs.targets(2), false).list.map(c => c.p);
+    assert.ok(!list.includes(R('HYDROXIDE')), 'OH stock covers what Z can match');
+    assert.ok(list.includes(R('ZYNTHIUM_OXIDE')));
+});
+
+test('partnerCap: a compound partner caps the other input; a base mineral partner (bought) caps nothing', () => {
+    const { labs } = world({ A: {} });
+    const can = labs.makeable({ [R('ZYNTHIUM')]: 3000, [R('OXYGEN')]: 10000, [R('HYDROGEN')]: 10000 });
+    assert.equal(can(R('ZYNTHIUM_OXIDE')), 3000, 'Z limits ZO');
+    const zho2 = labs.recipeOf(R('ZYNTHIUM_ALKALIDE'));
+    const caps = labs.partnerCap(R('ZYNTHIUM_ALKALIDE'), 20000, can);
+    assert.equal(caps[zho2.indexOf(R('HYDROXIDE'))], 3000, 'OH: only as much as ZO can match');
+    assert.equal(caps[zho2.indexOf(R('ZYNTHIUM_OXIDE'))], 10000, 'ZO: as much OH as H and O make');
+    const zo = labs.recipeOf(R('ZYNTHIUM_OXIDE'));
+    assert.deepEqual([...labs.partnerCap(R('ZYNTHIUM_OXIDE'), 20000, can)], [20000, 20000], 'Z + O: both can be bought');
+    assert.equal(zo.length, 2);
 });

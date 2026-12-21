@@ -378,3 +378,38 @@ test('a helper near the end of its life does not count: its replacement is order
     g.Game.creeps.h6 = Object.assign(helper(undefined), { spawning: true });
     assert.equal(expansion.helpersOnStation(s, 'E10N10'), 6, 'its replacement spawning: counted');
 });
+
+test('unseen rooms holding back candidates are scanned first, in walking order, never highways (shardSeason E22S24)', () => {
+    const { g, expansion } = setup();
+    // E14N10 is held back by its unseen neighbour E15N11 only; E16N9 lies further out, unseen too.
+    delete g.Memory.expandIntel.E15N11;
+    delete g.Memory.expandIntel.E16N9;
+    const blocking = expansion.blockers();
+    assert.deepEqual([...blocking.keys()], ['E15N11']);
+    const queue = expansion.scanQueue('E10N10');
+    assert.equal(queue[0], 'E15N11', 'the blocker first, though others are nearer');
+    assert.ok(!queue.some(r => /^E10|N10$/.test(r)), 'highways are known by name: never scanned');
+    // A walk: each next room the nearest left.
+    assert.deepEqual(plain(expansion.walkOrder('E10N10', ['E16N10', 'E11N10', 'E15N10', 'E12N10'])), ['E11N10', 'E12N10', 'E15N10', 'E16N10']);
+});
+
+test('a free GCL slot held up only by unseen rooms: several scouts at once, each with its own rooms', () => {
+    const { g, expansion } = setup();
+    g.Memory.expansion = { scan: g.Game.time + 1000 };
+    g.Game.time = 100020;
+    g.Memory.expansion.scan = g.Game.time + 1000;
+    for (const r of ['E15N11', 'E15N9', 'E13N11']) delete g.Memory.expandIntel[r];
+    const first = expansion.burstScoutTargets('E10N10');
+    assert.ok(first.length >= 1 && first.length <= expansion.BURST_ROOMS, JSON.stringify(first));
+    assert.deepEqual(plain(expansion.burstScoutTargets('E10N10')), [], 'one order per home per tick');
+    // Its rooms are taken once it is out: the next scout gets none of them.
+    g.Game.creeps.s1 = { memory: { priority: 'farScout', homeRoom: 'E10N10', expandScout: 1, targets: first } };
+    g.Game.time += 20;
+    g.Memory.expansion.scan = g.Game.time + 1000;
+    const second = expansion.burstScoutTargets('E10N10');
+    assert.ok(second.every(r => !first.includes(r)), JSON.stringify([first, second]));
+    // No free GCL slot: none.
+    g.Game.gcl.level = 1;
+    g.Game.time += 20;
+    assert.deepEqual(plain(expansion.burstScoutTargets('E10N10')), []);
+});

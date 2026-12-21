@@ -252,7 +252,7 @@ var creep_workV2 = {
                 } else {
                     // Energy: dropped piles, containers or the storage (findEnergy), like the workers.
                     let source = creep.memory.storageTarget && Game.getObjectById(creep.memory.storageTarget);
-                    if (!source || (source.resourceType ? source.amount < 50 : (source.store[RESOURCE_ENERGY] || 0) < 50)) {
+                    if (!stillGood(creep, source, 50)) {
                         source = findEnergy(creep, Math.min(creep.carryCapacity, 200));
                         creep.memory.storageTarget = source ? source.id : undefined;
                     }
@@ -342,7 +342,7 @@ var creep_workV2 = {
                     // Energy: dropped piles, containers or the storage (findEnergy).
                     creep.memory.structureTarget = undefined;
                     let source = creep.memory.storageTarget && Game.getObjectById(creep.memory.storageTarget);
-                    if (!source || (source.resourceType ? source.amount < 50 : (source.store[RESOURCE_ENERGY] || 0) < 50)) {
+                    if (!stillGood(creep, source, 50)) {
                         source = findEnergy(creep, Math.min(creep.carryCapacity, 200));
                         creep.memory.storageTarget = source ? source.id : undefined;
                     }
@@ -384,7 +384,7 @@ var creep_workV2 = {
                         creep.memory.structureTarget = undefined;
 
                         let thisTarget = Game.getObjectById(creep.memory.storageTarget);
-                        if (thisTarget && _.sum(thisTarget.store) > 100) {
+                        if (thisTarget && _.sum(thisTarget.store) > 100 && !boxedIn(creep.room, thisTarget.pos)) {
                             let withdrawResult = creep.withdraw(thisTarget, RESOURCE_ENERGY);
                             if (withdrawResult == ERR_NOT_IN_RANGE) {
                                 creep.travelTo(thisTarget);
@@ -722,6 +722,41 @@ function stockStorage(creep) {
     return true;
 }
 
+// Energy nobody can walk up to: every tile beside it a terrain wall or a structure creeps can't stand
+// on (then only a creep spawned onto its own tile gets there). shardX E27N39: a leftover container
+// on the Supply tile (6,27), with the storage, a spawn and towers all round it and the supplier
+// parked on it. It held 2,000 energy and was the closest store, so two builders walked at it for
+// good, back and forth in front of the storage, blocking everyone else. Per room per tick.
+const BLOCKING = () => new Set([STRUCTURE_SPAWN, STRUCTURE_EXTENSION, STRUCTURE_LINK, STRUCTURE_STORAGE, STRUCTURE_TOWER,
+    STRUCTURE_OBSERVER, STRUCTURE_POWER_SPAWN, STRUCTURE_LAB, STRUCTURE_TERMINAL, STRUCTURE_NUKER, STRUCTURE_FACTORY,
+    STRUCTURE_WALL, STRUCTURE_INVADER_CORE, STRUCTURE_POWER_BANK]);
+const blockedTiles = Object.create(null);
+function boxedIn(room, pos) {
+    if (!room || !pos) return false;
+    let c = blockedTiles[room.name];
+    if (!c || c.t !== Game.time) {
+        const types = BLOCKING(), tiles = new Set();
+        for (const s of runtimeCache.find(room, FIND_STRUCTURES)) {
+            if (types.has(s.structureType) || (s.structureType === STRUCTURE_RAMPART && !s.my && !s.isPublic)) tiles.add(s.pos.x * 50 + s.pos.y);
+        }
+        const terrain = room.getTerrain ? room.getTerrain() : (Game.map && Game.map.getRoomTerrain ? Game.map.getRoomTerrain(room.name) : null);
+        c = blockedTiles[room.name] = { t: Game.time, tiles, terrain };
+    }
+    for (let dx = -1; dx <= 1; dx++) for (let dy = -1; dy <= 1; dy++) {
+        const x = pos.x + dx, y = pos.y + dy;
+        if ((!dx && !dy) || x < 0 || y < 0 || x > 49 || y > 49) continue;
+        if (c.terrain && (c.terrain.get(x, y) & TERRAIN_MASK_WALL)) continue;
+        if (!c.tiles.has(x * 50 + y)) return false;
+    }
+    return true;
+}
+// A saved energy source still worth walking to: enough in it, and a tile beside it to stand on.
+function stillGood(creep, source, min) {
+    if (!source) return false;
+    if (source.resourceType ? source.amount < min : (source.store[RESOURCE_ENERGY] || 0) < min) return false;
+    return !boxedIn(creep.room, source.pos);
+}
+
 function findEnergy(creep, energyMin) {
     const room = creep.room;
     if (spawnFirst(creep)) return null;
@@ -729,11 +764,12 @@ function findEnergy(creep, energyMin) {
     const overflow = require('creep.logistics').overflowSource(creep);
     if (overflow) return overflow;
     const need = Math.min(energyMin, creep.store ? creep.store.getFreeCapacity(RESOURCE_ENERGY) : energyMin);
-    const piles = runtimeCache.find(room, FIND_DROPPED_RESOURCES).filter(r => r.resourceType === RESOURCE_ENERGY && r.amount >= Math.max(50, need));
+    const piles = runtimeCache.find(room, FIND_DROPPED_RESOURCES).filter(r => r.resourceType === RESOURCE_ENERGY && r.amount >= Math.max(50, need) &&
+        !boxedIn(room, r.pos));
     // Not the controller container: only the upgraders take from it (room.upgradeContainer).
     const upgradeStore = require('room.upgradeContainer').find(room);
     const stores = runtimeCache.find(room, FIND_STRUCTURES, { filter: { structureType: STRUCTURE_CONTAINER } })
-        .filter(s => s !== upgradeStore && (s.store[RESOURCE_ENERGY] || 0) >= energyMin);
+        .filter(s => s !== upgradeStore && (s.store[RESOURCE_ENERGY] || 0) >= energyMin && !boxedIn(room, s.pos));
     // The terminal first under attack or with the storage low (creep.logistics.homeEnergy).
     const home = require('creep.logistics').homeEnergy(room, energyMin);
     if (home) stores.push(home);
@@ -763,7 +799,7 @@ function findContainerWithEnergy(thisCreep, energyMin) {
     const upgradeStore = require('room.upgradeContainer').find(room);
     const candidates = runtimeCache.find(room, FIND_STRUCTURES, {
         filter: { structureType: STRUCTURE_CONTAINER }
-    }).filter(structure => structure !== upgradeStore && _.sum(structure.store) >= energyMin);
+    }).filter(structure => structure !== upgradeStore && _.sum(structure.store) >= energyMin && !boxedIn(room, structure.pos));
     const home = require('creep.logistics').homeEnergy(room, energyMin);
     if (home) candidates.push(home);
     const storageContainer = candidates.length ? thisCreep.pos.findClosestByRange(candidates) : undefined;

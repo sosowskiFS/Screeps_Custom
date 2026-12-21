@@ -117,6 +117,14 @@ test('RCL8 controller upkeep: a 1-WORK upgrader only when the timer runs low, ke
     assert.equal(out.minerMax, 2, 'normal mode keeps miners');
     assert.equal(maintenance.upkeepDone({ level: 8, ticksToDowngrade: 199500 }), true);
 
+    // A big budget no longer buys a full upgrader: timer high, none at all; its energy goes to repairers.
+    room.controller.ticksToDowngrade = 190000;
+    const rich = spawns.lowCpuStaffing(room, { upgraderMax: 3, upgraderConfig: ['big'], upSupplierMax: 1, minerMax: 2, repairMax: 4,
+        salvagerMax: 0, muleMax: 1, distributorMax: 1, surplusUpgrade: true });
+    assert.equal(rich.upgraderMax, 0, 'no surplus upgrader at RCL8');
+    assert.equal(rich.repairMax, 4, 'the repairers the budget paid for stay');
+    assert.equal(rich.controllerUpkeep, true);
+
     g.Memory.settings = { gclFocus: true };
     const focused = spawns.lowCpuStaffing(room, { upgraderMax: 1, upgraderConfig: ['big'], upSupplierMax: 1 });
     assert.deepEqual([focused.upgraderMax, focused.upgraderConfig[0]], [1, 'big'], 'gclFocus restores the full upgrader');

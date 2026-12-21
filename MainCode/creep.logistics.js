@@ -14,7 +14,7 @@ function withdrawEnergy(creep, source, opts = {}) {
 function transferEnergy(creep, target, opts = {}) {
     if (target && target.store && target.store.getFreeCapacity(RESOURCE_ENERGY) > 0 && creep.carry[RESOURCE_ENERGY] > 0) {
         if (creep.transfer(target, RESOURCE_ENERGY) == ERR_NOT_IN_RANGE) {
-            creep.travelTo(target, opts);
+            require('creep.linkSeat').toLink(creep, target, opts);
         }
         return true;
     }

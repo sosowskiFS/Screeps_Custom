@@ -654,6 +654,16 @@ function installMassBeside(proto) {
     proto.rangedAttack = wrapped;
 }
 if (typeof Creep !== 'undefined') installMassBeside(Creep.prototype);
+// Every rangedMassAttack, from any role: none with a whitelisted player's creep or structure within 3 (it would hit
+// them: the game has no allies). ERR_INVALID_TARGET then, and nothing done; the caller's shot is lost for the tick.
+function installMassGuard(proto) {
+    if (!proto || typeof proto.rangedMassAttack !== 'function' || proto.rangedMassAttack.allyGuard) return;
+    const mass = proto.rangedMassAttack;
+    const guarded = function () { return allyNear(this) ? ERR_INVALID_TARGET : mass.call(this); };
+    guarded.allyGuard = true;
+    proto.rangedMassAttack = guarded;
+}
+if (typeof Creep !== 'undefined') installMassGuard(Creep.prototype);
 
 function startRegroup(creep) {
     creep.memory.regroupUntil = Game.time + REGROUP_TICKS;
@@ -1243,5 +1253,5 @@ function seekRepair(creep) {
     return true;
 }
 
-module.exports = { installMassBeside, massBeside, allyNear, safeApproach, parkAtHome, workTiles, kiteRoom, workerDanger, unsafeFor, stepOut, moveStats, terrainCosts, threatsAround, escape,
+module.exports = { installMassGuard, installMassBeside, massBeside, allyNear, safeApproach, parkAtHome, workTiles, kiteRoom, workerDanger, unsafeFor, stepOut, moveStats, terrainCosts, threatsAround, escape,
     noteHop, hopWait, hopArrival, teammates, teamNear, teamVerdict, rally, worldRange, TEAM_RANGE, RALLY_MAX, BLIND_GAP, stepInward, roomsAhead, routeAhead, HOP_WAIT, HOP_BLIND, HOP_MAX, avoidReach, routeAround, guardRepairs, safeWorkTile, unsafeToEnter, armedThreats, markDanger, fight, act, flee, avoidDanger, regroup, startRegroup, incomingDamage, crippled, healerNear, stranded, repaired, seekRepair };

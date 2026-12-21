@@ -76,6 +76,36 @@ test('a worker goes only to working range (3) and is parked while it works there
     assert.equal(ranges[ranges.length - 1], 3, 'to the site only as far as range 3');
 });
 
+// shardX E27N39: a container on the Supply tile, the storage, a spawn and towers on every tile round it.
+// Two builders kept walking at it (the closest store) and jammed the way in front of the storage.
+test('an empty worker passes over energy nobody can stand beside, saved or new', () => {
+    const s0 = setup();
+    const g = s0.g;
+    const boxed = { id: 'boxed', structureType: g.STRUCTURE_CONTAINER, store: { energy: 2000 }, pos: { x: 11, y: 11 } };
+    const open = { id: 'open', structureType: g.STRUCTURE_CONTAINER, store: { energy: 2000 }, pos: { x: 15, y: 15 } };
+    const round = [];
+    for (let dx = -1; dx <= 1; dx++) for (let dy = -1; dy <= 1; dy++) {
+        if (dx || dy) round.push({ structureType: g.STRUCTURE_TOWER, pos: { x: 11 + dx, y: 11 + dy } });
+    }
+    for (const role of ['builder', 'upgrader']) {
+        let s = setup({ containers: [boxed, open].concat(round) });
+        s.creep.memory.priority = role;
+        s.run();
+        assert.ok(s.calls.includes('withdraw:open') && !s.calls.includes('withdraw:boxed'), role + ': ' + JSON.stringify(s.calls));
+        // Already set on it: it picks again.
+        s = setup({ containers: [boxed, open].concat(round) });
+        s.creep.memory.priority = role;
+        s.creep.memory.storageTarget = 'boxed';
+        s.g.Game.getObjectById = id => (id === 'boxed' ? boxed : null);
+        s.run();
+        assert.ok(s.calls.includes('withdraw:open') && !s.calls.includes('withdraw:boxed'), role + ' (saved): ' + JSON.stringify(s.calls));
+    }
+    // One tile beside it free: it is used again.
+    const s = setup({ containers: [boxed, open].concat(round.slice(1)) });
+    s.run();
+    assert.ok(s.calls.includes('withdraw:boxed'), JSON.stringify(s.calls));
+});
+
 // shardSeason W24N8: workers and the upgrader stood 2-3 tiles from the storage, empty, with 105k in
 // it. Working range (3) applied to every structure they walked to, the storage included.
 test('an empty worker or upgrader walks right up to the storage, not to working range', () => {

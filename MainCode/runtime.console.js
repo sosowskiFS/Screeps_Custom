@@ -235,7 +235,10 @@ global.tradeReport = () => { print(require('system.tabTrade').report()); return 
 global.tradeDemand = () => { print(require('system.tabTrade').demandReport()); return 'ok'; };
 global.tempGuard = (room, home, count, ticks) => require('system.tempGuards').command(room, home, count, ticks);
 global.guardSquads = () => { const result = require('system.guardSquads').report(); print(json(result)); return result; };
-global.attackQuads = () => { const result = require('system.attackQuads').report(); print(json(result)); return result; };
+// A few lines on the attack orders, now and before; attackQuads('E27N36'): everything on that one.
+global.attackQuads = target => { const attack = require('system.attackQuads'); return target ? json(attack.report(target)) : attack.summary(); };
+// Players our breach squads carry ATTACK against, not WORK (combat.scavenge): scavenger(), scavenger('Harabi', false).
+global.scavenger = (player, on) => require('combat.scavenge').command(player, on);
 // Attack orders (system.attackQuads): attack('E19N44', 'E17N43'), attackStop('E17N43').
 global.attack = (home, target, opts) => require('system.attackQuads').command(home, target, opts);
 global.attackStop = target => require('system.attackQuads').stop(target);

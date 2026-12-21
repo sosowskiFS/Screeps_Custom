@@ -29,8 +29,9 @@ const DRAW_TICKS = 10000;               // stored energy above the reserve is sp
 const RECOVER_TICKS = 3000;             // and stored energy below it is rebuilt over this long
 const REPAIR_MAX = 3;
 const REPAIR_MAX_RCL8 = 2;              // shard2 is short of CPU: a surplus never raises more than this
-const REPAIR_MAX_SURPLUS = 3;           // ...unless the shard has CPU to spare (cpuSpare): shard1 E19N59 overflowed
-const RCL8_UPGRADE = 15;                // energy a tick an RCL8 controller takes at most (one 15-WORK upgrader)
+// ...unless the shard has CPU to spare (cpuSpare): shard1 E19N59 overflowed. 4, not 3: RCL8 no longer
+// burns a surplus in a 15-WORK upgrader (GCL is no goal), and one 16-WORK repairer spends what it did.
+const REPAIR_MAX_SURPLUS = 4;
 const CPU_SPARE = 0.8;                  // shard CPU average under this share of the limit, nothing shed
 const LOSS_SHARE = 0.2;                 // more than this share of income unaccounted: a hauler short
 const DUTY = 0.8;                       // share of its life a working creep spends working
@@ -234,15 +235,10 @@ function staffing(room, units, current = {}) {
         out.upgraderModules = Math.min(4, Math.floor(left / cost(units.upgrade)));
         left -= out.upgraderModules * cost(units.upgrade);
     }
-    // RCL8 with energy to spare: one upgrader burning the controller's 15 a tick (GCL), first.
-    // Only while the shard has CPU to spare (shard2 sheds work: no new creeps there).
-    if (level >= 8 && units.rcl8Upgrade && cpuSpare() && left >= cost(RCL8_UPGRADE)) {
-        out.rcl8Upgrader = true;
-        left -= cost(RCL8_UPGRADE);
-    }
     // Repairers: what is left, up to REPAIR_MAX, unless the spawner says ramparts are capped
-    // (units.repairCapped: 25M/50M flags, 290M). At RCL8 the whole budget (upgrading is upkeep), at
-    // most REPAIR_MAX_RCL8 there.
+    // (units.repairCapped: 25M/50M flags, 290M). At RCL8 the whole budget: no upgrader is paid for
+    // there (only the small upkeep one while the downgrade timer runs low), so a surplus goes into
+    // walls; at most REPAIR_MAX_RCL8, or REPAIR_MAX_SURPLUS with CPU to spare.
     // Fewer, bigger (units.repairSizes, the WORK counts the room can build, largest first): a creep costs
     // one intent a tick whatever its size, so the largest body the budget pays for at least one of
     // (out.repairWork, what the spawner builds), then as many of it as fit. Small bodies only when
@@ -324,4 +320,4 @@ function report() {
     return Object.keys(state()).filter(n => n !== '_cpu').length + ' rooms';
 }
 
-module.exports = { ringAffordable, lean, LEAN_SHARE, cpuSpare, RCL8_UPGRADE, REPAIR_MAX_SURPLUS, losses, RECOVER_TICKS, sample, budget, staffing, report, noteSpawn, install, count, AMOUNT, SAMPLE_EVERY, MIN_SAMPLES, DUTY, RESERVE, DRAW_TICKS };
+module.exports = { ringAffordable, lean, LEAN_SHARE, cpuSpare, REPAIR_MAX_SURPLUS, losses, RECOVER_TICKS, sample, budget, staffing, report, noteSpawn, install, count, AMOUNT, SAMPLE_EVERY, MIN_SAMPLES, DUTY, RESERVE, DRAW_TICKS };

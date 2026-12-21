@@ -1,5 +1,6 @@
 // Tick orchestration only. Subsystems own policy; runtime modules own shared data.
 require('traveler');
+require('combat.tactics');   // installs its creep wrappers (mass attack beside a target; never with an ally in reach)
 const memory = require('runtime.memory');
 const spawnState = require('spawn.state');
 const flags = require('system.flags');

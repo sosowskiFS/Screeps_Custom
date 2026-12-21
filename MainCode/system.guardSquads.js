@@ -10,7 +10,9 @@ const BOOSTS_BY_PART = () => ({ [TOUGH]: RESOURCE_CATALYZED_GHODIUM_ALKALIDE,
     [MOVE]: RESOURCE_CATALYZED_ZYNTHIUM_ALKALIDE, [RANGED_ATTACK]: RESOURCE_CATALYZED_KEANIUM_ALKALIDE,
     [HEAL]: RESOURCE_CATALYZED_LEMERGIUM_ALKALIDE,
     // Attack quads only (system.attackQuads: a dismantler body against a room that sends no real defenders).
-    [WORK]: RESOURCE_CATALYZED_ZYNTHIUM_ACID });
+    [WORK]: RESOURCE_CATALYZED_ZYNTHIUM_ACID,
+    // ...or ATTACK in its place (combat.siege.arm).
+    [ATTACK]: RESOURCE_CATALYZED_UTRIUM_ACID });
 function state() {
     return Memory.guardSquads || (Memory.guardSquads = { rooms: {}, targets: {}, serial: 0 });
 }

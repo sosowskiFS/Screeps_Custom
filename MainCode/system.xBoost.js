@@ -205,7 +205,8 @@ function gather(home, want, exclude = new Set(), label) {
     const donorList = donors(home, exclude);
     const used = new Set();
     let pending = false;
-    for (const res of BOOSTS()) {
+    // (And what else is wanted: an attack home's XUH2O, combat.siege.arm.)
+    for (const res of new Set([...BOOSTS(), ...Object.keys(want)])) {
         let short = (want[res] || 0) - available(home, res);
         if (short < MIN_SEND) continue;
         const list = donorList.map(d => ({ d, spare: donorSpare(d, res) })).filter(x => x.spare >= MIN_SEND).sort((a, b) => b.spare - a.spare);

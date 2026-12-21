@@ -18,6 +18,12 @@ function signClaim(creep, c) {
 function claimX(creep) {
     const shardX = require('system.shardX');
     const room = creep.room, c = room.controller;
+    if (c && c.my && creep.memory.claimedAt) {
+        // Its claim went through last tick: now the build flag, and its work is done.
+        c.pos.createFlag('InitAutoBuild', COLOR_GREEN, COLOR_WHITE);
+        creep.suicide();
+        return;
+    }
     if (!c || c.my) { creep.suicide(); return; }
     if (c.owner) {
         shardX.noteBlock(room.name, { ow: c.owner.username });
@@ -42,7 +48,21 @@ function claimX(creep) {
         creep.suicide();
         return;
     }
+    // OK only queues the claim: a suicide this tick comes first and the claim is dropped (claimed()).
+    creep.memory.claimedAt = Game.time;
+}
+
+// The claim queued last tick went through: the build flag, helpers, and the claimer's work is done. A claimer
+// used to suicide on the tick claimController answered OK; the suicide is carried out before the claim, so
+// the claim never happened while the flags went down and the expansion counted the room as claimed
+// (shardSeason E21S23, 2026-12-11: then marked lost and barred for 100,000 ticks).
+function claimed(creep, forExpansion) {
+    const c = creep.room.controller;
     c.pos.createFlag('InitAutoBuild', COLOR_GREEN, COLOR_WHITE);
+    if (forExpansion) expansion.claimed(creep.room.name);
+    else creep.room.controller.pos.createFlag(creep.memory.homeRoom + 'SendHelper', COLOR_BLUE, COLOR_WHITE);
+    if (Game.flags[creep.memory.homeRoom + 'ClaimThis']) Game.flags[creep.memory.homeRoom + 'ClaimThis'].remove();
+    Memory.claimSpawn = false;
     creep.suicide();
 }
 
@@ -104,7 +124,11 @@ var creep_claimer = {
             claimX(creep);
         } else {
             const forExpansion = Memory.expansion && Memory.expansion.t === creep.room.name;
-            if (forExpansion && creep.room.controller.owner != undefined && !creep.room.controller.my) {
+            if (creep.room.controller.my) {
+                // Ours: claimed last tick by this claimer (or another): flags and helpers, then done.
+                if (creep.memory.claimedAt) claimed(creep, forExpansion);
+                else creep.suicide();
+            } else if (forExpansion && creep.room.controller.owner != undefined && !creep.room.controller.my) {
                 // Someone else got there first: system.expansion abandons the target.
                 creep.suicide();
             } else if (creep.room.controller.owner != undefined) {
@@ -137,25 +161,8 @@ var creep_claimer = {
                         creep.suicide();
                     }
                 } else {
-                    // Room successfully claimed - place automation flags
-
-                    // 1. Place InitAutoBuild flag to automatically generate room structures
-                    creep.room.controller.pos.createFlag("InitAutoBuild", COLOR_GREEN, COLOR_WHITE);
-
-                    // 2. Helpers: automatic expansions get them from system.expansion; a manual
-                    //    claim places the SendHelper flag for its home room.
-                    if (forExpansion) {
-                        expansion.claimed(creep.room.name);
-                    } else if (!creep.memory.xTarget) {   // shardX targets: helpers come from shard2 (system.shardX)
-                        creep.room.controller.pos.createFlag(creep.memory.homeRoom + "SendHelper", COLOR_BLUE, COLOR_WHITE);
-                    }
-
-                    // Clean up original claim flag
-                    if (Game.flags[creep.memory.homeRoom + "ClaimThis"]) {
-                        Game.flags[creep.memory.homeRoom + "ClaimThis"].remove();
-                    }
-                    Memory.claimSpawn = false;
-                    creep.suicide();
+                    // Queued: the flags and helpers once it has gone through (next tick, claimed()).
+                    creep.memory.claimedAt = Game.time;
                 }
             }
         }
@@ -163,6 +170,7 @@ var creep_claimer = {
 };
 
 creep_claimer.claimX = claimX;
+creep_claimer.claimed = claimed;
 creep_claimer.signClaim = signClaim;
 creep_claimer.CLAIM_SIGN = CLAIM_SIGN;
 module.exports = creep_claimer;

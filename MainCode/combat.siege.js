@@ -23,6 +23,7 @@ const T3 = { heal: 4, ranged: 4, tough: 0.3, move: 4 };
 const HEAL_PER_PART = 12 * T3.heal;          // 48 a tick beside it
 const RANGED_PER_PART = 10 * T3.ranged;      // 40 a tick
 const DISMANTLE_PER_PART = 50 * 4;           // XZH2O: 200 a tick, beside it
+const ATTACK_PER_PART = 30 * 4;              // XUH2O: 120 a tick, beside it (instead of WORK: arm)
 const DISMANTLERS = 2;                       // members beside a wall: the front pair (heals stop their dismantling)
 const TOUGH_SOAK = 100 / T3.tough;           // raw damage one T3 TOUGH part takes before it is gone
 const MOVE_PARTS = 10;                       // boosted MOVE carries 4 parts each at full speed on plains
@@ -179,14 +180,25 @@ function defenderDamage(v) {
 // Damage planned on a member at tile k: the towers, and up to DEFENDER_CAP defenders on the posts within 3.
 // v.defense (combat.defenseProfile.planFor, set by system.attackQuads.makePlan): what he has been seen to send
 // instead (cap, plain, boosted, boostShare), never less than the defenders in sight now.
+// Posts beside each tile (where his melee ones reach from).
+function adjacentPosts(v) {
+    if (v._posts1) return v._posts1;
+    const out = new Uint8Array(2500);
+    for (const k of v.posts) for (const n of neighbours(k).concat(k)) out[n]++;
+    return (v._posts1 = out);
+}
 function planDamage(v, k) {
     const seen = defenderDamage(v), dp = v.defense;
     if (dp) {
         const here = v.hostiles.length;
-        const posts = Math.min(postMap(v)[k], Math.max(dp.cap, here ? Math.min(DEFENDER_CAP, here) : 0));
+        // dp.meleeShare of them melee only (dp.melee a tick): on the posts beside the tile, not within 3.
+        const cap = Math.max(dp.cap, here ? Math.min(DEFENDER_CAP, here) : 0);
+        const meleeCap = dp.meleeShare ? Math.round(cap * dp.meleeShare) : 0;
+        const posts = Math.min(postMap(v)[k], cap - meleeCap);
         const plain = Math.max(dp.plain, here ? seen.plain : 0), strong = Math.max(dp.boosted, v.hostiles.some(h => h.boosted) ? seen.boosted : 0);
         const boosted = strong > 0 ? Math.ceil(posts * dp.boostShare) : 0;
-        return towerMap(v)[k] + boosted * strong + (posts - boosted) * plain;
+        const melee = meleeCap ? Math.min(adjacentPosts(v)[k], meleeCap) * (dp.melee || 0) : 0;
+        return towerMap(v)[k] + boosted * strong + (posts - boosted) * plain + melee;
     }
     const posts = Math.min(postMap(v)[k], DEFENDER_CAP);
     const boosted = v.boostStock >= BOOST_STOCK || v.hostiles.some(h => h.boosted) ? Math.ceil(posts * BOOST_SHARE) : 0;
@@ -208,11 +220,17 @@ function nowMap(v) {
 // within its reach by then (two steps: ranged within 5, melee within 3), at its live strength (boosts counted).
 // Spots are picked and walked to by this, so defenders two steps off are allowed for before they arrive.
 const LIVE_STEPS = 2;
+// One of his on his ramparts or behind them moves only there (his ramparts, the ground inside): a defender stepping out
+// into the open is one the squad shoots (combat.skirmish, threatened's 'open'). Counted as free to step anywhere, his
+// boosted defender on E25N31's south-west ramparts made every spot by the unmanned north ones look unsafe, and the
+// squads stood off them or walked up and back again (2026-12-17).
 function liveMap(v) {
     if (v._live) return v._live;
     const out = Float32Array.from(towerMap(v));
     const reach = 3 + LIVE_STEPS;
     for (const h of v.hostiles) {
+        const held = heldReach(v, h);
+        if (held) { for (let k = 0; k < 2500; k++) if (held.ranged[k]) out[k] += (h.ranged || 0) + (held.melee[k] ? h.melee || 0 : 0); continue; }
         for (let x = Math.max(0, h.x - reach); x <= Math.min(49, h.x + reach); x++) for (let y = Math.max(0, h.y - reach); y <= Math.min(49, h.y + reach); y++) {
             const r = range(h.x, h.y, x, y);
             out[KEY(x, y)] += (h.ranged || 0) + (r <= 1 + LIVE_STEPS ? h.melee || 0 : 0);
@@ -220,43 +238,97 @@ function liveMap(v) {
     }
     return (v._live = out);
 }
+// One of his on his ramparts or behind them: where it can fire on (ranged: within 3) and strike (melee: beside) once it
+// has taken LIVE_STEPS steps over his ramparts and the ground inside. null: it is in the open (free to step anywhere).
+function behind(v, h) {
+    const open = v._outside || (v._outside = outside(v));
+    return !open[KEY(h.x, h.y)];
+}
+function heldReach(v, h) {
+    if (!behind(v, h)) return null;
+    const cache = v._held || (v._held = new Map()), id = KEY(h.x, h.y);
+    if (cache.has(id)) return cache.get(id);
+    const open = v._outside;
+    const walk = t => !open[t] && !wall(v, t) && !v.fixed.has(t) && (v.ramparted.has(t) || (!v.barriers.has(t) && !v.blocking.has(t)));
+    let at = [id];
+    const seen = new Set(at);
+    for (let n = 0; n < LIVE_STEPS; n++) {
+        const next = [];
+        for (const k of at) for (const m of neighbours(k)) if (!seen.has(m) && walk(m)) { seen.add(m); next.push(m); }
+        at = next;
+    }
+    const ranged = new Uint8Array(2500), melee = new Uint8Array(2500);
+    for (const k of seen) {
+        const [x0, y0] = XY(k);
+        for (let x = Math.max(0, x0 - 3); x <= Math.min(49, x0 + 3); x++) for (let y = Math.max(0, y0 - 3); y <= Math.min(49, y0 + 3); y++) {
+            ranged[KEY(x, y)] = 1;
+            if (Math.abs(x - x0) <= 1 && Math.abs(y - y0) <= 1) melee[KEY(x, y)] = 1;
+        }
+    }
+    const r = { ranged, melee };
+    cache.set(id, r);
+    return r;
+}
 
 // ---------------------------------------------------------------- bodies
 // Raw damage a tick one member can take, focused, and be healed back in full: all four members' T3
 // healing on it, boosted TOUGH soaking 70% until it is used up (defense.staffing.effectiveDamage's layer).
 // A dismantler (b.work) is held by its back pair alone: a member dismantling can't heal that tick.
 // A split squad (b.back, dismantler): the front pair's body is b, the back pair's b.back; the healing is the
-// back pair's, and of it what a member is sure to get: half (creep.attackQuad.threatened: the pre-heals go to
-// the two most exposed members), as the flat dismantler's two-member healing was half of four members'. The
-// squad holds what its weaker body holds.
+// back pair's, and the squad holds what its weaker body comes back from when a volley finds it uncovered (rebounds).
 function holds(tough, heal) {
     const soak = tough * TOUGH_SOAK;
     if (heal <= soak * T3.tough) return heal / T3.tough;
     return soak + heal - tough * 100;
 }
-function tolerance(b, members = b.work ? 4 - DISMANTLERS : 4) {
+// What a member can take every tick when the first volley finds it with no heal on it: that volley strips its
+// front TOUGH, and the next one, landing on what is left of it, must be healed back by `heal` (all the squad's
+// healing, on it from then on). Over this, one volley the pre-heals guessed wrong is a death: each one after it
+// lands in full, past the healing. A split squad has two healers for four members, so two are always uncovered,
+// and he picks: shardX E7N12 (2026-12-15, 9301155-9301178), Kalgen's six towers (2,970 raw) probed the two
+// dismantlers, then all fired on the healer nobody was healing (-891); the next volley was 2,700 against 1,920
+// healing, and the squad died one by one.
+//   first volley: r x R of the S hits of TOUGH; second: what is left of it (S - rR) soaks (S - rR)/r, the rest
+//   lands in full: R(2 - r) - S(1 - r)/r, at most `heal`.
+function rebounds(tough, heal) {
+    const r = T3.tough, hits = tough * 100;
+    if (heal <= hits / 2) return heal / r;                       // the second volley still all on TOUGH
+    if (heal <= hits / r) return (heal + hits * (1 - r) / r) / (2 - r);
+    return heal;
+}
+function tolerance(b, members = b.work || b.attack ? 4 - DISMANTLERS : 4) {
     if (b.back) {
-        const heal = (DISMANTLERS * (b.heal || 0) + (4 - DISMANTLERS) * b.back.heal) * HEAL_PER_PART / 2;
-        return Math.min(holds(b.tough, heal), holds(b.back.tough, heal));
+        const all = (DISMANTLERS * (b.heal || 0) + (4 - DISMANTLERS) * b.back.heal) * HEAL_PER_PART;
+        return rebounds(Math.min(b.tough, b.back.tough), all);
     }
     return holds(b.tough, members * b.heal * HEAL_PER_PART);
 }
 // The body of the member in spawn slot `slot` (0-3): a split squad's first DISMANTLERS are its front pair.
 function memberBody(b, slot) { return b.back && slot >= DISMANTLERS ? b.back : b; }
-// The squad's parts, all four members together: { tough, ranged, move, heal, work }.
+// The squad's parts, all four members together: { tough, ranged, move, heal, work, attack }.
 function squadParts(b) {
-    const out = { tough: 0, ranged: 0, move: 0, heal: 0, work: 0 };
+    const out = { tough: 0, ranged: 0, move: 0, heal: 0, work: 0, attack: 0 };
     for (let i = 0; i < 4; i++) { const m = memberBody(b, i); for (const t in out) out[t] += m[t] || 0; }
     return out;
 }
-function memberCost(b) { return b.tough * 10 + b.ranged * 150 + b.move * 50 + b.heal * 250 + (b.work || 0) * 100; }
+function memberCost(b) { return b.tough * 10 + b.ranged * 150 + b.move * 50 + b.heal * 250 + (b.work || 0) * 100 + (b.attack || 0) * 80; }
 // One member's energy: a split squad's dearer body (each must fit the spawn).
 function bodyCost(b) { return b.back ? Math.max(memberCost(b), memberCost(b.back)) : memberCost(b); }
 // A tick on a wall: every member's ranged fire, and the front pair's dismantling beside it.
 function damageOf(b, members = 4) {
     const front = Math.min(members, DISMANTLERS);
-    if (b.back) return (front * b.ranged + (members - front) * b.back.ranged) * RANGED_PER_PART + front * (b.work || 0) * DISMANTLE_PER_PART;
-    return members * b.ranged * RANGED_PER_PART + front * (b.work || 0) * DISMANTLE_PER_PART;
+    const beside = front * ((b.work || 0) * DISMANTLE_PER_PART + (b.attack || 0) * ATTACK_PER_PART);
+    if (b.back) return (front * b.ranged + (members - front) * b.back.ranged) * RANGED_PER_PART + beside;
+    return members * b.ranged * RANGED_PER_PART + beside;
+}
+// The same dismantler body with ATTACK for its WORK (melee), or WORK again: part for part, nothing else changed. For a
+// player whose creeps live off what dismantling drops (combat.scavenge). Any other body as it is.
+function arm(b, melee) {
+    if (!b || b.kind !== 'dismantle' || !!b.attack === !!melee) return b;
+    const out = Object.assign({}, b, { work: melee ? 0 : b.attack, attack: melee ? b.work : 0 });
+    if (!melee) delete out.attack;
+    out.damage = damageOf(out);
+    return out;
 }
 // The member body for a planned damage `need` (raw on one member a tick): the most RANGED_ATTACK whose
 // tolerance holds need x MARGIN, within the energy. With none that holds, the toughest (feasible false).
@@ -281,23 +353,26 @@ function composition(need, energy = 12900, kind) {
 }
 // Split: only the front pair stands beside the wall, so only it carries WORK (TOUGH, WORK, MOVE: it never
 // heals); the back pair is the healers, with as much RANGED_ATTACK as still holds (for what turns up, and
-// on the wall from range 2). The most on the wall a tick, then the most held.
+// on the wall from range 2). The most on the wall a tick, then the most held. Each holds a volley that found it
+// uncovered, too (rebounds): that takes TOUGH more than healing (up to SPLIT_TOUGH).
 // Both pairs carry the TOUGH that soaks a whole planned volley (soaked: its boosted TOUGH never broken
 // through in one tick), where that fits; healing alone (no TOUGH, 40 WORK on 35 HEAL) holds the numbers, but
 // every volley lands in full and the quad backed off from every spot by the wall (test engine, E17N43).
 const SPARE = BODY_PARTS - MOVE_PARTS;
+const SPLIT_TOUGH = 24;
+const REBOUND_MARGIN = 1.05;                 // over the planned damage: the rule is the worst case already
 function dismantler(need, energy) {
     return splitBody(need, energy, true) || splitBody(need, energy, false) || composition(need, energy);
 }
 function splitBody(need, energy, soaked) {
     const want = need * MARGIN;
     const toughFor = healing => {
-        for (let t = 0; t <= 16; t++) if (holds(t, healing) >= want && (!soaked || t * TOUGH_SOAK >= want)) return t;
+        for (let t = 0; t <= SPLIT_TOUGH; t++) if (rebounds(t, healing) >= need * REBOUND_MARGIN && (!soaked || t * TOUGH_SOAK >= want)) return t;
         return -1;
     };
     let best = null;
     for (let heal = 2; heal <= SPARE - 1; heal++) {
-        const healing = (4 - DISMANTLERS) * heal * HEAL_PER_PART / 2;
+        const healing = (4 - DISMANTLERS) * heal * HEAL_PER_PART;
         // Each pair: the least TOUGH that holds, the rest WORK (front) or RANGED (back).
         const tf = toughFor(healing), tb = tf;
         if (tf < 0) continue;
@@ -314,7 +389,7 @@ function splitBody(need, energy, soaked) {
     return best ? Object.assign(best, { feasible: true }) : null;
 }
 function parts(b) {
-    const order = [].concat(Array(b.tough).fill(TOUGH), Array(b.work || 0).fill(WORK), Array(b.ranged).fill(RANGED_ATTACK), Array(b.move).fill(MOVE), Array(b.heal).fill(HEAL));
+    const order = [].concat(Array(b.tough).fill(TOUGH), Array(b.attack || 0).fill(ATTACK), Array(b.work || 0).fill(WORK), Array(b.ranged).fill(RANGED_ATTACK), Array(b.move).fill(MOVE), Array(b.heal).fill(HEAL));
     return require('combat.bodies').order(order);
 }
 
@@ -323,7 +398,10 @@ function wall(v, k) { return v.terrain[k] === 1; }
 function standable(v, k) { return !wall(v, k) && !v.fixed.has(k) && !v.barriers.has(k) && !v.blocking.has(k); }
 // Tiles of the footprint anchored at (x, y): 2x2, or 1x1 once the room is spent (no spawns, no energy).
 function footprint(x, y, size) { return size === 1 ? [KEY(x, y)] : OFFSETS.map(([dx, dy]) => KEY(x + dx, y + dy)); }
-function anchorOk(x, y, size) { return x >= 1 && y >= 1 && x <= 49 - size - 1 && y <= 49 - size - 1; }
+// On no exit tile: tiles 1-48. (Until 2026-12-20 it stopped a tile short on the east and south, 1-47: a squad that came
+// in to E27N36 at 47-48,41, where the way on runs along column 48, found every wall of the room out of reach and stood
+// there; and none could leave over those borders as a 2x2.)
+function anchorOk(x, y, size) { return x >= 1 && y >= 1 && x <= 49 - size && y <= 49 - size; }
 // Anchors reachable from `from` over standable tiles (exit tiles never part of a 2x2), BFS steps.
 function reach(v, from, size = 2, blocked) {
     const dist = new Int16Array(2500).fill(-1);
@@ -565,7 +643,7 @@ function plan(v, opts = {}) {
     if (goal && goal.ramparted) add(KEY(goal.x, goal.y));
     const [sx, sy] = XY(path[0]);
     return {
-        size, side: sideOf(sx, sy), staging: v.exits[sideOf(sx, sy)], entry: path[0], path, goal: goal ? goal.type : null,
+        size, side: sideOf(sx, sy), staging: v.exits[sideOf(sx, sy)], entry: path[0], path, goal: goal ? goal.type : null, goalAt: goal ? KEY(goal.x, goal.y) : null,
         barriers: barriers.map(k => { const [x, y] = XY(k); return { x, y, k, mode: modes.get(k) || 'stand', hits: (v.barriers.get(k) || v.blocking.get(k) || {}).hits || 0 }; }),
         ticks: Math.round(cost[end]), tolerance: Math.round(tol),
     };
@@ -604,12 +682,23 @@ function fallback(v, ideal, opts = {}) {
     }
     return null;
 }
-// The planned damage where the plan's first barriers are fought from: what the members must hold.
-function planNeed(v, p, size = 2) {
+// What the members must hold: the planned damage where the plan's first barriers are fought from, and never less
+// than his towers do anywhere on the way in. With the way in open (no barrier left), where the goal is fought from.
+// close: dismantlers fight from beside it (creep.attackQuad.choose), nearer his towers than from range 3.
+// Counting only the barriers, a plan without any needed 0: E7N12's breach was left open through a safe mode
+// (9310284-9330284), and the squads after it came with no TOUGH and 2 HEAL into 900 a tick at the border, 3,180
+// at the breach (2026-12-15).
+function planNeed(v, p, size = 2, close = false) {
     let need = 0;
     for (const bar of p.barriers.slice(0, 3)) {
         if (bar.mode === 'hop') continue;
-        const s = spots(v, bar.k, { size })[0];
+        const s = spots(v, bar.k, { size, close })[0];
+        if (s) need = Math.max(need, s.worst);
+    }
+    const towers = towerMap(v);
+    for (const a of p.path) for (const t of footprint(...XY(a), size)) need = Math.max(need, towers[t]);
+    if (!p.barriers.length && p.goalAt !== null) {
+        const s = spots(v, p.goalAt, { size, close })[0];
         if (s) need = Math.max(need, s.worst);
     }
     return need;
@@ -620,21 +709,28 @@ function planNeed(v, p, size = 2) {
 // 8 HEAL: holds 3,869), planned again with the body its spots need, at most twice more.
 const REFERENCE_NEED = 3300;
 function sameBody(a, b) {
-    const key = x => x && [x.tough, x.heal, x.work || 0, x.ranged].join(',') + (x.back ? '/' + key(x.back) : '');
+    const key = x => x && [x.tough, x.heal, x.work || 0, x.attack || 0, x.ranged].join(',') + (x.back ? '/' + key(x.back) : '');
     return key(a) === key(b);
 }
 function prepare(v, opts = {}) {
     const energy = opts.energy || 12900;
-    let body = composition(REFERENCE_NEED, energy, opts.kind), p = null, need = 0;
+    // opts.melee: a dismantler's WORK as ATTACK (arm), so the plan counts what that does to a wall.
+    const bodyFor = n => arm(composition(n, energy, opts.kind), !!opts.melee);
+    let body = bodyFor(REFERENCE_NEED), p = null, need = 0;
     for (let round = 0; round < 3; round++) {
         const next = plan(v, Object.assign({}, opts, { body }));
         if (!next) break;
         p = next;
-        need = planNeed(v, p, opts.size || 2);
-        const fits = composition(need, energy, opts.kind);
+        need = planNeed(v, p, opts.size || 2, opts.kind === 'dismantle');
+        // opts.roving: what creeps that follow the squad do to it on top, wherever it stands (as much of it as a body
+        // holds: the squad itself judges whether to take a fight: combat.skirmish.outlook).
+        let fits = bodyFor(need + (opts.roving || 0));
+        for (let part = 0.75; opts.roving && part >= 0 && !(fits && fits.feasible); part -= 0.25) fits = bodyFor(need + opts.roving * part);
         if (!fits || sameBody(fits, body)) { body = fits || body; break; }
         body = fits;
     }
+    // Never sent on a body that doesn't hold what the plan needs, however it came out of the rounds above.
+    if (p && body && tolerance(body) < need) body = Object.assign({}, body, { feasible: false });
     return p ? { plan: p, body, need } : null;
 }
 
@@ -662,6 +758,6 @@ class Heap {
     }
 }
 
-module.exports = { KEY, XY, OFFSETS, build, viewOf, outside, towerMap, postMap, planMap, planDamage, liveMap, nowMap, defenderDamage, tolerance, composition,
-    parts, bodyCost, damageOf, footprint, anchorOk, standable, reach, spots, hopTiles, hopSafe, plan, fallback, FALLBACK_APART, FALLBACK_WALK, planNeed, prepare, Heap, dismantler, DISMANTLE_PER_PART, DISMANTLERS, memberBody, squadParts, spared, toBreak, SPARED,
-    HEAL_PER_PART, RANGED_PER_PART, DEFENDER_CAP, MARGIN, T3 };
+module.exports = { KEY, XY, OFFSETS, build, viewOf, outside, towerMap, postMap, planMap, planDamage, liveMap, nowMap, defenderDamage, tolerance, rebounds, composition,
+    parts, bodyCost, damageOf, footprint, anchorOk, standable, reach, spots, hopTiles, hopSafe, plan, fallback, FALLBACK_APART, FALLBACK_WALK, planNeed, prepare, Heap, dismantler, DISMANTLE_PER_PART, DISMANTLERS, memberBody, squadParts, arm, spared, toBreak, SPARED,
+    HEAL_PER_PART, RANGED_PER_PART, DEFENDER_CAP, MARGIN, T3, neighbours, behind, heldReach };
