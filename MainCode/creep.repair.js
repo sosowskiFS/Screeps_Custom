@@ -21,7 +21,8 @@ var creep_repair = {
         // spent on every repairer the moment a lab held them. An unboosted repairer still boosts if
         // such an attack starts during its life.
         const attacked = Memory.roomsUnderAttack.indexOf(creep.room.name) != -1;
-        if (attacked && !creep.memory.hasBoosted && (creep.ticksToLive || 0) >= BOOST_MIN_LIFE && playerAttack(creep.room) && creep.room.controller.level >= 6 && Memory.labList[creep.room.name].length >= 3 && !creep.memory.previousPriority) {
+        // (Or a nuke is coming that repairers alone can't get ready for: defense.nukes.behind.)
+        if (((attacked && playerAttack(creep.room)) || require('defense.nukes').behind(creep.room)) && !creep.memory.hasBoosted && (creep.ticksToLive || 0) >= BOOST_MIN_LIFE && creep.room.controller.level >= 6 && Memory.labList[creep.room.name].length >= 3 && !creep.memory.previousPriority) {
             var mineralCost = creep.getActiveBodyparts(WORK) * LAB_BOOST_MINERAL;
             var energyCost = creep.getActiveBodyparts(WORK) * LAB_BOOST_ENERGY;
             var repairLab = runtimeCache.find(creep.room, FIND_MY_STRUCTURES, {
@@ -68,10 +69,19 @@ function fireTarget(creep) {
     return list[0].id;
 }
 
+// Already on a barrier that attackers are about to break (fireTarget answers null for the one it is on).
+function underFire(creep) {
+    if (!creep.memory.structureTarget || (Memory.roomsUnderAttack || []).indexOf(creep.room.name) === -1) return false;
+    const mine = require('combat.intel').barriersUnderFire(creep.room).find(b => b.id === creep.memory.structureTarget);
+    return !!mine && mine.ttb <= FIRE_HORIZON;
+}
+
 function findNewTarget(creep, creepEnergy, repairRange) {
     if (creepEnergy > 0) {
         const fire = fireTarget(creep);
         if (fire) creep.memory.structureTarget = fire;
+        // A nuke coming: the ramparts against it before any other repair (defense.nukes), but for a barrier about to fall.
+        else if (!underFire(creep) && require('defense.nukes').work(creep)) { creep.memory.structureTarget = undefined; return; }
     }
     if (creepEnergy <= 0) {
         creep.memory.structureTarget = undefined;

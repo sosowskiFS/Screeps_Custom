@@ -31,7 +31,10 @@ const phases = [
     ['state', state.initializeGameState],
     ['safeMode', safeMode.run],   // rooms under construction (no terminal yet)
     ['attackQuads', () => require('system.attackQuads').run()],   // before guardSquads: its boost leases count attack squads
+    ['attackDrain', () => require('system.attackDrain').run()],   // nukes and terminal node strikes; before guardSquads too: its boost lease
+    ['autoAttack', () => require('system.autoAttack').run()],     // shardX only: opens attack orders on listed players
     ['guardSquads', () => require('system.guardSquads').run()],
+    ['nukes', () => require('defense.nukes').run()],   // ramparts over what incoming nukes will hit
     ['defense', defense.handleTowersAndRooms],
     ['spawningAndRooms', spawning.handleSpawning],
     ['market', market.handleMarketOperations],

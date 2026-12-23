@@ -139,3 +139,34 @@ test('before links, a harvester is the room miner essential; on links, a storage
     const linked = collapsed({ creeps: ['distributor', 'supplier', 'harvester'] });
     assert.deepEqual(plain(linked.h.load('spawn.essentials').missing(linked.room)), ['miner']);
 });
+
+// shardX E19N44 (2026-12-22): its operator (OPERATE_EXTENSION 5) set distributorMax and muleMax to 0; with every other role
+// staffed nothing was "short", so the refill creep that spawn.essentials waits for was never ordered, nor its attack squads.
+test('an operator room with every other role staffed still orders the refill creep it lacks', () => {
+    const { h, g, room, spawn, roomCreeps, orders } = collapsed({ energy: 12900,
+        creeps: ['miner', 'miner', 'supplier', 'repair', 'repair', 'repair', 'labWorker', 'upgrader', 'upgrader', 'salvager', 'scraper', 'builder', 'builder', 'upSupplier'] });
+    g.PWR_OPERATE_EXTENSION = 6; g.PWR_REGEN_SOURCE = 13;
+    g.Game.powerCreeps = { Op: { name: 'Op', room, memory: { homeRoom: 'E14N18' }, ticksToLive: 4000, powers: { 6: { level: 5 } } } };
+    roomCreeps[1].memory.jobSpecific = 'upgradeMiner';
+    h.load('spawn.state');
+    g.isSpawnBusy = () => false;
+    h.load('spawn.BuildCreeps5').run(spawn, room, roomCreeps, 1);
+    assert.deepEqual(orders.map(o => o.role), ['distributor']);
+});
+
+test('a nuke coming: repairers of the largest body right after the essentials, whatever the usual count', () => {
+    const { h, g, room, spawn, roomCreeps, orders } = collapsed({ energy: 12900, creeps: ['miner', 'supplier', 'distributor', 'mule'] });
+    const find = room.find, extension = { id: 'x', structureType: g.STRUCTURE_EXTENSION, my: true, hits: 1000, pos: { x: 25, y: 25 } };
+    let nukes = [{ id: 'n', pos: { x: 25, y: 25 }, timeToLand: 40000 }];
+    room.find = (type, o) => (type === g.FIND_NUKES ? nukes : type === g.FIND_STRUCTURES && !(o && o.filter) ? find(type, o).filter(s => s.pos).concat(extension) : find(type, o));
+    h.load('spawn.state');
+    g.isSpawnBusy = () => false;
+    h.load('spawn.BuildCreeps5').run(spawn, room, roomCreeps, 1);
+    assert.equal(orders[0].role, 'repair');
+    assert.equal(orders[0].body.filter(p => p === 'work').length, 16);
+    nukes = [];
+    orders.length = 0;
+    g.Game.time++;
+    h.load('spawn.BuildCreeps5').run(spawn, room, roomCreeps, 1);
+    assert.notEqual(orders[0] && orders[0].role, 'repair');
+});

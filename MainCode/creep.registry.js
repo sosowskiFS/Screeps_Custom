@@ -175,6 +175,11 @@ register(['attackCamper', 'attackDeclaimer'], (creep, isRoomAt5) => {
     require('creep.attackCamp').run(creep);
     return;
 });
+// Terminal nodes beside a target that holds out on boosts (system.attackDrain).
+register(['attackNode'], (creep, isRoomAt5) => {
+    require('creep.nodeStriker').run(creep);
+    return;
+});
 // ...and its looters, carrying his storage and terminal home (creep.attackLooter).
 register(['attackLooter'], (creep, isRoomAt5) => {
     require('creep.attackLooter').run(creep);

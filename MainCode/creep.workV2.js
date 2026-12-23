@@ -8,6 +8,8 @@ var creep_workV2 = {
     run: function(creep, moveRecalc) {
         // Under attack: repairs only from tiles no attacker can hit (combat.tactics.guardRepairs).
         if (require('combat.tactics').guardRepairs(creep)) return;   // stepped out of an attacker's reach
+        // A nuke coming: builders and repairers on the ramparts against it first (defense.nukes).
+        if (NUKE_ROLES.has(creep.memory.priority) && require('defense.nukes').work(creep)) return;
         // Workers and upgraders: up to the controller or a site only as far as working range (3),
         // and parked (onPoint) on a tick they worked there, so others path round them and can't
         // swap them aside. Two workers in a line to the controller used to swap places every few
@@ -828,6 +830,7 @@ function spawnFirst(creep) {
     return !!(room && !room.storage && SPENDERS.has(creep.memory.priority) && require('spawn.BuildCreeps').energyHeld(room.name));
 }
 
+const NUKE_ROLES = new Set(['builder', 'builderNearDeath', 'repair', 'repairNearDeath']);
 const WORKING_ROLES = new Set(['builder', 'builderNearDeath', 'upgrader', 'upgraderNearDeath']);
 // For this tick: travelTo the controller, a site or a structure goes to range 3 unless a range is
 // given; a successful upgrade, build or repair is noted (returned .done).

@@ -912,5 +912,5 @@ module.exports = {
     helpersOnStation, blockers, scanQueue, walkOrder, burstScoutTargets, BURST_SCOUTS, BURST_ROOMS,
     run, budget, sponsors, sponsorFit, scoutFit, scoutHomes, coverage, pickSponsor, candidates, invalidReason, score, remotePotential, planCheck, seasonBonus, cornerDistance,
     record, observe, observeRequest, scoutTargets, spawnOrder, claimed, claimFailed, pruneIntel, report, supplyWanted,
-    onOwn, SEASON, parse, format, linear, around, HARASSER_KEY, CPU_MARGIN, HELPERS, HAULERS, COVERAGE, SCAN_PATIENCE, SPACING,
+    onOwn, SEASON, parse, format, linear, around, unclaimable, ownerOf, HARASSER_KEY, CPU_MARGIN, HELPERS, HAULERS, COVERAGE, SCAN_PATIENCE, SPACING,
 };

@@ -108,7 +108,8 @@ function manageRoomStructures(thisRoom) {
 
     // Manage energy need rooms - check if room needs energy assistance
     if (Game.time % 50 == 0 && thisRoom.terminal && thisRoom.storage && !isRetiring) {
-        const siege = !!require('system.guardBoosts').roomState(thisRoom.name);
+        // (Or against nukes on their way, with less than their ramparts take: defense.nukes.)
+        const siege = !!require('system.guardBoosts').roomState(thisRoom.name) || require('defense.nukes').energyShort(thisRoom);
         const storageTarget = siege ? 500000 : 250000;
         const terminalTarget = siege ? 150000 : 50000;
         // Batteries it can crack count toward the storage target (system.batteries.stockCredit: not
@@ -175,7 +176,10 @@ function manageRoomStructures(thisRoom) {
     // any room with a ring below RCL8: its ramparts are new and low.
     const spread = Game.time % 50 == 0 && (require('system.shardX').hardened(thisRoom) ||
         (thisRoom.controller && thisRoom.controller.level >= require('base.builder').RING_RCL && thisRoom.controller.level < 8));
-    if (Game.time % 1000 == 0 || spread || Memory.repairTarget[thisRoom.name] === undefined ||
+    // Nukes on their way: the first of the ramparts to raise against them (defense.nukes).
+    const nukes = require('defense.nukes'), nukeTarget = nukes.repairTarget(thisRoom);
+    if (nukeTarget) Memory.repairTarget[thisRoom.name] = nukeTarget;
+    else if (Game.time % 1000 == 0 || spread || (Game.time % 50 == 0 && nukes.incoming(thisRoom).length) || Memory.repairTarget[thisRoom.name] === undefined ||
         (Memory.repairTarget[thisRoom.name] === "" && Game.time % 50 == 0)) {
         Memory.repairTarget[thisRoom.name] = "";
         const guardSquads = require('system.guardSquads');

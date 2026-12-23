@@ -127,11 +127,20 @@ function declaimer(creep, o) {
     }
 }
 
+// A nuke about to land in the target: out of it, and not in until it has (also creep.attackLooter).
+function keepClear(creep, o) {
+    if (!attack.nukeSoon(o)) return false;
+    // (Off the border tile beyond it too, or the game carries it back in.)
+    const { x, y } = creep.pos;
+    if (creep.room.name === o.target || x === 0 || y === 0 || x === 49 || y === 49) creep.travelTo(pos(25, 25, creep.memory.homeRoom), { range: 20 });
+    return true;
+}
 function run(creep) {
     const o = attack.order(creep.memory.destination);
     if (!o || creep.memory.attackRecall) return require('creep.recall').recall(creep);
+    if (keepClear(creep, o)) return undefined;
     if (creep.memory.attackRole === 'declaimer') return declaimer(creep, o);
     return camper(creep, o);
 }
 
-module.exports = { run, camper, declaimer, parkSpot, go };
+module.exports = { run, camper, declaimer, parkSpot, go, keepClear };

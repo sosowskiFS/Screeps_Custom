@@ -173,6 +173,15 @@ var spawn_BuildCreeps5 = {
                 aidedRepair = true;
             }
         }
+        // Nukes on their way: repairers enough to have the ramparts against them ready in time (defense.nukes), of
+        // the largest body, spawned as under attack. Upgraders wait while the energy for it is short.
+        const nukeStaff = require('defense.nukes').staffing(thisRoom, this.repairSizes(thisRoom)[0] || 4);
+        if (nukeStaff) {
+            repairMax = Math.max(repairMax, nukeStaff.repairers);
+            repairWork = this.repairSizes(thisRoom)[0] || 4;
+            aidedRepair = true;
+            if (nukeStaff.short && !maintenance.controllerCritical(controller)) upgraderMax = 0;
+        }
         const controllerUpkeep = lowCpu.controllerUpkeep;
             let bareMinConfig = [MOVE, WORK, WORK, CARRY];
         // Supplier spawn directions (see supplierDirections).
@@ -287,7 +296,9 @@ var spawn_BuildCreeps5 = {
             }
         }
         if (!global.isSpawnBusy || !global.isSpawnBusy(spawn)) {
-            if ((builders.length < builderMax || miners.length < minerMax || mules.length < muleMax || upgraders.length < upgraderMax || repairers.length < repairMax || suppliers.length < supplierMax || distributors.length < distributorMax || labWorkers.length < labWorkerMax || upSuppliers.length < upSupplierMax || scrapers.length < scraperMax || salvagers.length < salvagerMax) || (roomMineral && roomMineral.mineralAmount > 0 && mineralMiners.length == 0 && readyForMineral)) {
+            // (An essential creep missing too, whatever the maxima: an operator room's distributorMax and muleMax are 0,
+            // yet spawn.essentials holds every other spawn back until it has one of them.)
+            if (essentials.missing(thisRoom).length || (builders.length < builderMax || miners.length < minerMax || mules.length < muleMax || upgraders.length < upgraderMax || repairers.length < repairMax || suppliers.length < supplierMax || distributors.length < distributorMax || labWorkers.length < labWorkerMax || upSuppliers.length < upSupplierMax || scrapers.length < scraperMax || salvagers.length < salvagerMax) || (roomMineral && roomMineral.mineralAmount > 0 && mineralMiners.length == 0 && readyForMineral)) {
                 let prioritizedRole = '';
                 let creepSource = '';
                 let connectedLink = '';
@@ -339,7 +350,7 @@ var spawn_BuildCreeps5 = {
                 storageID = thisRoom.storage.id;
                 connectedLink = hubLinkId;
                 creepSource = strTerminal;
-            } else if (wallRepair && repairers.length < repairMax && !blockedRole.includes('repair')) {
+            } else if ((wallRepair || nukeStaff) && repairers.length < repairMax && !blockedRole.includes('repair')) {
                 // The defenders are all out (their block above holds the spawn until then): repairers next.
                 prioritizedRole = 'repair';
                 storageID = thisRoom.storage.id;

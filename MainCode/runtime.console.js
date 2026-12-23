@@ -241,7 +241,11 @@ global.attackQuads = target => { const attack = require('system.attackQuads'); r
 global.scavenger = (player, on) => require('combat.scavenge').command(player, on);
 // Attack orders (system.attackQuads): attack('E19N44', 'E17N43'), attackStop('E17N43').
 global.attack = (home, target, opts) => require('system.attackQuads').command(home, target, opts);
+// Nukes on their way to our rooms, and how far their ramparts are (defense.nukes).
+global.nukeDefense = () => require('defense.nukes').report();
 global.attackStop = target => require('system.attackQuads').stop(target);
+// Attack orders opened by themselves on shardX (system.autoAttack): each RCL8 home, its targets, and what holds it up.
+global.autoAttack = () => require('system.autoAttack').report();
 // How each player we attacked defends (combat.defenseProfile): defenseProfiles(), or defenseProfiles('Harabi').
 global.defenseProfiles = player => { const all = require('combat.defenseProfile').report(); const result = player ? all[player] : all; print(json(result)); return result; };
 

@@ -227,16 +227,32 @@ function splitRaw(c, heal) {
     return Math.min(staffing.rawNeeded(now, heal), reboundRaw(c, heal) * margin());
 }
 function formationHeal(members) { return members.reduce((n, c) => n + healOf(c), 0); }
-// Does what can land on member i standing at tile (x, y) stick past the formation's healing?
-function beaten(c, live, x, y, heal) {
-    return staffing.effectiveDamage(c, live[siege.KEY(x, y)]) > heal;
+// staffing.damageCurve of a member, kept for the tick (while its hits are the same).
+const curves = new WeakMap();
+function curveOf(c) {
+    const m = curves.get(c);
+    if (m && m.t === Game.time && m.hits === c.hits) return m.f;
+    const f = staffing.damageCurve(c);
+    curves.set(c, { t: Game.time, hits: c.hits, f });
+    return f;
 }
 function anchorUnsafe(members, live, heal) {
     if (splitSquad(members)) {
         const most = new Map(members.map(c => [c.name, splitRaw(c, heal)]));
         return (x, y) => members.some(c => live[siege.KEY(x + off(c)[0], y + off(c)[1])] > most.get(c.name));
     }
-    return (x, y) => members.some(c => beaten(c, live, x + off(c)[0], y + off(c)[1], heal));
+    const each = members.map(c => [curveOf(c), off(c)[0], off(c)[1]]);
+    // (What can land on each where it would stand sticks past the formation's healing.)
+    return (x, y) => each.some(([curve, dx, dy]) => curve(live[siege.KEY(x + dx, y + dy)]) > heal);
+}
+// splitRaw, kept for the tick as curveOf.
+const splitRaws = new WeakMap();
+function splitRawNow(c, heal) {
+    const m = splitRaws.get(c);
+    if (m && m.t === Game.time && m.hits === c.hits && m.heal === heal && m.nerve === nerve) return m.raw;
+    const raw = splitRaw(c, heal);
+    splitRaws.set(c, { t: Game.time, hits: c.hits, heal, nerve, raw });
+    return raw;
 }
 // What sticks on the member at (x, y) past the heal (for picking the safest place).
 function anchorRisk(members, live, heal, x, y) {
@@ -244,7 +260,7 @@ function anchorRisk(members, live, heal, x, y) {
     const split = splitSquad(members);
     for (const c of members) {
         const raw = live[siege.KEY(x + off(c)[0], y + off(c)[1])];
-        worst = Math.max(worst, split ? raw - splitRaw(c, heal) : staffing.effectiveDamage(c, raw) - heal);
+        worst = Math.max(worst, split ? raw - splitRawNow(c, heal) : curveOf(c)(raw) - heal);
     }
     return worst;
 }
@@ -260,10 +276,14 @@ function massHits(target) {
 function fire(members, room, wall, focus) {
     if (wall && siege.spared(wall)) wall = null;   // its rampart gone: left for the looters
     const hostiles = hostileCreeps(room);
-    const structures = room.find(FIND_HOSTILE_STRUCTURES).filter(s => s.structureType !== STRUCTURE_CONTROLLER &&
+    // Only what is within 3 of the squad is ever in reach: the rest left out once, not measured from each member again.
+    const xs = members.map(c => c.pos.x), ys = members.map(c => c.pos.y);
+    const x0 = Math.min(...xs) - 3, x1 = Math.max(...xs) + 3, y0 = Math.min(...ys) - 3, y1 = Math.max(...ys) + 3;
+    const about = s => { const p = s.pos, x = p.x, y = p.y; return x >= x0 && x <= x1 && y >= y0 && y <= y1; };
+    const structures = room.find(FIND_HOSTILE_STRUCTURES).filter(s => about(s) && s.structureType !== STRUCTURE_CONTROLLER &&
         s.structureType !== STRUCTURE_KEEPER_LAIR && s.structureType !== STRUCTURE_POWER_BANK && s.structureType !== STRUCTURE_INVADER_CORE);
     const ramparts = new Set(structures.filter(s => s.structureType === STRUCTURE_RAMPART).map(s => s.pos.x * 50 + s.pos.y));
-    const walls = room.find(FIND_STRUCTURES).filter(s => s.structureType === STRUCTURE_WALL && s.hits);
+    const walls = room.find(FIND_STRUCTURES).filter(s => s.structureType === STRUCTURE_WALL && s.hits && about(s));
     const under = s => ramparts.has(s.pos.x * 50 + s.pos.y);
     const order = attack.order(members[0].memory.destination);
     const planned = new Set((order && order.plan && order.plan.barriers || []).map(b => b[0] * 50 + b[1]));
@@ -511,6 +531,7 @@ function hop(members, h, o, q) {
 // ---------------------------------------------------------------- the siege
 const PICK_HOLD = 10;
 const LEFT_HOLD = 10;
+const SENT_MAX = 4;           // times one tile on its way sends it back before it only walks where none does (siegeTick)
 const DRIVEN_HOLD = 50;
 const ROOMY = 3;              // members in range of a wall another squad is on, for this one to join it there
 // The goal this tick: the anchor to stand on and the wall to fire at. null: nothing to do here.
@@ -627,9 +648,10 @@ function choose(members, room, v, o, live, heal, close = false, reckless = false
     // creeps with no weapon: miners, haulers, claimers), from a spot that holds, the nearest. E25N31's second squad
     // stood by the border for its life while a miner, its link and container worked outside his walls (2026-12-17).
     const loose = looseTargets(room, v);
+    const ground = loose.length && q && !reckless ? walkable(members, v, live, q.surprise || 1, heal, a, taken) : null;
     let near = null;
     for (const t of loose) {
-        const spot = siege.spots(v, siege.KEY(t.x, t.y), opts).find(s => s.safe && free(s) && holds(s.x, s.y) && s.dist <= NEAR_STEPS && siege.footprint(s.x, s.y, 2).every(k => openGround(v)[k]));
+        const spot = siege.spots(v, siege.KEY(t.x, t.y), opts).find(s => s.safe && free(s) && holds(s.x, s.y) && s.dist <= NEAR_STEPS && (!ground || ground.has(siege.KEY(s.x, s.y))) && siege.footprint(s.x, s.y, 2).every(k => openGround(v)[k]));
         if (spot && (!near || spot.dist < near.spot.dist)) near = { spot, t };
     }
     if (near) return { spot: near.spot, wall: near.t.container ? { x: near.t.x, y: near.t.y } : null, kind: 'loose', target: { x: near.t.x, y: near.t.y },
@@ -778,13 +800,34 @@ function towersHold(members, v, scale, full, parked = false) {
     const down = split ? members.filter(c => c.hits < c.hitsMax).sort((a, b) => a.hits - b.hits)[0] : null;
     const towers = siege.towerMap(v);
     const held = parked ? v.hostiles.map(h => [h, siege.heldReach(v, h)]).filter(([, r]) => r) : [];
-    return (x, y) => members.every(c => {
-        const heal = split && (c === down || c.hits >= c.hitsMax) ? full : full * sureShare(split);
-        const [dx, dy] = off(c);
-        const k = siege.KEY(x + dx, y + dy);
-        const tower = towers[k] * scale + held.reduce((n, [h, r]) => n + (r.ranged[k] ? h.ranged || 0 : 0) + (r.melee[k] ? h.melee || 0 : 0), 0);
-        return !(split && tower > reboundRaw(c, full)) && staffing.effectiveDamage(c, tower) <= heal;
+    const each = members.map(c => ({ dx: off(c)[0], dy: off(c)[1], curve: curveOf(c), most: split ? reboundRaw(c, full) : Infinity,
+        heal: split && (c === down || c.hits >= c.hitsMax) ? full : full * sureShare(split) }));
+    return (x, y) => each.every(m => {
+        const k = siege.KEY(x + m.dx, y + m.dy);
+        let tower = towers[k] * scale;
+        for (const [h, r] of held) tower += (r.ranged[k] ? h.ranged || 0 : 0) + (r.melee[k] ? h.melee || 0 : 0);
+        return !(tower > m.most) && m.curve(tower) <= m.heal;
     });
+}
+// Would threatened() send the squad off the anchor at (x, y), for the towers or for his creeps on the ramparts where they
+// stand now? For the walk: E23N51's squad (shardX, 2026-12-22, from 9568100) had its way to the harvesters in the north-west
+// over 19,35, where his six towers do 783 a tick on a member: nothing to the walk's test (unsafe: all the healing, 1,536),
+// too much for threatened's (half of it, 768). It stepped on and was sent back to 20,36 every other tick, over 50 times.
+function sentBack(members, v, scale, full) {
+    const holds = towersHold(members, v, scale, full, true);
+    return (x, y) => !holds(x, y);
+}
+// The anchors the squad can walk to from `a` with none on the way that sends it back or doesn't hold.
+function walkable(members, v, live, scale, heal, a, taken) {
+    const back = sentBack(members, v, scale, heal), unsafe = anchorUnsafe(members, live, heal);
+    const seen = new Set([siege.KEY(a.x, a.y)]), queue = [[a.x, a.y]];
+    for (let i = 0; i < queue.length; i++) for (let d = 1; d <= 8; d++) {
+        const x = queue[i][0] + STEPS[d][0], y = queue[i][1] + STEPS[d][1], k = siege.KEY(x, y);
+        if (!siege.anchorOk(x, y, 2) || seen.has(k)) continue;
+        seen.add(k);
+        if (siege.footprint(x, y, 2).every(t => siege.standable(v, t) && !taken.has(t)) && !unsafe(x, y) && !back(x, y)) queue.push([x, y]);
+    }
+    return new Set(queue.map(([x, y]) => siege.KEY(x, y)));
 }
 function threatened(members, v, scale, full) {
     const split = splitSquad(members);
@@ -988,7 +1031,7 @@ function siegeTick(members, o, q) {
             return outTick(members, o, q);
         }
         if (s.dir) stepDir(members, s.dir);
-        if (!q.reset && s.dir) { q.backedOff = (q.backedOff || 0) + 1; q.backedAt = Game.time; q.left = { x: anchor.x, y: anchor.y, t: Game.time }; }
+        if (!q.reset && s.dir) { q.backedOff = (q.backedOff || 0) + 1; q.backedAt = Game.time; q.left = { x: anchor.x, y: anchor.y, t: Game.time }; if (q.walk && q.walk.t === Game.time - 1) { const at = anchor.x + ',' + anchor.y; q.walk.sent[at] = (q.walk.sent[at] || 0) + 1; } }
         if (!q.reset && stalled(members, o, q, room, anchor, null)) return outTick(members, o, q);
         fire(members, room, null);
         noteHeals(q, heal(members, now));
@@ -1030,15 +1073,25 @@ function siegeTick(members, o, q) {
         goal = anchor;
     }
     // Standing to strip a structure in reach is work; standing with its wall out of reach is not.
-    const still = anchor.x === goal.x && anchor.y === goal.y && c.kind !== 'structure' && c.kind !== 'loose';
-    if (!press && stalled(members, o, q, room, anchor, still ? wall : undefined)) return outTick(members, o, q);
+    const there = anchor.x === goal.x && anchor.y === goal.y, still = there && c.kind !== 'structure' && c.kind !== 'loose';
+    if (there && !press && stalled(members, o, q, room, anchor, still ? wall : undefined)) return outTick(members, o, q);
     // At its spot: a split squad's dismantlers (combat.siege.dismantler: only the front pair has WORK) change
     // places with a healer beside what it breaks, so they are the ones beside it.
-    if (anchor.x === goal.x && anchor.y === goal.y) arrange(members, c.wall || c.target);
+    if (there) { delete q.walk; arrange(members, c.wall || c.target); }
     else {
-        // Only through spots that hold; a step is never taken onto one that doesn't.
+        // Only through spots that hold; a step is never taken onto one that doesn't. To what is loose outside his walls, nor
+        // onto one it would be sent back from the next tick (sentBack; its goal apart, which choose has weighed); to anything
+        // else only once one tile has sent it back SENT_MAX times and it hasn't got there. Sent back from one tile and
+        // another as his defenders move is no deadlock, and going round from the start took E7N12's raid squads through
+        // more fire for less work (test engine). No way through: stalled.
         const keep = (x, y) => x === anchor.x && y === anchor.y;
-        step(members, room, v, anchor, [{ pos: pos(goal.x, goal.y, room.name), range: 0 }], press ? {} : { unsafe, keep });
+        const walk = q.walk || (q.walk = { sent: {} });
+        const strict = c.kind === 'loose' || Object.values(walk.sent).some(n => n >= SENT_MAX);
+        const back = strict ? sentBack(members, v, scale, quadHeal) : () => false;
+        const avoid = (x, y) => unsafe(x, y) || (!(x === goal.x && y === goal.y) && back(x, y));
+        const r = step(members, room, v, anchor, [{ pos: pos(goal.x, goal.y, room.name), range: 0 }], press ? {} : { unsafe: avoid, keep });
+        if (range(anchor, goal) > 1) walk.t = Game.time;
+        if (!press && stalled(members, o, q, room, anchor, strict && r === 'stuck' ? null : undefined)) return outTick(members, o, q);
     }
     fire(members, room, wallAt(room, wall));
     noteHeals(q, heal(members, now));
@@ -1814,6 +1867,15 @@ function runSquad(creep, id, all, members) {
         if (crossTick(members, o, q) === 'moving') return;
         // Done or broken off: what to do now, from where they stand.
         return runSquad(creep, id, all, members);
+    }
+    // A nuke about to land there: out, and next door until it has.
+    if (attack.nukeSoon(o)) {
+        if (inTarget.length) { q.out = 1; return outTick(members, o, q); }
+        if (members.every(c => c.room.name === staging)) {
+            if (!evade(members, o, q)) selfDefense(members);
+            q.phase = 'waiting';
+            return;
+        }
     }
     if (raid(members, o, q, inTarget)) return;
     if (inTarget.length === members.length && !q.out && openFight(members, o, q)) return;

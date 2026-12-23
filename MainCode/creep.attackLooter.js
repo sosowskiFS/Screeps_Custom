@@ -91,6 +91,7 @@ function run(creep) {
         if (carrying) return deliver(creep);
         return require('creep.recall').recall(creep);
     }
+    if (o && !creep.memory.lootFull && require('creep.attackCamp').keepClear(creep, o)) return;
     if (creep.room.name === creep.memory.destination) {
         const threats = intel.roomIntel(creep.room).threats || [];
         if (threats.some(t => creep.pos.getRangeTo(t) <= THREAT_RANGE) && tactics.escape(creep)) return;

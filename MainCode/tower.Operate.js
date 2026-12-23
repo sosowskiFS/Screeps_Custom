@@ -431,7 +431,8 @@ var tower_Operate = {
                 let decayingRampart = Game.getObjectById(Memory.repairTarget[tower.room.name]);
                 const guards = require('system.guardSquads');
                 // Young rooms keep their rampart shell at its cap (system.guardSquads.rampartCap).
-                const cap = guards.rampartCap(tower.room);
+                // (But for one that is to hold a nuke: defense.nukes.)
+                const cap = require('defense.nukes').wanted(tower.room, decayingRampart) ? Infinity : guards.rampartCap(tower.room);
                 const siegeRampart = cap !== Infinity && decayingRampart && decayingRampart.structureType === STRUCTURE_RAMPART;
                 const siegeCap = siegeRampart ? cap : Infinity;
                 if (decayingRampart && decayingRampart.hits != decayingRampart.hitsMax && decayingRampart.hits < siegeCap) {
@@ -622,6 +623,7 @@ function repairDelay(thisRoom, roomIntel) {
     if (maintenance.inMaintenance(thisRoom.name)) {
         checkDelay = 100; // ramparts are already above the nuke threshold; roads decay slowly
     }
+    if (require('defense.nukes').behind(thisRoom)) checkDelay = Math.min(checkDelay, 2);   // repairers alone won't be ready in time
     return (delayCache.rooms[thisRoom.name] = checkDelay);
 }
 

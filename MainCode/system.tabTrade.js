@@ -42,7 +42,10 @@
 // trade.quotes('XKHO2'), tradeReport().
 const TabTrade = require('tabtrade');
 
-const ALLIES = ['Bezoka', '0xDEADFEED', 'Digital', 'kirk', 'Screepburner', 'WoodenRobot', 'Atanner'];
+const ALLIES = ['Bezoka', '0xDEADFEED', 'Digital', 'kirk', 'Screepburner', 'WoodenRobot'];
+// Partners no more (Atanner 2026-12-22: at war, system.autoAttack): off ALLIES alone they would stay partners in
+// Memory.tabtrade, credit and all. Taken out again if they apply, or are added by hand.
+const FORMER = ['Atanner'];
 const SHARDS = new Set(['shardX']);
 const SEGMENT = 99;
 const OLD_SEGMENT = 90;            // simpleAllies'
@@ -213,6 +216,12 @@ function ensurePartners(t) {
     for (const name of ALLIES) {
         const p = partners[name];
         if (!p || p.status === 'new') t.addPartner(name, ALLY_LIMIT);
+    }
+    for (const name of FORMER) {
+        if (!partners[name]) continue;
+        t.removePartner(name);
+        if (Memory.tabTradeApplied) delete Memory.tabTradeApplied[name];
+        console.log('[tabtrade] ' + name + ' is no longer a partner');
     }
 }
 

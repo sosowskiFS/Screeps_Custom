@@ -657,6 +657,8 @@ function rampartTiles(room, plan) {
     }
     // The walled-in controller's door (and ramparts over roads beside it): controllerDoor.
     if (encloseController(room, plan)) for (const t of controllerTiles(room, plan)) allowed.add(t);
+    // What a nuke on its way will hit (defense.nukes).
+    for (const t of require('defense.nukes').tiles(room)) allowed.add(t);
     return allowed;
 }
 
@@ -1080,6 +1082,7 @@ function buildRoom(room, plan) {
     // A shardX room reclaimed after a loss is built fortified (system.shardX.fortified): towers only,
     // ramparts over them (and over a spawn it already has), walls around the controller.
     const fortified = !established && require('system.shardX').fortified(room);
+    const nuked = require('defense.nukes').tiles(room);   // rampart sites against a nuke: left alone below
     const shellRamparts = new Set();
     // The outer rampart ring (RING_RCL), once a tower stands to fight from behind it. In a young room
     // its ramparts are kept at the shell's cap (system.guardSquads.protectedRampart).
@@ -1092,7 +1095,7 @@ function buildRoom(room, plan) {
         const ringAll = new Set(held.r.concat(held.d || []));
         for (const s of runtimeCache.find(room, FIND_MY_CONSTRUCTION_SITES)) {
             if (s.progress === 0 && (s.structureType === STRUCTURE_RAMPART || s.structureType === STRUCTURE_ROAD) &&
-                ringAll.has(tileOf(s.pos)) && typeof s.remove === 'function') s.remove();
+                ringAll.has(tileOf(s.pos)) && !(s.structureType === STRUCTURE_RAMPART && nuked.has(tileOf(s.pos))) && typeof s.remove === 'function') s.remove();
         }
     }
     // No new ring sites while the room cannot afford them (system.energyFlow.ringAffordable): they
@@ -1137,7 +1140,7 @@ function buildRoom(room, plan) {
     if (!established) {
         for (const s of runtimeCache.find(room, FIND_MY_CONSTRUCTION_SITES)) {
             const type = s.structureType;
-            const keepSiegeRampart = type === STRUCTURE_RAMPART && (shellRamparts.has(tileOf(s.pos)) || ring.has(tileOf(s.pos)) || ringDepth.has(tileOf(s.pos)) || ringCovered.has(tileOf(s.pos)));
+            const keepSiegeRampart = type === STRUCTURE_RAMPART && (shellRamparts.has(tileOf(s.pos)) || ring.has(tileOf(s.pos)) || ringDepth.has(tileOf(s.pos)) || ringCovered.has(tileOf(s.pos)) || nuked.has(tileOf(s.pos)));
             const held = towerless && s.progress === 0 && !keepSiegeRampart && type !== STRUCTURE_SPAWN && type !== STRUCTURE_TOWER &&
                 type !== STRUCTURE_CONTAINER && type !== STRUCTURE_WALL;
             const swampRoad = type === STRUCTURE_ROAD && require('system.swampRoads').wanted(room.name, s.pos.x, s.pos.y);
@@ -1269,7 +1272,7 @@ function buildRoom(room, plan) {
     if (rcl < INTERIOR_OFF_RCL) {
         for (const s of runtimeCache.find(room, FIND_MY_CONSTRUCTION_SITES)) {
             const t = tileOf(s.pos);
-            if (s.structureType === STRUCTURE_RAMPART && s.progress === 0 && !coreTiles.has(t) && !ring.has(t) && !ringCovered.has(t)) s.remove();
+            if (s.structureType === STRUCTURE_RAMPART && s.progress === 0 && !coreTiles.has(t) && !ring.has(t) && !ringCovered.has(t) && !nuked.has(t)) s.remove();
         }
     }
     if (rcl >= RAMPART_RCL && established && kinds === ORDER) {

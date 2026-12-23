@@ -91,10 +91,11 @@ test('off shardX nothing is traded, and simpleAllies\' segment 90 is emptied and
 test('shardX: every listed ally are partners with ALLY_LIMIT, an ally who applied is promoted, and the book goes out on segment 99', () => {
     const { g, raw, trade } = setup({ E5N5: {}, E2N2: {} }, { segments: { 99: '' } });
     g.Memory.allySegmentRetired = 1;
-    g.Memory.tabtrade = { partners: { kirk: { since: 1, status: 'new', limit: 0, sentV: 0, recvV: 0, sentU: 0, recvU: 0, net: 0, rep: 50, txs: [] } } };
+    const saved = status => ({ since: 1, status, limit: 0, sentV: 0, recvV: 0, sentU: 0, recvU: 0, net: 0, rep: 50, txs: [] });
+    g.Memory.tabtrade = { partners: { kirk: saved('new'), Atanner: saved('active') } };   // Atanner: a partner no more
     trade.run();
     const partners = g.Memory.tabtrade.partners;
-    assert.deepEqual(Object.keys(partners).sort(), ['0xDEADFEED', 'Atanner', 'Bezoka', 'Digital', 'Screepburner', 'WoodenRobot', 'kirk']);
+    assert.deepEqual(Object.keys(partners).sort(), ['0xDEADFEED', 'Bezoka', 'Digital', 'Screepburner', 'WoodenRobot', 'kirk']);
     for (const name in partners) {
         assert.equal(partners[name].status, 'active');
         assert.equal(partners[name].limit, trade.ALLY_LIMIT);

@@ -135,8 +135,13 @@ function buildView(room) {
 }
 
 // ---------------------------------------------------------------- damage
+// Kept across ticks while the towers that count, and their power, are the same (heap, one map a room). Read only.
+const towerMaps = Object.create(null);
 function towerMap(v) {
     if (v._towers) return v._towers;
+    const same = v.towers.map(t => t.x + ',' + t.y + ',' + (t.power || 1) + (t.energy !== undefined && t.energy < 10 && !(v.refill >= TOWER_REFILL) ? '-' : '')).join(' ');
+    const kept = towerMaps[v.name];
+    if (kept && kept.same === same) return (v._towers = kept.out);
     const out = new Float32Array(2500);
     const byRange = new Float32Array(50);
     for (let r = 0; r < 50; r++) byRange[r] = towerDamage(r);
@@ -154,6 +159,7 @@ function towerMap(v) {
             }
         }
     }
+    towerMaps[v.name] = { same, out };
     return (v._towers = out);
 }
 // Posts within 3 of each tile (2D prefix sums over the post tiles).

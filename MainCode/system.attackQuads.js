@@ -90,6 +90,7 @@ function command(home, target, opts = {}) {
     const o = { target, home, since: Game.time, phase: 'assault', squads: [], intel: {}, status: 'waiting for intel', lost: 0, seen: {} };
     if (Array.isArray(opts.wall)) o.prefer = opts.wall;
     orders()[target] = o;
+    if (state().held) delete state().held[target];
     log(o, 'order opened from ' + home);
     return 'attack: ' + home + ' -> ' + target + ' (attackQuads() for progress, attackStop(\'' + target + '\') to end it)';
 }
@@ -97,6 +98,8 @@ function stop(target) {
     const o = order(target);
     if (!o) return 'attack: no order on ' + target;
     end(o, 'stopped from the console');
+    // Not to be attacked again by itself (system.autoAttack) until attack() is run on it.
+    (state().held || (state().held = {}))[target] = Game.time;
     return 'attack: ' + target + ' ended';
 }
 function log(o, text) { console.log('[attack] ' + o.home + ' -> ' + o.target + ': ' + text); }
@@ -145,6 +148,7 @@ function countLosses(o) {
     for (const name in o.seen || {}) {
         const s = o.seen[name];
         if (now[name] || Game.creeps[name] || s.ok) continue;
+        if (nukeIn(o) <= 0) { log(o, s.r + ' ' + name + ' gone as a nuke landed: not counted'); continue; }
         const sq = s.r === 'quad' && o.squads.find(x => x.id === s.q);
         if (s.t <= 5) {
             // Aged out: its squad presses on with the rest (creep.attackQuad pressing).
@@ -426,6 +430,7 @@ function look(o) {
     const intel = o.intel;
     const c = room.controller;
     intel.at = Game.time;
+    noteNukes(o, room);
     intel.owner = v.owner;
     intel.towers = v.towers.filter(t => t.energy === undefined || t.energy >= 10).length;
     intel.spawns = v.spawns.length;
@@ -587,6 +592,21 @@ function safeModeLeft(o) {
     const room = Game.rooms[o.target];
     if (room && room.controller && room.controller.safeMode) return room.controller.safeMode;
     return o.intel && o.intel.safeModeUntil ? Math.max(0, o.intel.safeModeUntil - Game.time) : 0;
+}
+
+// Ticks until the next nuke lands in the target, whoever sent it (o.nukes, seen by look): it kills every creep there.
+// 0 or less for the few ticks after; Infinity: none on its way. From NUKE_CLEAR ticks before, ours keep out
+// (creep.attackQuad, creep.attackCamp, creep.attackLooter).
+const NUKE_CLEAR = 50;
+const NUKE_AFTER = 3;
+function nukeIn(o) {
+    return Math.min(Infinity, ...((o && o.nukes) || []).map(t => t - Game.time).filter(t => t >= -NUKE_AFTER));
+}
+function nukeSoon(o) { const t = nukeIn(o); return t > 0 && t <= NUKE_CLEAR; }
+function noteNukes(o, room) {
+    const landed = (o.nukes || []).filter(t => t <= Game.time && Game.time - t <= NUKE_AFTER);
+    const list = landed.concat(room.find(FIND_NUKES).map(n => Game.time + n.timeToLand));
+    if (list.length) o.nukes = [...new Set(list)]; else delete o.nukes;
 }
 
 // ---------------------------------------------------------------- progress
@@ -761,7 +781,18 @@ function boostNeeds() {
         // before its members spawn, and they boost as soon as they are out.
         if (Object.keys(need).length) out.push({ home: o.home, need, lease: true });
     }
+    // Strikers at the terminal nodes around a target (system.attackDrain).
+    for (const o of Object.values(orders())) {
+        const drain = require('system.attackDrain'), n = o.strike && Game.rooms[o.home] ? drain.boostNeed(o) : 0;
+        if (n) out.push({ home: o.home, need: { [drain.BOOST()]: n }, lease: true });
+    }
     return out;
+}
+// What the forming or next squad takes.
+function squadNeed(o) {
+    if (!o.body) return {};
+    const forming = o.squads.find(q => !q.done);
+    return forming ? remainingNeed(o, forming) : boostNeed(o.body);
 }
 // What a forming squad still takes: its members not yet spawned, and the parts not yet boosted.
 function remainingNeed(o, q) {
@@ -914,6 +945,9 @@ function spawnOrder(home) {
             if (looterDue(o)) return { body: looterBody(o), memory: Object.assign({ priority: 'attackLooter', attackRole: 'looter' }, base), name: 'al', order: o };
             continue;
         }
+        // A terminal node strike under way: its creeps leave together (system.attackDrain).
+        const strike = require('system.attackDrain').spawnRequest(o, home);
+        if (strike) return strike;
         // A quad member first; with none to spawn now, a declaimer once his towers are gone (declaimerDue).
         const req = squadRequest(o, home);
         if (req) return req;
@@ -971,6 +1005,7 @@ function spawningFrom(home) {
     return Object.values(orders()).some(o => o.home === home && o.phase === 'assault' && o.squads.some(q => !q.done && q.spawned < 4));
 }
 function spawned(req) {
+    if (req.strike) require('system.attackDrain').spawned(req);
     if (req.squad) {
         req.squad.spawned++;
         req.order.status = 'spawning ' + req.squad.id + ' (' + req.squad.spawned + '/4)';
@@ -1046,6 +1081,8 @@ function summary() {
         if (o.phase === 'camp') continue;
         const pr = o.progress && progressWindow(o.progress);
         lines.push('      body ' + squadText(o.body) + (pr ? '; walls ' + (pr.net > 0 ? 'down ' + short(pr.net) + ' a tick' : 'holding') + ', ' + short(o.progress.dealt || 0) + ' dealt' : ''));
+        const drain = require('system.attackDrain').describe(o);
+        if (drain) lines.push('      ' + drain);
         for (const q of o.squads) {
             const out = squadMembers(q.id), lives = out.map(c => c.ticksToLive).filter(n => n > 0);
             lines.push('      ' + q.id + ': ' + (q.done ? q.phase || 'ready' : 'forming ' + q.spawned + '/4') + (q.spare ? ' (spare)' : '') + ', ' + out.length + ' alive' +
@@ -1081,5 +1118,5 @@ function report(target) {
 }
 
 module.exports = { summary, armSquads, watchScavengers, raiding, raidDue, startRaids, watchGuards, guardsUntil, abreast, outdated, watchDefense, resisted, watchResistance, giveWay, outmatched, quietFor, state, orders, order, command, stop, end, run, spawningFrom, homes, remainingNeed, look, makePlan, shift, closeSide, spawnOrder, spawned, boostNeeds,
-    observeRequest, squadMembers, members, campers, declaimers, looters, looterDue, lootersWanted, looterBody, travelTicks, lead, due, waveOf, liftAvoid, defended, secure, camperDue, declaimerDue, assaultDeclaim, controllerOpen, declaimerRequest, squadRequest, pushedOut, attacked,
-    safeModeLeft, report, countLosses, empireShort, supply, SUPPLY_EVERY, startCamp, watchProgress, progressWindow, progressReport, noProgress, bodyIn, BODY_WAIT, PROGRESS_WINDOW, PROGRESS_EVERY };
+    observeRequest, squadMembers, members, campers, declaimers, looters, looterDue, lootersWanted, looterBody, travelTicks, lead, blocked, due, waveOf, liftAvoid, defended, secure, camperDue, declaimerDue, assaultDeclaim, controllerOpen, declaimerRequest, squadRequest, pushedOut, attacked,
+    nukeIn, nukeSoon, noteNukes, NUKE_CLEAR, squadNeed, safeModeLeft, report, countLosses, empireShort, supply, SUPPLY_EVERY, startCamp, watchProgress, progressWindow, progressReport, noProgress, bodyIn, BODY_WAIT, PROGRESS_WINDOW, PROGRESS_EVERY };

@@ -203,9 +203,24 @@ function world(roomName, opts = {}) {
         set(x, y, v) { if (x >= 0 && y >= 0 && x < 50 && y < 50) this.data[x * 50 + y] = v; }
         clone() { const m = new Matrix(); m.data.set(this.data); return m; }
     }
-    // Dijkstra on one room's matrix (0 = terrain cost).
+    // Dijkstra on one room's matrix (0 = terrain cost). opts.diagonal: of equally short ways, the one that takes its
+    // diagonal steps first (as the game's search did at E23N51).
     function search(start, goals, o = {}) {
         if (!Array.isArray(goals)) goals = [goals];
+        const r = dijkstra(start, goals, o);
+        if (!opts.diagonal || o.flee || !r.path.length) return r;
+        const goal = [{ pos: r.path[r.path.length - 1], range: 0 }];
+        const toward = ([x, y]) => Math.hypot(start.x + x - goal[0].pos.x, start.y + y - goal[0].pos.y);
+        for (const [dx, dy] of STEPS.slice(1).filter(([x, y]) => x && y).sort((a, b) => toward(a) - toward(b))) {
+            const p = new Pos(start.x + dx, start.y + dy, start.roomName);
+            const via = p.getRangeTo(goal[0].pos) < start.getRangeTo(goal[0].pos) && dijkstra(start, [{ pos: p, range: 0 }], o);
+            if (!via || via.path.length !== 1) continue;
+            const rest = dijkstra(p, goal, o);
+            if (!rest.incomplete && via.cost + rest.cost <= r.cost) return { path: via.path.concat(rest.path), cost: r.cost, incomplete: false };
+        }
+        return r;
+    }
+    function dijkstra(start, goals, o = {}) {
         const matrix = o.roomCallback ? o.roomCallback(start.roomName) : null;
         if (matrix === false) return { path: [], incomplete: true };
         const done = p => o.flee ? goals.every(v => p.getRangeTo(v.pos) >= v.range) : goals.some(v => p.getRangeTo(v.pos) <= v.range);
@@ -221,7 +236,7 @@ function world(roomName, opts = {}) {
             if (done(p)) {
                 const path = [];
                 for (let c = k; c !== sk; c = prev[c]) path.unshift(new Pos(Math.floor(c / 50), c % 50, start.roomName));
-                return { path, incomplete: false };
+                return { path, cost: cost[k], incomplete: false };
             }
             for (const [dx, dy] of STEPS.slice(1)) {
                 const nx = x + dx, ny = y + dy;
@@ -3640,4 +3655,90 @@ test('a wall the squad lost every spot at is left alone for a while; one it hold
     assert.equal(pick(), 20);
     for (const k in at) delete at[k];
     assert.equal(pick(), null);
+});
+
+test('a nuke about to land: the squad inside is out before it does, and waits next door until it has', () => {
+    for (const room of ['E25N31', 'E17N43']) {
+        const w = world(room);
+        formed(w);
+        for (let t = 0; t < 3; t++) w.tick();
+        const o = w.g.Memory.attackQuads.orders[room];
+        o.nukes = [w.g.Game.time + 50];
+        const lands = o.nukes[0];
+        const inside = () => w.ours.filter(c => c.hits > 0 && c.room.name === room).length;
+        while (w.g.Game.time < lands - 2) w.tick();
+        assert.equal(inside(), 0, room + ': all out');
+        assert.equal(w.log.deaths, 0, room);
+        while (w.g.Game.time < lands) { w.tick(); assert.equal(inside(), 0, room + ': and not back in'); }
+    }
+});
+
+// E23N51 (2026-12-22, 9568216) as recorded: the walls held, a spare ranged squad makes for the harvesters outside them, in
+// the north-west, from the south-east. The straight way there cuts a corner of his towers' reach: at 19,35 they do 783 a
+// tick on a member, no danger to the walk (all the healing: 1,536) but a threat to stand on (half of it: 768), and the
+// squad stepped onto it and back to 20,36 every other tick for as long as it lived.
+function northbound(defender = [14, 32]) {
+    const body = { tough: 15, ranged: 17, move: 10, heal: 8, tolerance: 5036, feasible: true };
+    const w = world('E23N51', { fixture: 'E23N51-pacing', body, diagonal: true });
+    w.order();
+    const o = w.g.Memory.attackQuads.orders.E23N51, q = o.squads[0];
+    const guard = w.defender(...defender, true);
+    guard.body = Array(40).fill(0).map(() => ({ type: 'ranged_attack', hits: 100, boost: 'XKHO2' })).concat(Array(10).fill(0).map(() => ({ type: 'move', hits: 100, boost: 'XZHO2' })));
+    guard.ticksToLive = 1400;
+    // His harvesters, outside the walls.
+    for (const [x, y] of [[13, 6], [9, 9]]) w.defender(x, y).body = Array(10).fill(0).map(() => ({ type: 'work', hits: 100 }));
+    Object.assign(o, { raid: { since: 1 }, guards: { [guard.id]: w.g.Game.time + 1400 } });
+    o.intel.owner = 'Kalgen';
+    o.plan = { at: w.g.Game.time, size: 2, side: 5, staging: 'E23N50', goal: 'tower', ticks: 8, tolerance: 3737, entry: [8, 47], barriers: [[9, 42, 0]] };
+    w.attack.look = o => { o.intel.at = w.g.Game.time; };
+    Object.assign(q, { spare: 1, size: 4, body, shut: { '9,42': w.g.Game.time } });
+    w.siege.OFFSETS.forEach(([dx, dy], i) => { const c = w.member(i, 20 + dx, 36 + dy, body); c.ticksToLive = 620; });
+    w.g.Game.time++;
+    return { w, o, q, guard };
+}
+test('E23N51: a squad bound past his towers goes round what keeps sending it back, not to and fro at the edge of it for life', () => {
+    const { w, q } = northbound();
+    for (let t = 0; t < 80; t++) w.tick();
+    const at = w.log.positions.map(p => p.split(' ')[0]);
+    const back = at.filter((p, i) => i > 1 && p === at[i - 2] && p !== at[i - 1]).length;
+    assert.ok(back <= 8, back + ' steps straight back: ' + at.slice(0, 30).join(' '));
+    assert.ok((q.backedOff || 0) <= 4, 'driven off ' + q.backedOff + ' times');
+    assert.equal(w.log.deaths, 0);
+    const loose = w.hostiles.filter(h => h.body[0].type === 'work');
+    assert.ok(loose.some(h => h.hits < 5000), 'and works on what is loose: ended at ' + at[at.length - 1]);
+});
+
+test('on the way to a wall too, once one tile has sent it back SENT_MAX times it goes round what sends it back', () => {
+    // As northbound, but what it makes for is a wall: his harvesters' containers walled, nothing loose.
+    const { w, o, q } = northbound();
+    w.hostiles.splice(1);
+    for (const s of w.structures) if (s.structureType === 'container') s.hits = 0;
+    const wall = { id: 'far', structureType: 'rampart', pos: new w.Pos(9, 9, 'E23N51'), hits: 5e6, hitsMax: 5e6, owner: { username: 'Kalgen' }, my: false };
+    w.structures.push(wall);
+    o.plan.barriers = [[9, 9, 0]];
+    delete q.shut;
+    for (let t = 0; t < 80; t++) w.tick();
+    const at = w.log.positions.map(p => p.split(' ')[0]);
+    const back = at.filter((p, i) => i > 1 && p === at[i - 2] && p !== at[i - 1]).length;
+    assert.ok(back >= 4 && back <= 8, back + ' steps straight back: ' + at.slice(0, 40).join(' '));
+    assert.ok(wall.hits < 5e6, 'on the wall: ended at ' + at[at.length - 1]);
+    assert.equal(w.log.deaths, 0);
+});
+
+test('damageCurve is effectiveDamage (but for rounding a half); towerMap follows the towers across ticks', () => {
+    const { h } = setup();
+    const staffing = h.load('defense.staffing'), siege = h.load('combat.siege');
+    for (const tough of [0, 8, 24]) for (const hits of [5000, 4321, 2900, 40]) {
+        const body = Array.from({ length: 50 }, (_, j) => ({ type: j < tough ? 'tough' : 'heal', boost: j < tough ? 'XGHO2' : 'XLHO2', hits: Math.max(0, Math.min(100, hits - (49 - j) * 100)) }));
+        const curve = staffing.damageCurve({ body });
+        for (let raw = 0; raw < 9000; raw += 113) assert.ok(Math.abs(curve(raw) - staffing.effectiveDamage({ body }, raw)) <= 1, tough + ' ' + hits + ' ' + raw);
+    }
+    const at = (towers, refill = 0) => siege.towerMap({ name: 'R', towers, refill })[siege.KEY(20, 20)];
+    const one = [{ x: 20, y: 20, energy: 1000 }];
+    assert.equal(at(one), 600);
+    assert.equal(at(one.concat({ x: 21, y: 20, energy: 1000 })), 1200);
+    assert.equal(at([{ x: 20, y: 20, energy: 0 }]), 0, 'empty, nothing to refill it');
+    assert.equal(at([{ x: 20, y: 20, energy: 0 }], 5000), 600);
+    assert.equal(at([{ x: 20, y: 20, energy: 500, power: 1.5 }]), 900);
+    assert.equal(at(one), 600);
 });

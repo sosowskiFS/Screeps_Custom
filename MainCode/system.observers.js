@@ -48,6 +48,14 @@ function handleRoomOperations(thisRoom) {
     const attackRoom = !hopRoom && Game.time % 20 !== 0 && Memory.observerList[roomName] && Memory.observerList[roomName].length > 0 &&
         require('system.attackQuads').observeRequest(roomName);
     if (attackRoom) operateObserver(roomName, attackRoom);
+    // The rooms around an attack's target that holds out on boosts: their terminal nodes (system.attackDrain).
+    const nodeRoom = !hopRoom && !attackRoom && Game.time % 20 !== 0 && Memory.observerList[roomName] && Memory.observerList[roomName].length > 0 &&
+        require('system.attackDrain').observeRequest(roomName);
+    if (nodeRoom) operateObserver(roomName, nodeRoom);
+    // An idle tick on shardX: rooms further out than the sweep, for players to attack (system.autoAttack).
+    const scanRoom = !hopRoom && !attackRoom && !nodeRoom && Memory.observerList[roomName] && Memory.observerList[roomName].length > 0 &&
+        require('system.autoAttack').observeRequest(roomName);
+    if (scanRoom) operateObserver(roomName, scanRoom);
 
     // Operate observers every 20 ticks
     if (Game.time % 20 === 0 && observationPointer && Memory.observerList[roomName] && Memory.observerList[roomName].length > 0) {

@@ -55,6 +55,27 @@ function effectiveDamage(creep, raw) {
     }
     return raw - Math.round(reduce);
 }
+// effectiveDamage for one creep as it is now, as a function of the raw damage: its body read once, into the few steps
+// it makes (boosted TOUGH, then the rest). For grids asking about thousands of tiles: over a squad's walk the body was
+// read 20,000 times a tick (shardX, 2026-12-22: about 25 ms).
+function damageCurve(creep) {
+    const steps = [];              // [raw damage it soaks, share of it ignored]
+    for (const part of creep.body || []) {
+        const ratio = damageRatio(part), soak = (part.hits || 0) / ratio, last = steps[steps.length - 1];
+        if (last && last[1] === 1 - ratio) last[0] += soak; else steps.push([soak, 1 - ratio]);
+    }
+    while (steps.length && !steps[steps.length - 1][1]) steps.pop();   // nothing ignored from here on
+    return raw => {
+        if (!(raw > 0)) return 0;
+        let left = raw, reduce = 0;
+        for (let i = 0; i < steps.length && left > 0; i++) {
+            const used = Math.min(steps[i][0], left);
+            reduce += used * steps[i][1];
+            left -= used;
+        }
+        return raw - Math.round(reduce);
+    };
+}
 // The raw damage that takes `effective` hits off it this tick (the inverse of effectiveDamage).
 function rawNeeded(creep, effective) {
     if (!(effective > 0)) return 0;
@@ -329,5 +350,5 @@ function rangedDamage(body) {
     return body.filter(p => p === RANGED_ATTACK).length * RANGED_POWER;
 }
 
-module.exports = { needed, boostShortfall, plan, spotTable, towerDamage, effectiveDamage, rawNeeded, rangedDamage,
+module.exports = { needed, boostShortfall, plan, spotTable, towerDamage, effectiveDamage, damageCurve, rawNeeded, rangedDamage,
     MARGIN, MAX_DEFENDERS, REGION, HOLD_DEFENDERS, HOLD_MAX };
