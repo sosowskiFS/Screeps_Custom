@@ -142,8 +142,10 @@ function findNewTarget(creep, creepEnergy, repairRange) {
                     //If using last bit of energy this tick, find new target
                     if (thisStructure.hits < thisStructure.hitsMax && getEnergyCarry(creep) > 0) {
                         let repairResult = creep.repair(thisStructure);
+                        const settleReach = (x, y) => Math.max(Math.abs(x - thisStructure.pos.x), Math.abs(y - thisStructure.pos.y)) <= (repairRange || 1);
                         if (repairResult == ERR_NOT_IN_RANGE) {
-                            creep.travelTo(thisStructure, {
+                            // (on its way round to a free tile in reach of it: carry on, room.chokepoints.settling)
+                            if (!require('room.chokepoints').settling(creep, settleReach)) creep.travelTo(thisStructure, {
                                 maxRooms: 1,
                                 range: repairRange
                             });

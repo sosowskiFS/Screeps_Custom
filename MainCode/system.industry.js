@@ -152,8 +152,18 @@ function manageLinkOperations(thisRoom) {
     return require('system.links').runLinks(thisRoom);
 }
 
+// Until when every lab that reacts is on cooldown (heap, room -> { until, p: the product }): a T3 reaction leaves 60 ticks and
+// more, and the whole check ran every tick (shard2: 7.6 CPU). LAB_LOOK ticks at most, so a lab joining them waits no longer.
+const LAB_LOOK = 10;
+const cooling = Object.create(null);
 function manageLabOperations(thisRoom) {
     const roomName = thisRoom.name;
+    const wait = cooling[roomName];
+    if (wait && Game.time < wait.until && Game.time > wait.at) {
+        const now = labPlanner.jobFor(roomName);
+        if (now && now.p === wait.p) return;
+    }
+    delete cooling[roomName];
     const labIds = Memory.labList[roomName];
 
     if (!labIds || labIds.length < 6) return;
@@ -184,7 +194,9 @@ function manageLabOperations(thisRoom) {
     }
 
     // Run reactions in output labs
+    let next = Infinity;
     for (let outputLab of outputLabs) {
+        next = Math.min(next, outputLab.cooldown || 0);
         if (outputLab.cooldown == 0 &&
             inputLabs[0].mineralAmount >= LAB_REACTION_AMOUNT &&
             inputLabs[1].mineralAmount >= LAB_REACTION_AMOUNT &&
@@ -193,6 +205,7 @@ function manageLabOperations(thisRoom) {
             outputLab.runReaction(inputLabs[0], inputLabs[1]);
         }
     }
+    if (outputLabs.length && next > 1) cooling[roomName] = { at: Game.time, until: Game.time + Math.min(next, LAB_LOOK), p: job.p };
 }
 
 function managePowerSpawnOperations(thisRoom) {

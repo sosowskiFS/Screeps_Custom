@@ -37,6 +37,32 @@ function enclosure(room, pos) {
     }
     return spawns;
 }
+// On its tile with every neighbour solid: it can't walk anywhere, and a trip is a path search every tick for
+// nothing (shard2 E12N15, for a tower two tiles off). Looked at again every WALLED_RECHECK ticks (heap).
+const WALLED_RECHECK = 50;
+const walled = Object.create(null);
+function walledIn(creep) {
+    if (!creep.memory.atSpot || !creep.room || typeof creep.room.getTerrain !== 'function' || typeof creep.room.lookForAt !== 'function') return false;
+    const key = creep.room.name + ':' + creep.pos.x + ',' + creep.pos.y;
+    const known = walled[key];
+    if (known && Game.time - known.t < WALLED_RECHECK) return known.in;
+    walled[key] = { t: Game.time, in: !!enclosure(creep.room, creep.pos) };
+    return walled[key].in;
+}
+// A tower short of energy that a supplier on the Supply tile can't reach: the distributor's
+// (creep.distributor). It stood full beside E12N15's empty one, in a room under attack. Null when there is none.
+const STRAY_FREE = 300;       // worth a distributor's trip
+function strayTower(room) {
+    const needing = (Memory.towerNeedEnergy && Memory.towerNeedEnergy[room.name]) || [];
+    const flag = needing.length ? Game.flags[room.name + 'Supply'] : null;
+    if (!flag || !flag.pos) return null;
+    for (const id of needing) {
+        const t = Game.getObjectById(id);
+        if (t && t.pos && t.store && t.store.getFreeCapacity(RESOURCE_ENERGY) >= STRAY_FREE &&
+            Math.max(Math.abs(t.pos.x - flag.pos.x), Math.abs(t.pos.y - flag.pos.y)) > 1) return t;
+    }
+    return null;
+}
 function freeSpot(creep, flag) {
     if (!flag || (creep.pos.x === flag.pos.x && creep.pos.y === flag.pos.y)) return false;
     const room = Game.rooms[flag.pos.roomName];
@@ -95,7 +121,7 @@ function helps(room) {
 // energy to (a distributor's structureTarget). True when it took the tick.
 function fillSinks(creep) {
     const room = creep.room;
-    if (!helps(room) || room.energyAvailable >= room.energyCapacityAvailable) { delete creep.memory.fillTarget; return false; }
+    if (!helps(room) || room.energyAvailable >= room.energyCapacityAvailable || walledIn(creep)) { delete creep.memory.fillTarget; return false; }
     const runtimeCache = require('runtime.cache');
     let target = creep.memory.fillTarget && Game.getObjectById(creep.memory.fillTarget);
     if (!target || target.store.getFreeCapacity(RESOURCE_ENERGY) <= 0) {
@@ -212,7 +238,7 @@ var creep_supplier = {
             const beside = creep.pos.isNearTo ? needing.map(id => Game.getObjectById(id)).find(t => t && t.pos && creep.pos.isNearTo(t)) : null;
             var target = beside || Game.getObjectById(needing[0]);
             if (target) {
-                if (creep.transfer(target, RESOURCE_ENERGY) == ERR_NOT_IN_RANGE) {
+                if (creep.transfer(target, RESOURCE_ENERGY) == ERR_NOT_IN_RANGE && !walledIn(creep)) {
                     creep.travelTo(target);
                 }
             } else {
@@ -225,6 +251,8 @@ var creep_supplier = {
 
 module.exports = creep_supplier;
 module.exports.freeSpot = freeSpot;
+module.exports.walledIn = walledIn;
+module.exports.strayTower = strayTower;
 module.exports.lockedOut = lockedOut;
 module.exports.enclosure = enclosure;
 module.exports.fillSinks = fillSinks;

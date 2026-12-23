@@ -10,6 +10,9 @@
 // World, runtime.world) everything is a no-op.
 let local = null;
 const remote = { tick: -1, data: Object.create(null) };
+// Each shard's string as last read, and what it parsed to: they publish every 10 ticks or so, and were parsed every tick
+// (shard3, with nothing to guard: 0.4 CPU). What get() returns is shared between ticks: read only.
+const parsed = Object.create(null);
 
 function available() {
     return typeof InterShardMemory !== 'undefined' && require('runtime.world').multiShard();
@@ -59,7 +62,8 @@ function get(shard, key) {
         } catch (e) {
             raw = null;
         }
-        remote.data[shard] = parse(raw);
+        const last = parsed[shard];
+        remote.data[shard] = last && last.raw === raw ? last.data : (parsed[shard] = { raw, data: parse(raw) }).data;
     }
     return remote.data[shard][key];
 }
@@ -68,6 +72,7 @@ function get(shard, key) {
 function reset() {
     local = null;
     remote.tick = -1;
+    for (const shard in parsed) delete parsed[shard];
 }
 
 module.exports = { available, get, getLocal, setLocal, reset };

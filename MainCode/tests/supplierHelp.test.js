@@ -61,3 +61,33 @@ test('a tower needing energy still comes first', () => {
     assert.deepEqual(h.gave, ['near']);
     assert.equal(h.creep.memory.fillTarget, undefined, 'not the extension fill');
 });
+
+// shard2 E12N15 under attack: a tower two tiles from the Supply tile stood empty. Its supplier, walled in on the
+// tile, searched a path to it every tick, and a full distributor waited right beside it.
+test('a supplier walled in on its tile goes nowhere; the tower it cannot reach is the distributor\'s', () => {
+    const h = harness(), g = h.context;
+    h.load('runtime.memory').ensureInitialized();
+    g.Memory.roomsUnderAttack = ['R'];
+    g.Memory.towerNeedEnergy = { R: ['core', 'stray'] };
+    g.Game.flags = { RSupply: { pos: { x: 15, y: 38, roomName: 'R', lookFor: () => [] } } };
+    const tower = (id, x, free) => ({ id, pos: { x, y: 38 }, store: { getFreeCapacity: () => free } });
+    const towers = { core: tower('core', 16, 800), stray: tower('stray', 17, 1000) };
+    g.Game.getObjectById = id => towers[id] || null;
+    let open = false;
+    const room = { name: 'R', energyAvailable: 1300, energyCapacityAvailable: 1300, controller: { my: true, level: 8 },
+        getTerrain: () => ({ get: () => (open ? 0 : g.TERRAIN_MASK_WALL) }), lookForAt: () => [], find: () => [] };
+    const supplier = h.load('creep.supplier');
+    assert.equal(supplier.strayTower(room), towers.stray);
+    towers.stray.store.getFreeCapacity = () => 200;
+    assert.equal(supplier.strayTower(room), null, 'nearly full: not worth the trip');
+    g.Memory.towerNeedEnergy.R = ['stray'];
+    const went = [];
+    const creep = { name: 's', room, memory: { priority: 'supplier', spot: '15,38', atSpot: true, deathWarn: 0 }, ticksToLive: 1000, carry: { energy: 250 },
+        store: { getFreeCapacity: () => 0 }, pos: { x: 15, y: 38, lookFor: () => [], isNearTo: () => false }, travelTo: t => went.push(t.id), transfer: () => g.ERR_NOT_IN_RANGE };
+    supplier.run(creep);
+    assert.deepEqual(went, [], 'walled in');
+    open = true;
+    g.Game.time += 60;
+    supplier.run(creep);
+    assert.deepEqual(went, ['stray'], 'open ground: it walks there as before');
+});

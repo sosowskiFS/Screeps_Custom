@@ -201,37 +201,44 @@ function terminalBalance(room) {
     if (!t || !s || t.my === false) return null;
     const market = require('runtime.world').sellsTradeGoods();
     const keep = res => (res === RESOURCE_ENERGY ? TERMINAL_ENERGY : tradeGood(res) && market ? Infinity : TERMINAL_STOCK);
-    const storageRoom = res => res === RESOURCE_ENERGY
-        ? free(s) - STORAGE_FREE_MIN
-        : Math.min(free(s) - STORAGE_FREE_MIN, STORAGE_GOODS_CAP - goods(s.store));
+    const spare = free(s) - STORAGE_FREE_MIN;
+    let goodsRoom;
+    const storageRoom = res => {
+        if (res === RESOURCE_ENERGY) return spare;
+        if (goodsRoom === undefined) goodsRoom = STORAGE_GOODS_CAP - goods(s.store);
+        return Math.min(spare, goodsRoom);
+    };
     let best = null;
-    for (const res in t.store) {
-        const excess = (t.store[res] || 0) - keep(res);
+    const held = t.store, stored = s.store;     // (each .store builds a Store anew)
+    for (const res in held) {
+        const excess = (held[res] || 0) - keep(res);
         if (excess < MIN_MOVE) continue;
         if (res === RESOURCE_ENERGY && require('creep.logistics').reverses(room, t, s)) continue;
         const amount = Math.min(excess, storageRoom(res));
         if (amount >= MIN_MOVE && (!best || amount > best.amount)) best = { from: t, to: s, resource: res, amount };
     }
     if (best) return best;
-    if (free(t) < TERMINAL_FREE_TARGET) return null;
+    const freeThere = free(t);
+    if (freeThere < TERMINAL_FREE_TARGET) return null;
     if (require('base.migrate').evacuating(t)) return null;   // being emptied to move: no top-ups
     // Minerals first, energy last (and only up to TERMINAL_ENERGY_LOW + 10000: the distributor moves
     // terminal energy above 31k back to a storage under 250k, so a higher top-up would ping-pong).
-    const order = Object.keys(s.store).filter(r => r !== RESOURCE_ENERGY).concat([RESOURCE_ENERGY]);
+    const order = Object.keys(stored).filter(r => r !== RESOURCE_ENERGY).concat([RESOURCE_ENERGY]);
+    let energyGoal;
     for (const res of order) {
         if (res === RESOURCE_POWER || (tradeGood(res) && !market)) continue;
-        const have = t.store[res] || 0;
+        const have = held[res] || 0;
         // Energy: TERMINAL_ENERGY_LOW + 10000 ready to send, more while the shard is on watch
         // (system.siegeWatch.terminalEnergyGoal: the distributors leave that much in the terminal).
-        const energyGoal = require('system.siegeWatch').terminalEnergyGoal(room);
+        if (res === RESOURCE_ENERGY) energyGoal = require('system.siegeWatch').terminalEnergyGoal(room);
         const low = res === RESOURCE_ENERGY ? energyGoal - 10000 : TERMINAL_STOCK / 2;
         const target = res === RESOURCE_ENERGY ? energyGoal : TERMINAL_STOCK;
         if (have >= low) continue;
         // Energy only from a storage at TERMINAL_FIRST_BELOW or more: under it every role draws on
         // the terminal first, so a top-up only went straight back out (creep.logistics.reverses).
-        if (res === RESOURCE_ENERGY && (s.store[RESOURCE_ENERGY] || 0) < require('creep.logistics').TERMINAL_FIRST_BELOW) continue;
+        if (res === RESOURCE_ENERGY && (stored[RESOURCE_ENERGY] || 0) < require('creep.logistics').TERMINAL_FIRST_BELOW) continue;
         if (res === RESOURCE_ENERGY && require('creep.logistics').reverses(room, s, t)) continue;
-        const amount = Math.min(s.store[res] || 0, target - have, free(t) - TERMINAL_FREE_TARGET / 2);
+        const amount = Math.min(stored[res] || 0, target - have, freeThere - TERMINAL_FREE_TARGET / 2);
         if (amount >= MIN_MOVE) return { from: s, to: t, resource: res, amount };
     }
     return null;

@@ -179,11 +179,7 @@ function loadForTrip(creep) {
 
 function handleMovementCoordination(creep) {
     // Listen for other creeps needing to move
-    let talkingCreeps = creep.pos.findInRange(FIND_MY_CREEPS, 1, {
-        filter: (thisCreep) => (creep.id != thisCreep.id && thisCreep.saying &&
-                              thisCreep.saying != "\u261D\uD83D\uDE3C" &&
-                              thisCreep.saying != "\uD83D\uDC4C\uD83D\uDE39")
-    });
+    let talkingCreeps = require('traveler').Traveler.talkers(creep);
 
     if (talkingCreeps.length) {
         let coords = talkingCreeps[0].saying.split(";");
@@ -194,25 +190,6 @@ function handleMovementCoordination(creep) {
             let thisDirection = creep.pos.getDirectionTo(talkingCreeps[0].pos);
             creep.move(thisDirection);
             creep.say("\uD83D\uDCA6", true);
-        }
-    }
-
-    // Also listen for power creeps if there's a room operator
-    if (Game.flags[creep.room.name + "RoomOperator"]) {
-        talkingCreeps = creep.pos.findInRange(FIND_MY_POWER_CREEPS, 1, {
-            filter: (thisCreep) => (creep.id != thisCreep.id && thisCreep.saying)
-        });
-
-        if (talkingCreeps.length) {
-            let coords = talkingCreeps[0].saying.split(";");
-            if (coords.length == 2 &&
-                creep.pos.x == parseInt(coords[0]) &&
-                creep.pos.y == parseInt(coords[1])) {
-                // Standing in the way of a power creep
-                let thisDirection = creep.pos.getDirectionTo(talkingCreeps[0].pos);
-                creep.move(thisDirection);
-                creep.say("\uD83D\uDCA6", true);
-            }
         }
     }
 }

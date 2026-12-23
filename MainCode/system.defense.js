@@ -31,14 +31,14 @@ function armedHostile(creep) {
 // Towers by owned room, from the per-tick structure cache. It used to filter every structure of the
 // account (Game.structures) every tick to find them.
 function ownedTowers() {
-    const towers = [];
+    const out = [];
     for (const name in Game.rooms) {
         const room = Game.rooms[name];
         if (!room.controller || !room.controller.my) continue;
-        const found = runtimeCache.find(room, FIND_MY_STRUCTURES, { filter: { structureType: STRUCTURE_TOWER } });
-        for (const t of found) towers.push(t);
+        const towers = runtimeCache.find(room, FIND_MY_STRUCTURES, { filter: { structureType: STRUCTURE_TOWER } });
+        if (towers.length) out.push({ room, towers });
     }
-    return towers;
+    return out;
 }
 
 // A room with nothing for its towers this tick: no hostile creep or power creep (allies aside), not on
@@ -57,35 +57,32 @@ function quietRoom(room) {
     return true;
 }
 
+// Rooms whose towers may have used energy since their list of towers to fill was last kept (heap): in a quiet room they do
+// nothing, so with that list empty and nothing done last time there is nothing to note.
+const settled = Object.create(null);
+
 function handleTowersAndRooms() {
-    pruneAttackLists();
-    var towers = ownedTowers();
-    if (towers.length) {
-        var roomIntel = {};
-        const quiet = {};
-        const idle = {};
-        // Tower targeting, healing, repair and room threat handling are charged to the tower's room.
-        const cpu = roomCpu.timer();
-        for (var y = 0; y < towers.length; y++) {
-            if (towers[y].room.controller.owner && towers[y].room.controller.owner.username == "Montblanc") {
-                const roomName = towers[y].room.name;
-                if (quiet[roomName] === undefined) quiet[roomName] = quietDecoy(towers[y].room);
-                if (quiet[roomName]) continue;
-                if (idle[roomName] === undefined) {
-                    idle[roomName] = quietRoom(towers[y].room) && Game.time % tower_Operate.repairDelay(towers[y].room, null) !== 0;
-                }
-                if (idle[roomName]) {
-                    tower_Operate.noteEnergy(towers[y]);
-                    cpu.lap(roomName);
-                    continue;
-                }
-                if (!roomIntel[roomName]) {
-                    roomIntel[roomName] = require('runtime.profile').measure('room.towerIntel', () => processTowerRoom(towers[y]));
-                }
-                require('runtime.profile').measure('room.towers', () => tower_Operate.run(towers[y], Memory.attackDuration, y, roomIntel[roomName]));
-                cpu.lap(roomName);
+    require('runtime.profile').measure('def.lists', pruneAttackLists);
+    // Tower targeting, healing, repair and room threat handling are charged to the tower's room.
+    const cpu = roomCpu.timer(), profile = require('runtime.profile');
+    let y = 0;
+    for (const { room, towers } of ownedTowers()) {
+        const roomName = room.name, first = y;
+        y += towers.length;
+        if (quietDecoy(room)) continue;
+        if (profile.measure('def.quiet', () => quietRoom(room)) && Game.time % tower_Operate.repairDelay(room, null) !== 0) {
+            const list = Memory.towerNeedEnergy[roomName];
+            if (!settled[roomName] || !list || list.length) {
+                for (const tower of towers) tower_Operate.noteEnergy(tower, roomName);
+                settled[roomName] = true;
             }
+            cpu.lap(roomName);
+            continue;
         }
+        settled[roomName] = false;
+        const intel = profile.measure('room.towerIntel', () => processTowerRoom(towers[0]));
+        towers.forEach((tower, i) => profile.measure('room.towers', () => tower_Operate.run(tower, Memory.attackDuration, first + i, intel)));
+        cpu.lap(roomName);
     }
 }
 

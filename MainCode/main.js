@@ -57,6 +57,7 @@ const phases = [
     ['tabTrade', () => require('system.tabTrade').run()],   // allies (TabTrade, segment 99): last, after every other terminal send
 ];
 module.exports.loop = function () {
+    const started = Game.cpu.getUsed ? Game.cpu.getUsed() : 0;   // what the engine spent before our code
     memory.ensureInitialized();
     heapMemory.attach();   // rebuildable caches live in heap only (runtime.heapMemory)
     segments.attach();     // big, rarely read keys live in RawMemory segments (runtime.segments)
@@ -70,6 +71,7 @@ module.exports.loop = function () {
     market.handleCPUUnlocking();
     metrics.runPhases(phases);
     // Only with a full bucket, nothing shed, CPU comfortably under the limit and no fight on.
+    require('runtime.profile').record('tick.start', started);
     governor.maybeGeneratePixel();
     metrics.cleanupTickMemory();
     metrics.updateCPUAverages();

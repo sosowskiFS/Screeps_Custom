@@ -118,9 +118,7 @@ var creep_upgrader = {
 
         // Only creeps standing still next to others can be in someone's way.
         if (Game.time % 5 == 0 && !attemptedTravel && !creep.memory.onPoint) {
-            let talkingCreeps = creep.pos.findInRange(FIND_MY_CREEPS, 1, {
-                filter: (thisCreep) => (creep.id != thisCreep.id && thisCreep.saying && thisCreep.saying.indexOf(";") > 0)
-            });
+            let talkingCreeps = require('traveler').Traveler.talkers(creep);
             if (talkingCreeps.length) {
                 let coords = talkingCreeps[0].saying.split(";");
                 if (coords.length == 2 && creep.pos.x == parseInt(coords[0]) && creep.pos.y == parseInt(coords[1])) {

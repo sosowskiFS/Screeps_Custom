@@ -77,3 +77,48 @@ test('a creep waiting beside the storage or terminal goes to the nearest free ti
     assert.equal(chokes.clearTile(op, () => false), false);
     assert.deepEqual(trips, []);
 });
+
+// shard2 E18N26, E42N31, shard1 E24N58, shardX E27N39: the way to the free tile left the distributor's idle range,
+// it walked back into range, and round again, two tiles for good.
+test('a creep clearing a tile keeps to the tile it picked until it stands on it', () => {
+    const trips = [];
+    const op = { name: 'op', my: true, pos: { x: 12, y: 12 }, memory: {}, travelTo: p => { trips.push([p.x, p.y]); return 0; } };
+    const { g, room, chokes } = corridorRoom({ creeps: [op] });
+    g.RoomPosition = function (x, y, r) { this.x = x; this.y = y; this.roomName = r; };
+    room.storage = { my: true, pos: { x: 12, y: 11 } };
+    assert.equal(chokes.settling(op), false, 'nothing picked yet');
+    assert.equal(chokes.clearTile(op), true);
+    const to = trips[0];
+    op.pos = { x: 13, y: 13 };
+    g.Game.time++;
+    assert.equal(chokes.settling(op), true);
+    assert.deepEqual(trips[1], to, 'the same tile');
+    assert.equal(chokes.settling(op, () => false), false, 'no longer fits its work: dropped');
+    // Arrived: done.
+    op.pos = { x: 12, y: 12 };
+    chokes.clearTile(op);
+    op.pos = { x: to[0], y: to[1] };
+    g.Game.time++;
+    assert.equal(chokes.settling(op), false);
+    // Never gets there: another tile instead of trying for good.
+    op.pos = { x: 12, y: 12 };
+    chokes.clearTile(op);
+    let n = 0;
+    while (n < 50) { g.Game.time++; if (!chokes.settling(op)) break; n++; }
+    assert.equal(n, 20);
+    assert.equal(chokes.clearTile(op), true);
+    assert.notDeepEqual(trips[trips.length - 1], to, 'not that one again');
+});
+
+// shard2 E42N31: the nearest tile as the crow flies was round the back, past a parked creep.
+test('the tile a creep clears to is near in steps, not across a wall', () => {
+    const trips = [];
+    const op = { name: 'op', my: true, pos: { x: 15, y: 14 }, memory: {}, travelTo: p => { trips.push([p.x, p.y]); return 0; } };
+    const plug = { name: 'plug', my: true, pos: { x: 15, y: 15 }, memory: {} };
+    const { g, room, chokes } = corridorRoom({ creeps: [op, plug] });
+    g.RoomPosition = function (x, y, r) { this.x = x; this.y = y; this.roomName = r; };
+    room.storage = { my: true, pos: { x: 15, y: 13 } };
+    assert.equal(chokes.clearTile(op, (x, y) => y >= 18), false, 'only past the creep in the single-file way: stays');
+    assert.equal(chokes.clearTile(op), true);
+    assert.ok(trips[0][1] <= 14 && Math.abs(trips[0][0] - 15) >= 2, JSON.stringify(trips[0]));
+});

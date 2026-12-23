@@ -195,9 +195,38 @@ function serviceTile(room, x, y) {
     return false;
 }
 
-// On a service tile (or a choke): go to the nearest free tile within CLEAR_RANGE that is neither and still fits
-// its work (fits(x, y)), off the roads first. Returns true when it is moving off.
-const CLEAR_RANGE = 4;
+// On a service tile (or a choke): go to the nearest free tile, in steps round the creeps in the way, that is
+// neither and still fits its work (fits(x, y)), off the roads first. Returns true when it is moving off.
+// The tile picked is kept (settling) until the creep stands on it. The way there can leave its range, and a caller
+// that walks back into range first turned it round every other tick: shard2 E18N26, E42N31, shard1 E24N58 and
+// shardX E27N39 each had an idle distributor stepping between two tiles for good, a path search every tick.
+const CLEAR_STEPS = 8;
+const SETTLE_TICKS = 20;         // not there after this long: another tile...
+const SETTLE_AVOID = 100;        // ...and not that one again for this long
+const SETTLE_GAP = 4;            // ticks it may miss in between (the CPU governor) and still be on its way
+const heading = new Map();       // heap: creep name -> { x, y, room, until, last } while on its way
+const avoided = new Map();       // heap: creep name -> { t: tile it could not get to, until }
+function occupied(room, x, y) {
+    return room.lookForAt(LOOK_CREEPS, x, y).length > 0 || (typeof LOOK_POWER_CREEPS !== 'undefined' && room.lookForAt(LOOK_POWER_CREEPS, x, y).length > 0);
+}
+function settling(creep, fits = () => true) {
+    const h = creep && heading.get(creep.name);
+    if (!h) return false;
+    const { room, pos } = creep;
+    if ((pos.x === h.x && pos.y === h.y) || room.name !== h.room || Game.time - h.last > SETTLE_GAP || !fits(h.x, h.y) || occupied(room, h.x, h.y)) {
+        heading.delete(creep.name);
+        return false;
+    }
+    if (Game.time > h.until) {
+        heading.delete(creep.name);
+        if (avoided.size > 500) avoided.clear();
+        avoided.set(creep.name, { t: h.x * 50 + h.y, until: Game.time + SETTLE_AVOID });
+        return false;
+    }
+    h.last = Game.time;
+    creep.travelTo(new RoomPosition(h.x, h.y, h.room), { maxRooms: 1, range: 0, ignoreRoads: true });
+    return true;
+}
 function clearTile(creep, fits = () => true) {
     const room = creep && creep.room;
     if (!room || !creep.pos || creep.fatigue > 0 || creep.spawning) return false;
@@ -205,19 +234,25 @@ function clearTile(creep, fits = () => true) {
     if (!entry) return false;
     const here = creep.pos.x * 50 + creep.pos.y;
     if (!serviceTile(room, creep.pos.x, creep.pos.y) && !entry.cut[here]) return false;
-    let best = null;
-    for (let r = 1; r <= CLEAR_RANGE && !best; r++) {
-        for (let dx = -r; dx <= r; dx++) for (let dy = -r; dy <= r; dy++) {
-            if (Math.max(Math.abs(dx), Math.abs(dy)) !== r) continue;
-            const x = creep.pos.x + dx, y = creep.pos.y + dy;
-            if (x < 1 || y < 1 || x > 48 || y > 48) continue;
-            const t = x * 50 + y;
-            if (!entry.walkable[t] || entry.cut[t] || serviceTile(room, x, y) || !fits(x, y)) continue;
-            if (room.lookForAt(LOOK_CREEPS, x, y).length || (typeof LOOK_POWER_CREEPS !== 'undefined' && room.lookForAt(LOOK_POWER_CREEPS, x, y).length)) continue;
+    const not = avoided.get(creep.name), avoid = not && not.until > Game.time ? not.t : -1;
+    let best = null, layer = [here];
+    const been = new Set(layer);
+    for (let step = 1; step <= CLEAR_STEPS && layer.length && !best; step++) {
+        const next = [];
+        for (const from of layer) for (const [dx, dy] of OFFSETS) {
+            const x = Math.floor(from / 50) + dx, y = from % 50 + dy, t = x * 50 + y;
+            if (x < 1 || y < 1 || x > 48 || y > 48 || been.has(t)) continue;
+            been.add(t);
+            if (!entry.walkable[t] || occupied(room, x, y)) continue;
+            next.push(t);
+            if (t === avoid || entry.cut[t] || serviceTile(room, x, y) || !fits(x, y)) continue;
             if (!best || entry.road[t] < best.road) best = { x, y, road: entry.road[t] };
         }
+        layer = next;
     }
     if (!best) return false;
+    if (heading.size > 500) heading.clear();   // creeps long dead
+    heading.set(creep.name, { x: best.x, y: best.y, room: room.name, until: Game.time + SETTLE_TICKS, last: Game.time });
     creep.travelTo(new RoomPosition(best.x, best.y, room.name), { maxRooms: 1, range: 0, ignoreRoads: true });
     return true;
 }
@@ -228,4 +263,4 @@ function inRangeOf(target, range) {
     return (x, y) => !!p && Math.max(Math.abs(x - p.x), Math.abs(y - p.y)) <= range;
 }
 
-module.exports = { walkable, isChoke, chokes, cutTiles, grids, stepOff, inRangeOf, serviceTile, clearTile };
+module.exports = { walkable, isChoke, chokes, cutTiles, grids, stepOff, inRangeOf, serviceTile, clearTile, settling };

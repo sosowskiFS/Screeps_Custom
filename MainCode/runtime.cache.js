@@ -58,6 +58,44 @@ function homeCreeps(roomName) {
     }
     return data.homes[roomName] || [];
 }
+// Our quad creeps (guard and attack squads), once a tick: the guard and boost code asked every creep of the shard for its
+// memory a dozen times a tick (shard2, 394 creeps: about 8 CPU). Recounted if creeps came or went meanwhile. Read only.
+function squadCreeps() {
+    const data = current(), n = Object.keys(Game.creeps).length;
+    if (!data.squads || data.squadsOf !== Game.creeps || data.squadsN !== n) {
+        data.squads = [];
+        for (const name in Game.creeps) {
+            const creep = Game.creeps[name], m = creep.memory;
+            if (m && (m.guardSquad || m.attackSquad)) data.squads.push(creep);
+        }
+        data.squadsOf = Game.creeps;
+        data.squadsN = n;
+    }
+    return data.squads;
+}
+// A creep became one of a squad mid-tick (its memory came with it from another shard).
+function squadsChanged() { current().squads = null; }
+// Our spawns by room, once a tick. Read only.
+function spawnsOf(roomName) {
+    const data = current(), n = Object.keys(Game.spawns).length;
+    if (!data.spawns || data.spawnsOf !== Game.spawns || data.spawnsN !== n) {
+        data.spawns = Object.create(null);
+        for (const name in Game.spawns) {
+            const spawn = Game.spawns[name], at = spawn.room.name;
+            (data.spawns[at] || (data.spawns[at] = [])).push(spawn);
+        }
+        data.spawnsOf = Game.spawns;
+        data.spawnsN = n;
+    }
+    return data.spawns[roomName] || [];
+}
+// structure.isActive() without the engine's walk over every object of the room (it ranks the structures of the type by
+// their distance to the controller): at RCL8 every structure the level allows is active.
+function active(structure) {
+    const c = structure.room && structure.room.controller;
+    if (c && c.my && c.level >= 8) return true;
+    return typeof structure.isActive !== 'function' || structure.isActive();
+}
 function marketOrders(resourceType, type, predicate) {
     if (!require('runtime.world').market()) return [];   // Seasonal World: no orders to trade with
     const orders = current().orders;
@@ -90,8 +128,20 @@ function pendingCreeps(roomName) {
     const pending = current().pending;
     return roomName ? pending.filter(g => g.room && g.room.name === roomName) : pending.slice();
 }
+// A room's neighbours by exit direction (Game.map.describeExits): the map never changes, and this is asked for
+// every room with creeps in it every tick (combat.tactics.threatsAround). Read only.
+const exitsOfRoom = Object.create(null);
+const NO_EXITS = Object.freeze({});
+function exitsOf(roomName) {
+    const describe = Game.map && Game.map.describeExits;
+    if (typeof describe !== 'function') return NO_EXITS;
+    const known = exitsOfRoom[roomName];
+    if (known) return known;
+    const exits = Game.map.describeExits(roomName);
+    return exits ? (exitsOfRoom[roomName] = exits) : NO_EXITS;
+}
 function invalidateRoom(roomName) {
     delete current().rooms[roomName];
     delete current().roomCreeps[roomName];
 }
-module.exports = { current, find, findShared, homeCreeps, marketOrders, invalidateRoom, notePending, pendingCreeps };
+module.exports = { current, find, findShared, homeCreeps, squadCreeps, squadsChanged, spawnsOf, active, exitsOf, marketOrders, invalidateRoom, notePending, pendingCreeps };

@@ -342,8 +342,14 @@ test('on the way to a room with a threat, guards gather first: the one ahead wai
     assert.deepEqual(plain(mate.intents.map(i => i[0])), ['travelTo']);
     // Together: both go in.
     mate.pos = b.pos(5, 25, 'E1N1');
+    // 5 apart is near enough to go on as they are, but not to set off after gathering: apart again at the first
+    // bend, they turned back for good (shard2 E57N39).
+    assert.equal(b.tactics.rally(mate), true, 'still closing up');
+    mate.pos = b.pos(8, 25, 'E1N1');
     assert.equal(b.tactics.rally(a), false);
     assert.equal(b.tactics.rally(mate), false);
+    mate.pos = b.pos(5, 25, 'E1N1');
+    assert.equal(b.tactics.rally(mate), false, 'on the way, 5 apart is still together');
     // A teammate still spawning is waited for, up to RALLY_MAX.
     mate.spawning = true;
     assert.equal(b.tactics.rally(a), true);

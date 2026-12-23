@@ -40,7 +40,8 @@ var creep_baseOp = {
         }
 
         const totalOps = creep.store[RESOURCE_OPS] || 0;
-        const threats = reachingThreats(creep);
+        const measure = require('runtime.profile').measure;
+        const threats = measure('op.threats', () => reachingThreats(creep));
 
         // Renewal first, unless that means walking into a fight (still renew when nearly dead).
         if (creep.ticksToLive <= 250 && Memory.powerSpawnList[creep.room.name] && (!threats.length || creep.ticksToLive < 60)) {
@@ -53,7 +54,7 @@ var creep_baseOp = {
 
         const underAttack = Memory.roomsUnderAttack.indexOf(creep.room.name) !== -1;
         if (!creep.memory.jobFocus && (underAttack || Game.time >= (creep.memory.nextJobCheck || 0))) {
-            creep.memory.jobFocus = findNeededWork(creep, totalOps);
+            creep.memory.jobFocus = measure('op.find', () => findNeededWork(creep, totalOps));
             if (creep.memory.jobFocus) {
                 creep.memory.structureTarget = undefined;
             } else {
@@ -105,7 +106,7 @@ var creep_baseOp = {
                 usedPower = !!creep._usedPower;
                 break;
             default:
-                handleBusyWork(creep);
+                measure('op.busy', () => handleBusyWork(creep));
                 break;
         }
         if (completed) {
@@ -121,9 +122,11 @@ var creep_baseOp = {
             creep.usePower(PWR_GENERATE_OPS);
         }
 
-        handleMovementCoordination(creep);
-        handleRoomPowerEnable(creep);
-        handleHostileAvoidance(creep, threats);
+        measure('op.after', () => {
+            handleMovementCoordination(creep);
+            handleRoomPowerEnable(creep);
+            handleHostileAvoidance(creep, threats);
+        });
     }
 };
 
@@ -620,9 +623,7 @@ function fillStorage(creep) {
 }
 
 function handleMovementCoordination(creep) {
-    const talkingCreeps = creep.pos.findInRange(FIND_MY_CREEPS, 1, {
-        filter: (thisCreep) => (creep.id != thisCreep.id && thisCreep.saying && thisCreep.saying.indexOf(';') > 0)
-    });
+    const talkingCreeps = require('traveler').Traveler.talkers(creep);
 
     if (talkingCreeps.length) {
         const coords = talkingCreeps[0].saying.split(";");

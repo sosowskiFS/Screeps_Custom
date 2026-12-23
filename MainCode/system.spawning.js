@@ -86,7 +86,7 @@ function processSpawnLogic(spawn, thisRoom, spawnRoleCache) {
     }
 
     // Check if this specific spawn should run (don't block based on room-wide NoSpawnNeeded)
-    if (Game.time % delay == 0 && spawn.isActive() && !spawn.spawning) {
+    if (Game.time % delay == 0 && !spawn.spawning && runtimeCache.active(spawn)) {
         spawnRoleCache = spawnRoleCache || runtimeCache.current().spawnRoles ||
             (runtimeCache.current().spawnRoles = buildSpawnRoleCache());
         handleSpawnEnergyTracking(thisRoom);

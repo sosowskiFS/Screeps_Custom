@@ -33,6 +33,7 @@ var creep_miner = {
         if (minerFlag && !creep.memory.atSpot) {
             creep.memory.ignoreTravel = true;
             if (creep.pos.x != minerFlag.pos.x || creep.pos.y != minerFlag.pos.y) {
+                relieve(creep, minerFlag);
                 creep.travelTo(minerFlag, {
                     maxRooms: 1
                 });
@@ -80,6 +81,18 @@ function tileTaken(creep, flag) {
     const job = creep.memory.jobSpecific;
     return flag.pos.lookFor(LOOK_CREEPS).some(c => c !== creep && c.my && c.memory && c.memory.atSpot &&
         c.memory.priority === 'miner' && c.memory.jobSpecific === job);
+}
+
+// The replacement is beside the tile: the old one, near death, goes now. The new one used to wait out its last
+// ticks next to it, and never gave way (walking at the tile every tick, it always counted as moving). shardX
+// E19N44's tile is reached by the base's one lane: 40-50 ticks at every change, and with five haulers arriving
+// in it the whole core stood still (tick 9,570,655). True when it went.
+function relieve(creep, flag) {
+    if (creep.spawning || creep.memory.priority !== 'miner' || Math.max(Math.abs(creep.pos.x - flag.pos.x), Math.abs(creep.pos.y - flag.pos.y)) > 1) return false;
+    const job = creep.memory.jobSpecific;
+    const old = flag.pos.lookFor(LOOK_CREEPS).find(c => c !== creep && c.my && c.memory && c.memory.atSpot &&
+        c.memory.priority === 'minerNearDeath' && String(c.memory.jobSpecific || '').replace(/NearDeath$/, '') === job);
+    return !!old && old.suicide() === OK;
 }
 
 // Links within 1 of the miner on its spot (ids cached ADJ_TTL ticks).

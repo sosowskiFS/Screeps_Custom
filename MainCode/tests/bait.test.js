@@ -895,3 +895,25 @@ test('an idle decoy skips its checks for a while and, its controller timer healt
     role.run(c);
     assert.ok(c.calls.length > before, 'hold over: works and looks again');
 });
+
+// shardX E29N39, E19N45, E18N44: a far miner of ours held the source's only tile and the decoy searched a way
+// round it, through the rooms next door, every few ticks (7-14 CPU each).
+test('a decoy whose source has no free tile waits near it, and goes to a source that has one', () => {
+    const { g, role } = creepSetup();
+    const src = (x, y) => ({ x, y, pos: pos(g, x, y) });
+    const run = (sources, others) => {
+        const r = room(g, 1), find = r.find;
+        r.getTerrain = () => ({ get: (x, y) => ((x === 29 && y === 24) || (x > 5 && x < 15) ? 0 : 1) });
+        r.find = t => (t === g.FIND_SOURCES || t === g.FIND_SOURCES_ACTIVE ? sources : t === g.FIND_CREEPS ? others : find(t));
+        g.Game.rooms.W2N22 = r;
+        g.Game.time++;
+        const trips = [];
+        const c = creep(g, r, 0, { creep: { harvest: () => g.ERR_NOT_IN_RANGE, travelTo: (t, o) => trips.push([t.pos.x, o.range]) } });
+        role.run(c);
+        return JSON.stringify(trips);
+    };
+    const miner = { name: 'miner', pos: pos(g, 29, 24) };
+    assert.equal(run([src(30, 25)], []), JSON.stringify([[30, 1]]), 'free: up to it');
+    assert.equal(run([src(30, 25)], [miner]), JSON.stringify([[30, 3]]), 'taken: waits within 3, no search round the miner');
+    assert.equal(run([src(30, 25), src(10, 10)], [miner]), JSON.stringify([[10, 1]]), 'the other source is free');
+});

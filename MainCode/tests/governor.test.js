@@ -165,7 +165,7 @@ test('creep tiers keep spawn energy, towers and urgent work running', () => {
 });
 
 // CPU: at shed 0 every tier runs on every tick, so the creep loop skips working out each creep's tier.
-test('nothing shed: no creep tier is worked out; shedding: every creep is asked again', () => {
+test('nothing shed: no creep tier is worked out; shedding: asked only on ticks where the tier decides', () => {
     const { g, gov } = setup();
     assert.equal(gov.thinsNothing(), true, 'shed 0');
     const tiers = [];
@@ -186,6 +186,15 @@ test('nothing shed: no creep tier is worked out; shedding: every creep is asked 
     assert.deepEqual(ran, ['a', 'b'], 'everyone ran');
     g.Memory.cpuGov.shed = 1;
     assert.equal(gov.thinsNothing(), false, 'optional creeps are thinned at shed 1');
-    creeps.handleCreepOperations();
-    assert.deepEqual(tiers, ['a', 'b'], 'tiers asked while shedding');
+    // Shed 1: an optional creep runs 3 ticks in 4 whatever its tier, so its tier is asked on the fourth only,
+    // and it runs exactly when shouldRun says so.
+    ran.length = 0;
+    const want = [];
+    for (let t = 0; t < 4; t++) {
+        g.Game.time++;
+        for (const n of ['a', 'b']) if (gov.shouldRun(n, 'optional')) want.push(n);
+        creeps.handleCreepOperations();
+    }
+    assert.deepEqual(tiers.slice().sort(), ['a', 'b'], 'each asked once in 4 ticks');
+    assert.deepEqual(ran, want);
 });

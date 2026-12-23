@@ -157,12 +157,14 @@ function modeOf(roomName) {
     return state()[roomName] || null;
 }
 
+const MODE_LOOK = 5;
 // The factory's turn (system.industry.manageFactoryOperations). Returns the produce() result or null.
 function runFactory(room) {
-    const m = mode(room);
-    if (!m) return null;
+    // While it cools down it can do nothing about its mode: looked at every MODE_LOOK ticks then (haulers follow it).
     const f = factoryOf(room);
-    if (!f || f.cooldown) return null;
+    if (f && f.cooldown && Game.time % MODE_LOOK) return null;
+    const m = mode(room);
+    if (!m || !f || f.cooldown) return null;
     if (m === 'make' && amount(f, RESOURCE_ENERGY) >= MAKE_ENERGY && f.store.getFreeCapacity() >= MAKE_YIELD) {
         return f.produce(RESOURCE_BATTERY);
     }

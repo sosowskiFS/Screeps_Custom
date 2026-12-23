@@ -15,7 +15,8 @@
 // room.observers, room.spawnLogic, room.towerIntel (once per tower room), room.towers (one call
 // per tower), travel.pathfind
 // (one call per new Traveler path, counted inside the creep roles too), path:<role> (the same
-// path searches split by the role of the creep that asked).
+// path searches split by the role of the creep that asked). guard.*, def.*, creep.*, lab.*, op.*: parts of the phases
+// and roles of those names. paths['<role> <from>><to>'] = [cpu, searches, max]: the trips path searches were made for.
 const config = require('runtime.config');
 
 function on() {
@@ -57,6 +58,14 @@ function measure(name, fn) {
     }
 }
 
+// A path search: which trips cost most (role, from room > to room). At most PATHS_MAX trips are kept.
+const PATHS_MAX = 300;
+function path(role, from, to, used) {
+    if (!on()) return;
+    const p = store(), paths = p.paths || (p.paths = {}), key = role + ' ' + from + '>' + to;
+    if (paths[key] || Object.keys(paths).length < PATHS_MAX) add(paths, key, used);
+}
+
 // End of tick: count the tick and fold this tick's per-room usage into the sums.
 function endTick(roomUsage) {
     if (!on()) return;
@@ -65,11 +74,11 @@ function endTick(roomUsage) {
     for (const room in roomUsage || {}) p.rooms[room] = (p.rooms[room] || 0) + roomUsage[room];
     // Keep the stored floats short.
     if (Game.time % 10 === 0) {
-        for (const map of [p.roles, p.fns]) {
+        for (const map of [p.roles, p.fns, p.paths || {}]) {
             for (const k in map) { map[k][0] = Math.round(map[k][0] * 1000) / 1000; map[k][2] = Math.round(map[k][2] * 1000) / 1000; }
         }
         for (const k in p.rooms) p.rooms[k] = Math.round(p.rooms[k] * 1000) / 1000;
     }
 }
 
-module.exports = { on, role, record, measure, endTick };
+module.exports = { on, role, record, measure, path, endTick };

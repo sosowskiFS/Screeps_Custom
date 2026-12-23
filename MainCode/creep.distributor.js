@@ -294,6 +294,10 @@ module.exports = {
                     }
                 }
             }
+        } else if (creep.store[RESOURCE_ENERGY] > 0 && creep.memory.previousPriority != 'labWorker' && require('creep.supplier').strayTower(creep.room)) {
+            // A tower off the core, out of the supplier's reach.
+            const tower = require('creep.supplier').strayTower(creep.room);
+            if (creep.transfer(tower, RESOURCE_ENERGY) === ERR_NOT_IN_RANGE) creep.travelTo(tower, { range: 1, maxRooms: 1 });
         } else if (creep.store[RESOURCE_ENERGY] > 0 && boosts.labNeedingEnergy(creep)) {
             // Spawns and extensions full: the energy the leased boost labs need (the lab worker
             // stays on the compounds).
@@ -331,16 +335,18 @@ module.exports = {
             }
             var homeSpawn = Game.getObjectById(creep.memory.fromSpawn)
             if (homeSpawn) {
-                if (!creep.pos.inRangeTo(homeSpawn, IDLE_RANGE)) {
+                const chokes = require('room.chokepoints');
+                const nearHome = (x, y) => Math.max(Math.abs(x - homeSpawn.pos.x), Math.abs(y - homeSpawn.pos.y)) <= IDLE_RANGE;
+                if (chokes.settling(creep, nearHome)) {
+                    // on its way to the tile clearTile picked, out of range of the spawn or not
+                } else if (!creep.pos.inRangeTo(homeSpawn, IDLE_RANGE)) {
                     // Wait nearby, not on the tiles next to the spawn: other idle creeps (the mule)
                     // want those too, and two creeps swapping over one tile never settle.
                     creep.travelTo(homeSpawn, { range: IDLE_RANGE });
-                } else if (!require('room.chokepoints').clearTile(creep, (x, y) => Math.max(Math.abs(x - homeSpawn.pos.x), Math.abs(y - homeSpawn.pos.y)) <= IDLE_RANGE)) {
+                } else if (!chokes.clearTile(creep, nearHome)) {
                     // Off the storage's and terminal's tiles (clearTile: it waited beside E19N44's terminal). Then
                     // make sure you're not in the way
-                    let talkingCreeps = creep.pos.findInRange(FIND_MY_CREEPS, 1, {
-                        filter: (thisCreep) => (creep.id != thisCreep.id && thisCreep.saying)
-                    })
+                    let talkingCreeps = require('traveler').Traveler.talkers(creep)
                     if (talkingCreeps.length) {
                         let coords = talkingCreeps[0].saying.split(";");
                         if (coords.length == 2 && creep.pos.x == parseInt(coords[0]) && creep.pos.y == parseInt(coords[1])) {

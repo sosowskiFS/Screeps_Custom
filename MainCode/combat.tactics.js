@@ -86,9 +86,15 @@ function flee(creep, threats) {
 
 // ---------------------------------------------------------------- civilian escape
 // Armed hostiles in a room (they can damage a non-combat creep).
+// (Once per room per tick, asked for every room on every remote creep's way: read only.)
 function armedThreats(room) {
-    return room ? intel.roomIntel(room).threats.filter(t => intel.assess(t).dps > 0) : [];
+    if (!room) return NO_THREATS;
+    const tick = runtimeCache.current(), cache = tick.armedThreats || (tick.armedThreats = new Map());
+    let list = cache.get(room);
+    if (!list) cache.set(room, list = intel.roomIntel(room).threats.filter(t => intel.assess(t).dps > 0));
+    return list;
 }
+const NO_THREATS = Object.freeze([]);
 
 // Armed hostiles that matter to a creep in `roomName`: those in it, and those in the visible rooms
 // across its borders, placed in this room's coordinates as if the border were not there (a hostile
@@ -105,7 +111,7 @@ function threatsAround(roomName) {
 }
 function threatsAroundNow(roomName) {
     const list = armedThreats(Game.rooms[roomName]).map(t => ({ t, x: t.pos.x, y: t.pos.y }));
-    const exits = (Game.map.describeExits && Game.map.describeExits(roomName)) || {};
+    const exits = runtimeCache.exitsOf(roomName);
     for (const dir in exits) {
         const next = Game.rooms[exits[dir]], shift = ACROSS[dir];
         if (!next || !shift) continue;
@@ -204,7 +210,7 @@ function kiteRoom(room) {
     // no tile to stand on: left on it, a creep is carried over the border at the end of the tick. A raider
     // kiting a guard in E18N43 could have fled into Kalgen's six towers in E17N43 that way.
     const exits = new Set();
-    const describe = Game.map.describeExits ? Game.map.describeExits(room.name) || {} : {};
+    const describe = runtimeCache.exitsOf(room.name);
     for (let i = 0; i < 50; i++) for (const [x, y] of [[i, 0], [i, 49], [0, i], [49, i]]) {
         const k = x * 50 + y, next = describe[EXIT_DIR(x, y)];
         if (!walk[k] || !next) continue;
@@ -400,6 +406,14 @@ function roomsAhead(creep, target) {
     }
     delete noRoute[key];
     return Object.keys(route).filter(r => r !== here);
+}
+
+// The rooms of roomsAhead with armed hostiles in sight: once a tick for every creep going the same way. Read only.
+function heldAhead(creep, target) {
+    const here = creep.room.name;
+    if (!target || target === here) return NO_THREATS;
+    const tick = runtimeCache.current(), cache = tick.heldAhead || (tick.heldAhead = Object.create(null)), key = here + '>' + target;
+    return cache[key] || (cache[key] = roomsAhead(creep, target).filter(r => armedThreats(Game.rooms[r]).length > 0));
 }
 
 // True while it waits after a hop (noteHop): off the edge, then out of the room it left, as above.
@@ -678,6 +692,10 @@ function startRegroup(creep) {
 // lose one at a time: each walked in alone, judged the room lost, retreated and regrouped at home for
 // REGROUP_TICKS, and the pair never went in together.
 const TEAM_RANGE = 6;
+// Once gathering, they set off again only this close together. Setting off at TEAM_RANGE, they were apart again
+// at the first bend of the way and turned back: shard2 E57N39's pair walked from its park spot to the exit and
+// back (40 ticks) for good, and never reached its room.
+const GATHER_RANGE = 3;
 const RALLY_MAX = 300;
 const TEAM_ROLE = /^farGuard/;
 function worldXY(pos) {
@@ -722,7 +740,8 @@ function roomThreatened(roomName) {
 function rally(creep) {
     const m = creep.memory, dest = m.destination;
     const team = dest && creep.room.name !== dest ? teammates(creep) : [];
-    const apart = team.filter(c => c.spawning || !c.pos || worldRange(c.pos, creep.pos) > TEAM_RANGE);
+    const reach = m.rallyFrom === undefined ? TEAM_RANGE : GATHER_RANGE;
+    const apart = team.filter(c => c.spawning || !c.pos || worldRange(c.pos, creep.pos) > reach);
     // Together, nothing to wait for, a teammate already in there (it goes to help), or waited long enough.
     if (!apart.length || !roomThreatened(dest) || apart.some(c => !c.spawning && c.room && c.room.name === dest)) {
         delete m.rallyFrom;
@@ -826,6 +845,10 @@ function fight(creep, opts = {}) {
 // the room was then shut for thousands of ticks (shardSeason, Shylo132); now a passing guard costs a short
 // wait. A reserver sent to take a contested room (system.harass, memory.contest) goes whatever the alert.
 function avoidDanger(creep, workRoom) {
+    const profile = require('runtime.profile');
+    return profile.on() ? profile.measure('creep.avoidDanger', () => avoidDangerNow(creep, workRoom)) : avoidDangerNow(creep, workRoom);
+}
+function avoidDangerNow(creep, workRoom) {
     // Always step out of reach of armed hostiles, even if our guards are winning. escape(): the kite
     // planner, else toward a tower or our guards if that path stays out of every hostile's reach,
     // otherwise away from all of them (neighbouring rooms' hostiles counted too).
@@ -838,7 +861,7 @@ function avoidDanger(creep, workRoom) {
         // Out of reach: carry on, around them (routeAround).
         routeAround(creep);
     } else {
-        const held = roomsAhead(creep, target).filter(r => armedThreats(Game.rooms[r]).length > 0);
+        const held = heldAhead(creep, target);
         if (held.length) routeAhead(creep, held);
         else delete creep.memory.ahead;
     }

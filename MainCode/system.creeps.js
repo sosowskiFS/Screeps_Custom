@@ -35,7 +35,8 @@ function handleCreepOperations() {
         const creep = Game.creeps[name];
         // Over budget, the governor thins optional (then economy) creeps on a staggered share of
         // ticks; essential creeps always run.
-        if (!creep.spawning && (everyone || governor.shouldRun(name, tierOf(creep)))) {
+        // A tick on which even the lowest tier has a slot: it runs whatever its tier, so none is worked out.
+        if (!creep.spawning && (everyone || governor.shouldRun(name, 'optional') || (prof ? profile.measure('creep.tier', () => governor.shouldRun(name, tierOf(creep))) : governor.shouldRun(name, tierOf(creep))))) {
             // Harassers are a bonus role that only uses free CPU: tracked apart from room costs
             // (system.expansion subtracts them when deciding whether a new room fits).
             const home = HARASSER_ROLES.has(creep.memory.priority) ? HARASSER_KEY : (creep.memory.homeRoom || creep.room.name);

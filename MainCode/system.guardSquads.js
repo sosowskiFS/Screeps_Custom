@@ -1,4 +1,5 @@
 // Persistent room defense. Tick counters are local; remote deadlines use wall time.
+const runtimeCache = require('runtime.cache');
 const ism = require('runtime.ism');
 const stage = require('room.stage');
 const SOURCES = ['shard0', 'shard1', 'shard2', 'shard3', 'shardX'];
@@ -85,7 +86,7 @@ function shellRampartDue(room, rampart) {
     return protectedRampart(room, rampart) && rampart.hits < rampartCap(room);
 }
 function localMembers() {
-    return Object.values(Game.creeps).filter(c => c.memory && c.memory.guardSquad);
+    return runtimeCache.squadCreeps().filter(c => c.memory && c.memory.guardSquad);
 }
 function snapshot(c) {
     const m = c.memory;
@@ -139,6 +140,7 @@ function adopt(creep) {
         if (m) {
             Memory.creeps[creep.name] = Object.assign({}, m, { guardBoostDone: true, guardPhase: 'traveling', hs: shard });
             delete Memory.creeps[creep.name].xShard;
+            runtimeCache.squadsChanged();
             return true;
         }
     }
@@ -195,7 +197,7 @@ function canBuildQuads(name, sponsor) {
     // Labs counted in the room itself: Memory.labList is heap-only and empty on the first tick after
     // a global reset (every deploy), when this used to find no helper anywhere and cache that.
     if (require('runtime.cache').find(room, FIND_MY_STRUCTURES, { filter: { structureType: STRUCTURE_LAB } }).length < 3) return false;
-    if (!Object.values(Game.spawns).some(sp => sp.room.name === name) || require('system.bait').isBait(name)) return false;
+    if (!runtimeCache.spawnsOf(name).length || require('system.bait').isBait(name)) return false;
     return !s || room.energyCapacityAvailable >= s.energyCapacityAvailable;
 }
 function helperHome(t) {
@@ -245,7 +247,7 @@ function travelTicks(t, speed) {
     // Resolve terrain on this shard when possible; unseen foreign terrain uses the scout estimate.
     if (t.route && t.route.speed === speed && Game.time - t.route.at < 100) return t.route.ticks;
     let estimate = (t.distance || 500) * speed + 50;
-    const spawn = Object.values(Game.spawns).find(s => s.room.name === t.home && s.pos);
+    const spawn = runtimeCache.spawnsOf(t.home).find(s => s.pos);
     if (spawn && typeof PathFinder !== 'undefined' && Game.map.getRoomTerrain) {
         const goal = new RoomPosition(25, 25, t.corner || t.room);
         const path = PathFinder.search(spawn.pos, { pos: goal, range: 3 }, { maxRooms: 16, maxOps: 6000,
@@ -268,7 +270,7 @@ function travelTicks(t, speed) {
 function leadTime(t) {
     const room = Game.rooms[t.home];
     if (!room) return 2000;
-    const spawns = Object.values(Game.spawns).filter(s => s.room.name === t.home && (!s.isActive || s.isActive()));
+    const spawns = runtimeCache.spawnsOf(t.home).filter(runtimeCache.active);
     const waits = spawns.map(s => s.spawning ? s.spawning.remainingTime || 150 : 0);
     if (!waits.length) waits.push(600);
     for (const slot of [3, 0, 1, 2]) {
@@ -494,14 +496,20 @@ function run() {
     for (const t of Object.values(s.targets)) {
         // Refresh graduation/ownership even after expansion has removed its target.
         register(t.shard, t.room, t.home, t.corner, t.distance);
-        updateTarget(t);
+        // Paused with nobody out or on the way (shardX, xQuadsOn): nothing can spawn for it, so its lead time, homes and
+        // squads-to-be are gone over every IDLE_UPDATE ticks (shard2 has three of them).
+        if (Game.time % IDLE_UPDATE && t.shard === 'shardX' && !xQuadsOn() && t.lead !== undefined &&
+            !t.squads.some(q => q.slots.some(sl => sl.name)) && !localMembers().length) continue;
+        require('runtime.profile').measure('guard.target', () => updateTarget(t));
     }
-    require('system.guardBoosts').prepare();
-    publish(false);
+    const measure = require('runtime.profile').measure;
+    measure('guard.boosts', () => require('system.guardBoosts').prepare());
+    measure('guard.publish', () => publish(false));
 }
 // Quads for shardX rooms are paused (boosts ran dry): no new members are spawned for them, and
 // members still waiting at home for an incomplete squad are recalled (creep.recall unboosts them).
 // Squads already travelling or posted stay. Memory.settings.shardXQuads = true resumes them.
+const IDLE_UPDATE = 10;
 const X_QUADS = false;
 function xQuadsOn() {
     const setting = Memory.settings && Memory.settings.shardXQuads;

@@ -189,6 +189,7 @@ class Traveler {
                 if (profile.on()) {
                     profile.record('travel.pathfind', cpuUsed);
                     profile.record('path:' + ((creep.memory && creep.memory.priority) || 'unknown'), cpuUsed);
+                    profile.path((creep.memory && creep.memory.priority) || 'unknown', creep.pos.roomName, destination.roomName, cpuUsed);
                 }
                 state.cpu = _.round(cpuUsed + state.cpu);
                 if (state.cpu > REPORT_CPU_THRESHOLD) {
@@ -371,6 +372,20 @@ class Traveler {
             if (!list) return [];
             return list.filter(o => o.id !== creep.id && o.pos && o.pos.roomName === creep.pos.roomName &&
                 Math.max(Math.abs(o.pos.x - creep.pos.x), Math.abs(o.pos.y - creep.pos.y)) <= 1);
+        }
+    /**
+         * our creeps beside this one asking for its tile, for the roles that answer by themselves (they each scanned their
+         * neighbours for a talking creep, every tick): the index above, or a scan without a room to index.
+         */
+    static talkers(creep) {
+            const list = Traveler.askersFor(creep);
+            if (list) return list;
+            return creep.pos.findInRange(FIND_MY_CREEPS, 1, {
+                filter: other => {
+                    const m = other.id !== creep.id && other.saying ? SAY_TILE.exec(other.saying) : null;
+                    return !!m && +m[1] === creep.pos.x && +m[2] === creep.pos.y;
+                }
+            });
         }
     static wasPushed(creep) {
             const at = Traveler._pushed[creep.name];

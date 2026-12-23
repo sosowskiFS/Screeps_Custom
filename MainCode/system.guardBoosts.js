@@ -1,5 +1,6 @@
 // Temporary boost-lab leases and mineral reservations for defensive squads.
 const squads = require('system.guardSquads');
+const runtimeCache = require('runtime.cache');
 function state() { return Memory.guardBoosts || (Memory.guardBoosts = { rooms: {} }); }
 function labs(room) {
     return ((Memory.labList && Memory.labList[room.name]) || []).map(id => Game.getObjectById(id)).filter(Boolean);
@@ -237,7 +238,7 @@ function moveReady(homeName, parts) {
     const labId = Object.keys(r.assignments).find(id => r.assignments[id] === resource);
     if (!labId || !Game.getObjectById(labId)) return false;
     let pending = 0;
-    for (const c of Object.values(Game.creeps)) {
+    for (const c of runtimeCache.squadCreeps()) {
         if (!quadMember(c) || c.memory.guardBoostDone || c.memory.homeRoom !== homeName) continue;
         pending += requirements((c.body || []).filter(p => p.type === MOVE))[resource] || 0;
     }
@@ -251,7 +252,7 @@ function labsReady(homeName, parts) {
     const r = roomState(homeName);
     const need = requirements(parts);
     const pending = {};
-    for (const c of Object.values(Game.creeps)) {
+    for (const c of runtimeCache.squadCreeps()) {
         if (!quadMember(c) || c.memory.guardBoostDone || c.memory.homeRoom !== homeName) continue;
         add(pending, requirements(c.body || []));
     }
@@ -300,7 +301,7 @@ function mineralsUrgent(room) {
         if (lab.mineralType && lab.mineralType !== mineral && lab.mineralAmount > 0) return true;
         if ((lab.store[mineral] || 0) < mineralWant(r, mineral) && stock(room, mineral) - (lab.store[mineral] || 0) > 0) return true;
     }
-    return Object.values(Game.creeps).some(c => quadMember(c) && !c.memory.guardBoostDone &&
+    return runtimeCache.squadCreeps().some(c => quadMember(c) && !c.memory.guardBoostDone &&
         c.memory.homeRoom === room.name);
 }
 // Creeps that fill lab energy here (other than lab workers on loan as distributors).
@@ -316,7 +317,7 @@ function energyHaulers(room) {
 // future squads while a member waited at home on an empty XZHO2 lab.
 function leaseOrder(room, r, leaseIds) {
     const waiting = {};
-    for (const c of Object.values(Game.creeps)) {
+    for (const c of runtimeCache.squadCreeps()) {
         if (quadMember(c) && !c.memory.guardBoostDone && c.memory.homeRoom === room.name) add(waiting, requirements(c.body || []));
     }
     const rank = id => {
@@ -356,6 +357,7 @@ function workLabs(creep) {
     }
     if (cargo) return false;
     const capacity = creep.store && creep.store.getFreeCapacity ? creep.store.getFreeCapacity() : creep.carryCapacity;
+    let hauled;     // (every creep of the shard is asked: once, and only if a lab gets that far)
     for (const id of leaseOrder(room, r, leaseIds)) {
         const lab = Game.getObjectById(id), mineral = r.assignments[id];
         if (!lab) continue;
@@ -369,7 +371,8 @@ function workLabs(creep) {
         }
         // The compound only: lab energy is the distributors' job (labNeedingEnergy). Only a room
         // with no distributor or mule leaves the energy to the lab worker too, after the compounds.
-        const resources = energyHaulers(room) ? [mineral] : [mineral, RESOURCE_ENERGY];
+        if (hauled === undefined) hauled = energyHaulers(room);
+        const resources = hauled ? [mineral] : [mineral, RESOURCE_ENERGY];
         for (const resource of resources) {
             const want = resource === RESOURCE_ENERGY ? labEnergyWant(r, mineral) : mineralWant(r, mineral);
             const missing = want - (lab.store[resource] || 0);

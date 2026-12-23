@@ -749,7 +749,7 @@ function attacked(target, blocked) {
 
 // ---------------------------------------------------------------- spawning
 function homeSpawns(home) {
-    return Object.values(Game.spawns).filter(s => s.room.name === home).length || 1;
+    return runtimeCache.spawnsOf(home).length || 1;
 }
 function travelTicks(o) {
     if (o.travel) return o.travel;

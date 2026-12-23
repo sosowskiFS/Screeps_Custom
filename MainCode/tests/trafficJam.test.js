@@ -28,8 +28,8 @@ test('a second miner for a tile with a healthy miner on it goes home to recycle,
     assert.equal(c.recalled(), 2);
 });
 
-test('a replacement waits for a miner near death, and walks to a free tile', () => {
-    let c = minerCase({ occupant: { my: true, memory: { priority: 'minerNearDeath', jobSpecific: 'storageMinerNearDeath', atSpot: true } } });
+test('a replacement walks to a tile held by a miner near death, or free: it is no spare', () => {
+    let c = minerCase({ occupant: { my: true, memory: { priority: 'minerNearDeath', jobSpecific: 'storageMinerNearDeath', atSpot: true }, suicide: () => 0 } });
     c.miner.run(c.creep);
     assert.equal(c.recalled(), 0);
     assert.equal(c.travelled(), 1);
@@ -151,4 +151,27 @@ test('one step short of its tile it swaps our creep off it, or asks the operator
     blockerMoved = 0;
     stepShort([{ name: 's', my: true, fatigue: 0, memory: { priority: 'supplier', atSpot: true }, room: {}, pos: { getDirectionTo: () => 8 }, move: () => { blockerMoved++; return 0; } }]);
     assert.equal(blockerMoved, 0);
+});
+
+// shardX E19N44: the replacement stood in the base's one lane until the old miner died, 40-50 ticks at every change.
+test('a miner near death goes once its replacement is beside its tile, not before, and not for another job', () => {
+    const run = ({ x = 32, priority = 'minerNearDeath', job = 'storageMinerNearDeath', mine = 'miner' } = {}) => {
+        const h = harness(), g = h.context;
+        h.load('runtime.memory').ensureInitialized();
+        let gone = 0;
+        const old = { name: 'old', my: true, memory: { priority, jobSpecific: job, atSpot: true }, suicide: () => { gone++; return g.OK; } };
+        g.Game.flags = { RstorageMiner: { pos: { x: 33, y: 35, lookFor: () => [old] } } };
+        g.Game.getObjectById = () => null;
+        const creep = { name: 'new', my: true, room: { name: 'R' }, ticksToLive: 1400, store: { getFreeCapacity: () => 50 }, travelTo: () => g.OK,
+            pos: { x, y: 34, isNearTo: p => Math.max(Math.abs(p.x - x), Math.abs(p.y - 34)) <= 1 },
+            memory: { priority: mine, jobSpecific: 'storageMiner', deathWarn: 60 } };
+        h.load('creep.recall').recall = () => {};
+        h.load('creep.miner').run(creep);
+        return gone;
+    };
+    assert.equal(run(), 1, 'beside it: the old one goes');
+    assert.equal(run({ x: 30 }), 0, 'still on its way: it works on');
+    assert.equal(run({ priority: 'miner', job: 'storageMiner' }), 0, 'healthy: the new one is the spare');
+    assert.equal(run({ job: 'upgradeMinerNearDeath' }), 0);
+    assert.equal(run({ mine: 'minerNearDeath' }), 0, 'near death itself: no replacement');
 });

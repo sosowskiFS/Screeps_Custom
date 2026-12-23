@@ -48,9 +48,7 @@ var creep_salvager = {
                 });
             } else {
                 signController(creep);
-                let talkingCreeps = creep.pos.findInRange(FIND_MY_CREEPS, 1, {
-                    filter: (thisCreep) => (creep.id != thisCreep.id && thisCreep.saying)
-                })
+                let talkingCreeps = require('traveler').Traveler.talkers(creep)
                 if (talkingCreeps.length) {
                     let coords = talkingCreeps[0].saying.split(";");
                     if (coords.length == 2 && creep.pos.x == parseInt(coords[0]) && creep.pos.y == parseInt(coords[1])) {

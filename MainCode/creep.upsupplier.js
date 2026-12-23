@@ -242,10 +242,8 @@ function determineIfEmptyEnergy(thisLink, creep) {
 
 function handleMovementCoordination(creep) {
     // Listen for movement requests only from upgrader-priority creeps
-    let talkingCreeps = creep.pos.findInRange(FIND_MY_CREEPS, 1, {
-        filter: (thisCreep) => (creep.id != thisCreep.id && thisCreep.saying && thisCreep.memory &&
-            (thisCreep.memory.priority == 'upgrader' || thisCreep.memory.priority == 'upgraderNearDeath'))
-    });
+    let talkingCreeps = require('traveler').Traveler.talkers(creep).filter(c => c.memory &&
+        (c.memory.priority == 'upgrader' || c.memory.priority == 'upgraderNearDeath'));
 
     if (talkingCreeps.length) {
         let coords = talkingCreeps[0].saying.split(";");

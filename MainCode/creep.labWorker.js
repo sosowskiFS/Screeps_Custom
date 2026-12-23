@@ -66,7 +66,8 @@ var creep_labWorker = {
             return;
         }
 
-        if (require('system.guardBoosts').workLabs(creep)) return;
+        const measure = require('runtime.profile').measure;
+        if (measure('lab.lease', () => require('system.guardBoosts').workLabs(creep))) return;
 
         // Watchdog: a load held this long means some branch keeps claiming the tick without
         // delivering it (flip-flop). Put it away so the creep gets back to real work.
@@ -84,7 +85,7 @@ var creep_labWorker = {
 
         // Storage/terminal/factory over their mineral budget: dump the excess (system.mineralBudget).
         // Not in the middle of a collection round (sweep).
-        if (!creep.memory.sweep && trimExcess(creep)) {
+        if (!creep.memory.sweep && measure('lab.trim', () => trimExcess(creep))) {
             debugSay(creep, "dump");
             handleMovementCoordination(creep);
             return;
@@ -104,7 +105,7 @@ var creep_labWorker = {
         creep.memory.storeProduced = [1, 2, 3].some(i => !labView(creep).react.has(labView(creep)['lab' + i]) &&
             labView(creep)['mineral' + i] == labView(creep).mineral6);
 
-        const ctx = buildLabContext(creep);
+        const ctx = measure('lab.context', () => buildLabContext(creep));
         let foundWork = false;
 
         const currentTarget = creep.memory.structureTarget ? Game.getObjectById(creep.memory.structureTarget) : undefined;
@@ -119,7 +120,7 @@ var creep_labWorker = {
             }
         } else {
             // Terminal keeps a working stock, the storage the rest (system.mineralBudget.terminalBalance).
-            foundWork = balanceTerminal(creep);
+            foundWork = measure('lab.balance', () => balanceTerminal(creep));
             if (foundWork) {
                 debugSay(creep, "balance");
             }
@@ -142,7 +143,7 @@ var creep_labWorker = {
 
         // Clearing labs: one round collecting every wrong mineral and the products, fullest first.
         if (!foundWork && (creep.memory.sweep || (!currentTarget && _.sum(creep.carry) == 0))) {
-            foundWork = sweep(creep, ctx, terminal);
+            foundWork = measure('lab.sweep', () => sweep(creep, ctx, terminal));
             if (foundWork) {
                 debugSay(creep, "sweep");
             }
@@ -168,7 +169,7 @@ var creep_labWorker = {
         }
 
         if (!foundWork) {
-            foundWork = findLabWork(creep, ctx, terminal);
+            foundWork = measure('lab.find', () => findLabWork(creep, ctx, terminal));
             if (foundWork) {
                 debugSay(creep, "labFlow");
             }
@@ -190,7 +191,7 @@ var creep_labWorker = {
         }
 
         if (!foundWork && creep.memory.factory) {
-            foundWork = manageFactory(creep, terminal);
+            foundWork = measure('lab.factory', () => manageFactory(creep, terminal));
             if (foundWork) {
                 debugSay(creep, "factory");
             }
@@ -1526,9 +1527,7 @@ function manageFactory(creep, terminal) {
 }
 
 function handleMovementCoordination(creep) {
-    let talkingCreeps = creep.pos.findInRange(FIND_MY_CREEPS, 1, {
-        filter: (thisCreep) => (creep.id != thisCreep.id && thisCreep.saying)
-    });
+    let talkingCreeps = require('traveler').Traveler.talkers(creep);
 
     if (talkingCreeps.length) {
         const coords = talkingCreeps[0].saying.split(";");
@@ -1536,21 +1535,6 @@ function handleMovementCoordination(creep) {
             const thisDirection = creep.pos.getDirectionTo(talkingCreeps[0].pos);
             creep.move(thisDirection);
             creep.say("\uD83D\uDCA6", true);
-        }
-    }
-
-    if (Game.flags[creep.room.name + "RoomOperator"]) {
-        talkingCreeps = creep.pos.findInRange(FIND_MY_POWER_CREEPS, 1, {
-            filter: (thisCreep) => (creep.id != thisCreep.id && thisCreep.saying)
-        });
-
-        if (talkingCreeps.length) {
-            const coords = talkingCreeps[0].saying.split(";");
-            if (coords.length == 2 && creep.pos.x == parseInt(coords[0]) && creep.pos.y == parseInt(coords[1])) {
-                const thisDirection = creep.pos.getDirectionTo(talkingCreeps[0].pos);
-                creep.move(thisDirection);
-                creep.say("\uD83D\uDCA6", true);
-            }
         }
     }
 }

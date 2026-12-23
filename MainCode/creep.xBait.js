@@ -21,6 +21,7 @@
 // and kites as every decoy does (run), breaks the same way through, and goes once it is open.
 const combat = require('combat.tactics');
 const bait = require('system.bait');
+const runtimeCache = require('runtime.cache');
 
 const TOWER_FILL = 1;            // full: a bait tower still shoots
 const WALL_HITS = 2000;
@@ -39,6 +40,7 @@ const SITE_RETRY = 20;           // a site that could not be placed
 // controller's timer is healthy (not timerLow), it works one tick in IDLE_DUTY and rests in between:
 // half the upgrading, half the intents. Armed hostiles in the room end the rest at once.
 const IDLE_RECHECK = 10;
+const SEAT_WAIT = 3;             // how near it waits for a tile beside a source to come free
 const IDLE_DUTY = 2;
 
 // A site placed this tick only shows next tick: noted (creep._placed) so the creep doesn't count
@@ -157,11 +159,31 @@ function walls(creep) {
     return true;
 }
 
+// A tile beside the source this creep could stand on: open ground nobody else holds.
+function seatFree(creep, source) {
+    const terrain = creep.room.getTerrain();
+    const taken = new Set(runtimeCache.find(creep.room, FIND_CREEPS).filter(o => o.name !== creep.name).map(o => o.pos.x * 50 + o.pos.y));
+    for (let dx = -1; dx <= 1; dx++) for (let dy = -1; dy <= 1; dy++) {
+        const x = source.pos.x + dx, y = source.pos.y + dy;
+        if ((dx || dy) && terrain.get(x, y) !== TERRAIN_MASK_WALL && !taken.has(x * 50 + y)) return true;
+    }
+    return false;
+}
+
+// The nearest source with a tile free beside it. A room of ours mined as a remote has a far miner on each
+// source, often on its only tile: the decoy stood behind it for good, asking for the tile and searching a way
+// round it through the rooms next door every few ticks (7-14 CPU a search; shardX E29N39, E19N45, E18N44...),
+// and never looked at the room's other source (E18N43). With every tile taken it waits close by instead.
 function harvest(creep) {
-    const sources = creep.room.find(FIND_SOURCES_ACTIVE);
-    const source = creep.pos.findClosestByRange(sources.length ? sources : creep.room.find(FIND_SOURCES));
-    if (!source) return;
-    if (creep.harvest(source) === ERR_NOT_IN_RANGE) creep.travelTo(source, { range: 1 });
+    let sources = creep.room.find(FIND_SOURCES_ACTIVE);
+    if (!sources.length) sources = creep.room.find(FIND_SOURCES);
+    const nearest = creep.pos.findClosestByRange(sources);
+    if (!nearest) return;
+    if (creep.harvest(nearest) !== ERR_NOT_IN_RANGE) return;
+    const open = sources.filter(s => seatFree(creep, s));
+    if (!open.length) return creep.travelTo(nearest, { range: SEAT_WAIT });
+    const source = open.length > 1 ? creep.pos.findClosestByRange(open) : open[0];
+    if (source === nearest || creep.harvest(source) === ERR_NOT_IN_RANGE) creep.travelTo(source, { range: 1 });
 }
 
 // Tower work at RCL3+: a site placed, built, the tower filled. Returns true when it used the tick.

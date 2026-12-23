@@ -121,7 +121,7 @@ var tower_Operate = {
                     //Calculate flat tower damage
                     let flatDamage = 0;
                     for (let thisTower in allTowers) {
-                        if (!allTowers[thisTower].isActive() || allTowers[thisTower].energy <= 0) {
+                        if (!runtimeCache.active(allTowers[thisTower]) || allTowers[thisTower].energy <= 0) {
                             continue;
                         }
                         let thisRange = allTowers[thisTower].pos.getRangeTo(allHostiles[thisHostile]);
@@ -221,7 +221,7 @@ var tower_Operate = {
                     //Calculate flat tower damage
                     let flatDamage = 0;
                     for (let thisTower in allTowers) {
-                        if (!allTowers[thisTower].isActive() || allTowers[thisTower].energy <= 0) {
+                        if (!runtimeCache.active(allTowers[thisTower]) || allTowers[thisTower].energy <= 0) {
                             continue;
                         }
                         let thisRange = allTowers[thisTower].pos.getRangeTo(pHostiles[thisHostile]);
@@ -628,8 +628,7 @@ function repairDelay(thisRoom, roomIntel) {
 }
 
 // Keeps Memory.towerNeedEnergy (what suppliers fill) in step with the tower's energy.
-function noteEnergy(tower) {
-    const name = tower.room.name;
+function noteEnergy(tower, name = tower.room.name) {
     if (!Memory.towerNeedEnergy[name]) Memory.towerNeedEnergy[name] = [];
     const list = Memory.towerNeedEnergy[name];
     const at = list.indexOf(tower.id);
@@ -723,7 +722,7 @@ function killNow(hostile, room) {
     const staffing = require('defense.staffing');
     let damage = 0;
     for (const t of runtimeCache.find(room, FIND_MY_STRUCTURES, { filter: { structureType: STRUCTURE_TOWER } })) {
-        if ((t.store ? t.store[RESOURCE_ENERGY] || 0 : t.energy || 0) < 10 || (t.isActive && !t.isActive())) continue;
+        if ((t.store ? t.store[RESOURCE_ENERGY] || 0 : t.energy || 0) < 10 || !runtimeCache.active(t)) continue;
         damage += staffing.towerDamage(t.pos.getRangeTo(hostile));
     }
     damage = staffing.effectiveDamage(hostile, damage);
