@@ -385,6 +385,7 @@ function run(creep) {
     }
     if (c.upgradeBlocked > 0) return give(creep, Game.time + c.upgradeBlocked);
     if (!creep.getActiveBodyparts(CLAIM)) return give(creep, Game.time + 1);
+    if (require('system.promised').promised(dest)) return give(creep, Game.time + 100000);   // left to a neighbour
     if (bait.slotTaken()) return creep.suicide();     // the last GCL slot is the expansion's
     require('creep.claimer').signClaim(creep, c);   // signed as it claims (creep.claimer CLAIM_SIGN)
     const result = creep.claimController(c);

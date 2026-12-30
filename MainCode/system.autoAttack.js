@@ -4,10 +4,15 @@
 //   - home holds a whole squad's T3 boosts and a little over (STOCK), above its guard quads' reserve,
 //   - the target is owned (never just reserved), seen so within FRESH ticks (Memory.badRooms), and nobody attacks it,
 //   - a squad walks there within MAX_TRAVEL ticks (travel).
-// Every CHECK_EVERY ticks, one order at most: the shortest walk of all ready homes and targets. The order then runs
+// Every CHECK_EVERY ticks, one order at most, of all ready homes and targets: rooms below RCL8 first (weak: few or no towers,
+// thin walls, a room still being built up; the user's rule, 2026-12-30), then the shortest walk. The order then runs
 // like any other: attackQuads() shows it, attackStop() ends it.
+// An order opened here on an RCL8 room gives way to a weak one its home reaches (giveWay) once it has run GIVE_WAY ticks and his
+// walls aren't breaking: its squads on their way go over to the new target, the rest come home. That goes for a home that isn't
+// safe too (system.attackQuads.homeTrouble), with a squad out already: it costs the home nothing. W1N9 worked on W9N8's 130M of
+// walls while W4N9, RCL5 without a tower or a wall, was built up beside it.
 //
-// Not opened again: a target whose last order ended within RETRY_AFTER ticks, and one stopped from the console
+// Not opened again: a target whose last order ended within RETRY_AFTER ticks (RETRY_WEAK a weak one), and one stopped from the console
 // (attackStop: Memory.attackQuads.held) until attack() is run on it by hand.
 // An order opened here (order.auto) is ended when its room turns out to be somebody else's by now, or when no squad
 // has been in and none could be sent for STUCK ticks (no way in, no body that holds, safe mode): it would keep its
@@ -34,9 +39,11 @@ const RANGE = 10;                 // rooms: what MAX_TRAVEL ticks can cross, and
 const FRESH = 5000;
 const REFRESH = 2000;
 const RETRY_AFTER = 5000;
+const RETRY_WEAK = 1500;
+const GIVE_WAY = 1500;            // ticks an attack on an RCL8 room has before it makes way for a weak one
 const RETRY_HELD = 50000;         // ...this long if two squads at once got nowhere (system.attackQuads.tooDear)
 const STUCK = 1500;
-const CALM = 1400;                // ticks since a player was last in the home (defense.watch keeps it 1,500)
+const CALM = attack.CALM;         // ticks since a player was last in the home (defense.watch keeps it 1,500)
 const ENERGY_MIN = 150000;
 const TRAVEL_TTL = 5000;
 const SEARCHES = 2;               // path searches a check
@@ -75,8 +82,8 @@ function rcl8(room) {
 }
 function homes() { return Object.keys(Game.rooms).filter(name => rcl8(Game.rooms[name])); }
 // Why this home starts no attack now, whoever the target; null: it can.
-function busy(name) {
-    if (attack.homes().has(name)) return 'running an attack';
+function busy(name, ignore) {
+    if (Object.values(attack.orders()).some(o => o.home === name && o !== ignore)) return 'running an attack';
     if ((Memory.roomsUnderAttack || []).includes(name)) return 'under attack';
     // Attacked a while ago, they come back, and it needs what it has: W1N9 opened one 460 ticks after Atanner's first wave, with
     // 115,000 energy, sent four T3 creeps off and had 33,000 left halfway through the second (2026-12-30).
@@ -84,6 +91,7 @@ function busy(name) {
     if (watch && watch.deep && Game.time - watch.last < CALM) return 'attacked ' + (Game.time - watch.last) + ' ticks ago';
     const room = Game.rooms[name], stored = s => (s && s.store && s.store[RESOURCE_ENERGY]) || 0;
     if (room && room.storage && stored(room.storage) + stored(room.terminal) < ENERGY_MIN) return 'short of energy';
+    if (attack.cutOff(name)) return 'cut off from our other terminals';
     return null;
 }
 // The first compound the home is short of against this player: { res, have, want }, or null.
@@ -103,11 +111,11 @@ function short(name, owner) {
 function targets() {
     const state = attack.state(), held = state.held || {}, out = [];
     for (const name in Memory.badRooms || {}) {
-        const { o: owner, t } = Memory.badRooms[name];
+        const { o: owner, t, l: level = 8 } = Memory.badRooms[name], weak = level < 8;
         if (!listed(owner) || Game.time - t > FRESH || attack.order(name) || held[name] !== undefined) continue;
-        if (state.done.some(d => d.target === name && Game.time - d.at < (d.held ? RETRY_HELD : RETRY_AFTER))) continue;
+        if (state.done.some(d => d.target === name && Game.time - d.at < (d.held ? RETRY_HELD : weak ? RETRY_WEAK : RETRY_AFTER))) continue;
         if (!require('room.status').open(name)) continue;
-        out.push({ name, owner });
+        out.push({ name, owner, level, weak });
     }
     return out;
 }
@@ -163,6 +171,12 @@ function run() {
         console.log('[autoAttack] ' + Memory.autoAttackError.stack);
     }
 }
+// The order of this home that is to make way for a weak target, or undefined.
+function giveWay(home) {
+    const list = Object.values(attack.orders()).filter(o => o.home === home), o = list[0];
+    return list.length === 1 && o.auto && o.phase === 'assault' && o.intel && o.intel.level >= 8 && Game.time - o.since >= GIVE_WAY && (o.progress || {}).verdict !== 'breaking' &&
+        !attack.members(o.target).some(c => c.room && c.room.name === o.target) ? o : undefined;
+}
 function check() {
     searches = SEARCHES;
     const list = targets();
@@ -170,14 +184,15 @@ function check() {
     const watchers = homes().filter(hasObserver);
     let best = null, untimed = false;
     for (const home of homes()) {
-        if (busy(home)) continue;
-        const near = list.filter(t => linear(home, t.name) <= RANGE).sort((a, b) => linear(home, a.name) - linear(home, b.name));
+        const old = giveWay(home), squads = old ? attack.movable(old).length : 0;
+        if (busy(home, old) && !squads) continue;
+        const near = list.filter(t => linear(home, t.name) <= RANGE && (!old || t.weak)).sort((a, b) => b.weak - a.weak || linear(home, a.name) - linear(home, b.name));
         for (const t of near) {
             // The order plans on an observer's look: without one in range it would only wait.
-            if (!watchers.some(w => linear(w, t.name) <= RANGE) || short(home, t.owner)) continue;
+            if (!watchers.some(w => linear(w, t.name) <= RANGE) || (!squads && short(home, t.owner))) continue;
             const ticks = travel(home, t.name);
-            if (ticks === undefined) untimed = true;
-            else if (ticks <= MAX_TRAVEL && (!best || ticks < best.ticks)) best = { home, target: t.name, owner: t.owner, ticks };
+            if (ticks === undefined) { untimed = true; continue; }
+            if (ticks <= MAX_TRAVEL && (!best || t.weak > best.weak || (t.weak === best.weak && ticks < best.ticks))) best = { home, target: t.name, owner: t.owner, ticks, level: t.level, weak: t.weak, old };
         }
     }
     if (!best || untimed) return null;   // the rest is timed at the next checks: the nearest one goes first
@@ -185,6 +200,10 @@ function check() {
     const o = attack.order(best.target);
     if (!o) { console.log('[autoAttack] ' + result); return null; }
     o.auto = 1;
+    if (best.old) {
+        const n = attack.handOver(best.old, o);
+        attack.end(best.old, 'gives way to ' + best.target + ' (RCL' + best.level + ')' + (n ? '; ' + n + ' squads go there' : ''));
+    }
     console.log('[autoAttack] ' + best.home + ' -> ' + best.target + ' (' + best.owner + '), ' + best.ticks + ' ticks away');
     return best;
 }
@@ -212,8 +231,10 @@ function observeRequest(home) {
     const bad = Memory.badRooms || {};
     let stale;
     for (const name in bad) {
-        if (!listed(bad[name].o) || Game.time - bad[name].t < REFRESH || Game.rooms[name] || linear(home, name) > RANGE) continue;
-        if (!stale || bad[name].t < bad[stale].t) stale = name;
+        // (Those whose level isn't known yet first, the nearest of them.)
+        if (!listed(bad[name].o) || (bad[name].l !== undefined && Game.time - bad[name].t < REFRESH) || Game.rooms[name] || linear(home, name) > RANGE) continue;
+        const rank = n => (bad[n].l === undefined ? linear(home, n) : 1000 + bad[n].t);
+        if (!stale || rank(name) < rank(stale)) stale = name;
     }
     if (stale) return stale;
     const list = area(home), scan = Memory.autoAttackScan || (Memory.autoAttackScan = {});
@@ -236,7 +257,7 @@ function report() {
         if (why) { lines.push('  ' + home + ': ' + why); continue; }
         const near = list.filter(t => linear(home, t.name) <= RANGE).map(t => {
             const trip = trips[home + '>' + t.name], s = short(home, t.owner);
-            return t.name + ' (' + t.owner + ', ' + (s ? 'short of ' + s.res + ' ' + s.have + '/' + s.want :
+            return t.name + ' (' + t.owner + ', RCL' + t.level + ', ' + (s ? 'short of ' + s.res + ' ' + s.have + '/' + s.want :
                 !trip ? 'not timed yet' : trip.ticks === Infinity ? 'over ' + MAX_TRAVEL + ' ticks away' : trip.ticks + ' ticks') + ')';
         });
         lines.push('  ' + home + ': ' + (near.join(', ') || 'no target within ' + RANGE + ' rooms'));
@@ -246,5 +267,5 @@ function report() {
     return lines.join('\n');
 }
 
-module.exports = { run, check, upkeep, enabled, listed, targets, busy, short, stockWanted, travel, walk, observeRequest, report,
+module.exports = { giveWay, GIVE_WAY, RETRY_WEAK, run, check, upkeep, enabled, listed, targets, busy, short, stockWanted, travel, walk, observeRequest, report,
     PLAYERS, CHECK_EVERY, MAX_TRAVEL, FRESH, REFRESH, RETRY_AFTER, STUCK, SCAN_AT };

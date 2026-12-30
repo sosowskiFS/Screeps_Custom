@@ -167,7 +167,7 @@ function defendersOf(room) {
 // the whole force once it closes in), through its boosted TOUGH.
 function damageOn(room, t, reach) {
     const staffing = require('defense.staffing');
-    let hit = towersOf(room).reduce((n, tw) => n + staffing.towerDamage(cheb(tw.pos, t.pos)), 0);
+    let hit = towersOf(room).reduce((n, tw) => n + staffing.towerHit(tw, t.pos), 0);
     for (const d of defendersOf(room)) if (cheb(d.pos, t.pos) <= reach) hit += combatIntel.assess(d).ranged;
     return staffing.effectiveDamage(t, hit);
 }

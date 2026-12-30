@@ -25,6 +25,7 @@
 //               ATTACK for WORK from then on (combat.scavenge).
 //             - Resistance (below): a dismantler squad beaten, or driven out in the open by creeps it can't beat,
 //               doesn't end the order: ranged squads come instead, until it has been quiet for a while.
+//             - Paused while the home isn't safe (homeTrouble, below).
 //             - Two fronts (o.pincer, below): his walls holding with squads in for a whole window, two squads at once from
 //               then on, on two sides of his base far apart. Ended if that costs us more than it does him.
 //             - Ends: boosts dry (BOOSTS_DRY ticks unable to boost the next quad, none out), or too many
@@ -105,6 +106,26 @@ function stop(target) {
     // Not to be attacked again by itself (system.autoAttack) until attack() is run on it.
     (state().held || (state().held = {}))[target] = Game.time;
     return 'attack: ' + target + ' ended';
+}
+// The squads of an order that can be sent to another target instead: whole and boosted, none of them in the target, with life
+// enough left for the way and some work.
+const MOVE_LIFE = 600;
+function movable(o) {
+    return o.squads.filter(q => {
+        const list = squadMembers(q.id);
+        return q.done && !q.beaten && list.length >= 3 && list.every(c => !c.spawning && !c.memory.attackRecall && c.room && c.room.name !== o.target && (c.ticksToLive || 1500) >= MOVE_LIFE);
+    });
+}
+// They go over to order `to` (from the same home).
+function handOver(from, to) {
+    const list = movable(from);
+    for (const q of list) {
+        for (const c of squadMembers(q.id)) { c.memory.destination = to.target; if (from.seen) delete from.seen[c.name]; }
+        to.squads.push({ id: q.id, created: q.created, spawned: 4, body: q.body, defense: 'unknown', done: 1, moved: from.target });
+    }
+    from.squads = from.squads.filter(q => !list.includes(q));
+    cacheTick = -1;
+    return list.length;
 }
 function log(o, text) { console.log('[attack] ' + o.home + ' -> ' + o.target + ': ' + text); }
 // The order is over: every creep of it goes home (quads unboost), and the result is kept.
@@ -920,6 +941,7 @@ function boostNeeds() {
     for (const o of Object.values(orders())) {
         if (o.phase !== 'assault' || !o.body || !(o.body.ranged || o.body.work || o.body.attack) || !Game.rooms[o.home]) continue;
         const forming = o.squads.find(q => !q.done);
+        if (o.paused && !(forming && forming.spawned >= 4)) continue;       // the labs are the home's own again
         const need = forming ? remainingNeed(o, forming) : !blocked(o) ? boostNeed(o.body) : {};
         // Leased for the whole assault, not only once the next squad is due: the labs hold its compounds
         // before its members spawn, and they boost as soon as they are out.
@@ -927,7 +949,7 @@ function boostNeeds() {
     }
     // Strikers at the terminal nodes around a target (system.attackDrain).
     for (const o of Object.values(orders())) {
-        const drain = require('system.attackDrain'), need = o.strike && Game.rooms[o.home] ? drain.needs(o) : {};
+        const drain = require('system.attackDrain'), need = o.strike && !o.paused && Game.rooms[o.home] ? drain.needs(o) : {};
         if (Object.keys(need).length) out.push({ home: o.home, need, lease: true });
     }
     return out;
@@ -1090,6 +1112,7 @@ function waveOf(n) {
 function spawnOrder(home) {
     for (const o of Object.values(orders())) {
         if (o.home !== home) continue;
+        if (o.paused || homeTrouble(home)) continue;
         if (capacity(home) < MIN_CAPACITY) { o.status = 'home below RCL7'; continue; }
         if (o.phase === 'camp') {
             const base = { homeRoom: home, destination: o.target };
@@ -1160,7 +1183,7 @@ function homes() {
 }
 // Is home spawning an attack squad now (its operator speeds the spawns up: creep.baseOp OPERATE_SPAWN)?
 function spawningFrom(home) {
-    return Object.values(orders()).some(o => o.home === home && o.phase === 'assault' && o.squads.some(q => !q.done && q.spawned < 4));
+    return Object.values(orders()).some(o => o.home === home && o.phase === 'assault' && !o.paused && o.squads.some(q => !q.done && q.spawned < 4));
 }
 function spawned(req) {
     if (req.body) spend(req.order, req.body);
@@ -1171,6 +1194,63 @@ function spawned(req) {
     } else req.order.status = 'spawning a ' + req.memory.attackRole;
 }
 
+// ---------------------------------------------------------------- is the home safe
+// An attack takes a home's energy, boosts, labs and spawns: none of it while the home needs them itself. Why it does, or null:
+//   - under attack, or a player was well inside it within CALM ticks. Off Memory.roomsUnderAttack twenty quiet ticks after each
+//     wave, W1N9 (shardX, 2026-12-30) sent a T3 squad to W9N8 between two of Atanner's, with 930 energy left in its storage;
+//   - under PAUSE_ENERGY stored (paused, until it has RESUME_ENERGY again);
+//   - cut off: its terminal reaches none of our other rooms' (Game.map.hasTerminalConnection), save those sharing a side.
+// While it lasts (o.paused { since, why }, every order from there, camps too) nothing is spawned for the order, no boosts are
+// gathered and its labs are given back. Squads out go on. One still spawning is recalled after PAUSE_RECALL ticks: its members
+// unboost and recycle at home. An order opened by itself (o.auto) with nobody out any more ends after PAUSE_MAX.
+const CALM = 1400;
+const PAUSE_ENERGY = 60000, RESUME_ENERGY = 100000;
+const PAUSE_RECALL = 100, PAUSE_MAX = 3000;
+const TROUBLE_TTL = 10;
+const troubles = Object.create(null);         // heap: home -> { t, why }
+function cutOff(name) {
+    const room = Game.rooms[name];
+    if (!room || !room.terminal || typeof Game.map.hasTerminalConnection !== 'function') return false;
+    const { x, y } = require('system.expansion').parse(name), bait = require('system.bait');
+    const others = Object.values(Game.rooms).filter(r => r.name !== name && r.controller && r.controller.my && r.terminal && r.terminal.my !== false && !bait.isBait(r.name))
+        .filter(r => { const p = require('system.expansion').parse(r.name); return Math.abs(p.x - x) + Math.abs(p.y - y) > 1; });
+    return others.length > 0 && !others.some(r => Game.map.hasTerminalConnection(name, r.name));
+}
+function homeTrouble(name, paused = false) {
+    const id = name + (paused ? '+' : ''), hit = troubles[id];
+    if ((Memory.roomsUnderAttack || []).includes(name)) return 'under attack';
+    if (hit && Game.time >= hit.t && Game.time - hit.t < TROUBLE_TTL) return hit.why;
+    const room = Game.rooms[name], watch = Memory.defenseWatch && Memory.defenseWatch[name], stored = s => (s && s.store && s.store[RESOURCE_ENERGY]) || 0;
+    let why = null;
+    if (watch && watch.deep && Game.time - watch.last < CALM) why = 'attacked ' + (Game.time - watch.last) + ' ticks ago';
+    else if (room && room.storage && stored(room.storage) + stored(room.terminal) < (paused ? RESUME_ENERGY : PAUSE_ENERGY)) why = 'short of energy (' + short(stored(room.storage) + stored(room.terminal)) + ')';
+    else if (cutOff(name)) why = 'cut off from our other terminals';
+    troubles[id] = { t: Game.time, why };
+    return why;
+}
+// Every tick. False: the order ended.
+function watchHome(o) {
+    const why = homeTrouble(o.home, !!o.paused);
+    if (!why) {
+        if (o.paused) { log(o, o.home + ' is safe again; the attack goes on'); delete o.paused; o.replan = 1; }
+        return true;
+    }
+    if (!o.paused) { o.paused = { since: Game.time, why }; log(o, 'paused: ' + o.home + ' is ' + why); }
+    o.paused.why = why;
+    o.status = 'paused: ' + o.home + ' is ' + why;
+    delete o.dryAt;
+    if (Game.time - o.paused.since >= PAUSE_RECALL) for (const q of o.squads) {
+        if (q.done || q.spawned >= 4) continue;
+        for (const c of squadMembers(q.id)) if (c.memory) c.memory.attackRecall = 1;
+        q.recalled = 1;
+        log(o, q.id + ' was still spawning: its ' + squadMembers(q.id).length + ' members are recalled');
+    }
+    o.squads = o.squads.filter(q => !q.recalled);
+    const out = members(o.target).some(c => c.memory && !c.memory.attackRecall);
+    if (o.auto && !out && Game.time - o.paused.since >= PAUSE_MAX) { end(o, o.home + ' is not safe: ' + why); return false; }
+    return true;
+}
+
 // ---------------------------------------------------------------- upkeep
 function run() {
     state();
@@ -1178,6 +1258,7 @@ function run() {
         if (!o.phase) o.phase = 'assault';
         if (o.lost === undefined) o.lost = 0;
         if (!countLosses(o)) continue;
+        if (!watchHome(o)) continue;
         const inside = o.phase === 'assault' ? members(o.target).filter(c => role(c) === 'quad' && c.room && c.room.name === o.target && !c.spawning) : [];
         if (inside.length) {
             const pr = o.progress || (o.progress = { since: Game.time });
@@ -1194,7 +1275,7 @@ function run() {
         look(o);
         if (!order(o.target)) continue;
         if (o.phase === 'assault') armSquads(o);
-        supply(o);
+        if (!o.paused) supply(o);
         const dear = o.phase === 'assault' && tooDear(o);
         if (dear) { end(o, dear); state().done[0].held = 1; continue; }
         if (o.phase === 'assault' && !o.pincer && noProgress(o)) { end(o, 'no progress (' + PROGRESS_WINDOW + ' ticks with squads in: no wall damage, none of his boosts spent)'); continue; }
@@ -1215,7 +1296,7 @@ function run() {
         // Boosts dry: what the forming squad still takes (or the next one, when it is due) is neither in the
         // home's stock nor to be had from our other rooms on the shard (empireShort), for BOOSTS_DRY ticks, with
         // no boosted quad out. Members waiting at home are recalled (they unboost what they have).
-        if (o.phase === 'assault') {
+        if (o.phase === 'assault' && !o.paused) {
             const forming = o.squads.find(q => !q.done);
             // (Of the first squad: short of a second one only, the order goes on with one.)
             const short = forming ? empireShort(o, remainingNeed(o, forming)) : due(o, 1) ? empireShort(o, boostNeed(o.body)) : null;
@@ -1266,7 +1347,7 @@ function report(target) {
         orders: Object.values(orders()).filter(o => !target || o.target === target).map(o => ({
             target: o.target, home: o.home, phase: o.phase, status: o.status, since: o.since, lost: o.lost || 0, progress: progressReport(o),
             defense: o.intel.owner ? require('combat.defenseProfile').classify(o.intel.owner) : undefined,
-            pincer: o.pincer, raid: o.raid, guardsUntil: o.raid ? guardsUntil(o) : undefined, resist: o.resist, beaten: o.beaten || 0, observer: o.observer, safeModeLeft: safeModeLeft(o), intel: o.intel, body: o.body, lead: lead(o), travel: o.travel,
+            paused: o.paused, pincer: o.pincer, raid: o.raid, guardsUntil: o.raid ? guardsUntil(o) : undefined, resist: o.resist, beaten: o.beaten || 0, observer: o.observer, safeModeLeft: safeModeLeft(o), intel: o.intel, body: o.body, lead: lead(o), travel: o.travel,
             plan: o.phase === 'assault' && o.plan && !o.plan.none ? { side: o.plan.side, staging: o.plan.staging, goal: o.plan.goal, size: o.plan.size,
                 ticks: o.plan.ticks, barriers: o.plan.barriers.map(b => b[0] + ',' + b[1] + (b[2] ? ' hop' : '')),
                 fallback: o.plan.fallback ? { side: o.plan.fallback.side, staging: o.plan.fallback.staging, barriers: o.plan.fallback.barriers.map(b => b[0] + ',' + b[1] + (b[2] ? ' hop' : '')) } : null } : o.plan,
@@ -1281,6 +1362,6 @@ function report(target) {
     };
 }
 
-module.exports = { stuck, startPincer, tooDear, openFront, FAIR_TRIAL, PAYS, BREAK_WITHIN, summary, armSquads, watchScavengers, raiding, raidDue, drained, watchDrained, DRAINED_ENERGY, startRaids, watchGuards, guardsUntil, abreast, outdated, watchDefense, resisted, watchResistance, giveWay, outmatched, quietFor, state, orders, order, command, stop, end, run, spawningFrom, homes, remainingNeed, look, makePlan, shift, closeSide, spawnOrder, spawned, boostNeeds,
+module.exports = { movable, handOver, homeTrouble, cutOff, watchHome, CALM, PAUSE_ENERGY, RESUME_ENERGY, PAUSE_RECALL, PAUSE_MAX, stuck, startPincer, tooDear, openFront, FAIR_TRIAL, PAYS, BREAK_WITHIN, summary, armSquads, watchScavengers, raiding, raidDue, drained, watchDrained, DRAINED_ENERGY, startRaids, watchGuards, guardsUntil, abreast, outdated, watchDefense, resisted, watchResistance, giveWay, outmatched, quietFor, state, orders, order, command, stop, end, run, spawningFrom, homes, remainingNeed, look, makePlan, shift, closeSide, spawnOrder, spawned, boostNeeds,
     observeRequest, squadMembers, members, campers, declaimers, looters, looterDue, lootersWanted, looterBody, travelTicks, lead, blocked, due, waveOf, liftAvoid, defended, secure, camperDue, declaimerDue, assaultDeclaim, controllerOpen, declaimerRequest, squadRequest, pushedOut, attacked,
     nukeIn, nukeSoon, noteNukes, NUKE_CLEAR, squadNeed, safeModeLeft, report, countLosses, empireShort, supply, SUPPLY_EVERY, startCamp, watchProgress, progressWindow, progressReport, noProgress, bodyIn, BODY_WAIT, PROGRESS_WINDOW, PROGRESS_EVERY };

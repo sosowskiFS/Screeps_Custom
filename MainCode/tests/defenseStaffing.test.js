@@ -214,3 +214,41 @@ test('staffing against a T3-TOUGH member counts the layer once, not healing / 0.
     const n = staffing.needed(room, 320);
     assert.ok(n < Math.ceil(4160 * 1.3 / 320), 'fewer than the flat model: ' + n);
 });
+
+// An operator's OPERATE_TOWER (+10% to +50%) or an enemy's DISRUPT_TOWER on a tower counts in every estimate of its damage.
+function powered(g, towers, effect, level) {
+    g.PWR_OPERATE_TOWER = 3; g.PWR_DISRUPT_TOWER = 15;
+    g.POWER_INFO = { 3: { effect: [1.1, 1.2, 1.3, 1.4, 1.5] }, 15: { effect: [0.9, 0.8, 0.7, 0.6, 0.5] } };
+    for (const t of towers) t.effects = [{ effect, power: effect, level, ticksRemaining: 50 }];
+}
+
+test('tower boosts count: range first, then the effects, rounded down as the engine does it', () => {
+    const { g, room, staffing } = setup();
+    const tower = room.find(g.FIND_MY_STRUCTURES)[0], at = { x: 24, y: 8 };   // 8 tiles
+    assert.equal(staffing.towerHit(tower, at), 510);
+    powered(g, [tower], 3, 3);
+    assert.equal(staffing.towerHit(tower, at), 663);
+    powered(g, [tower], 15, 5);
+    assert.equal(staffing.towerHit(tower, at), 255);
+    tower.effects = [{ effect: 99, level: 1 }];
+    assert.equal(staffing.towerHit(tower, at), 510, 'other effects do nothing to it');
+});
+
+test('tower boosts count in how many defenders a room needs', () => {
+    const plain = setup().staffing;
+    const wants = (effect, level) => { const s = setup(); if (effect) powered(s.g, s.room.find(s.g.FIND_MY_STRUCTURES), effect, level); return s.staffing.needed(s.room, 200); };
+    assert.ok(plain);
+    assert.equal(wants(), 5);
+    assert.ok(wants(3, 3) < 5, 'boosted towers do more of it');
+    assert.ok(wants(15, 5) > 5, 'disrupted ones less');
+});
+
+test('no module works out tower damage without the effects', () => {
+    const fs = require('fs'), path = require('path'), root = path.join(__dirname, '..');
+    // towerDamage(range) is the plain figure: only the shared towerHit and the two that multiply by the tower's power use it.
+    const allowed = ['defense.staffing.js', 'combat.siege.js', 'special.linkRaid.js'];
+    for (const f of fs.readdirSync(root).filter(n => n.endsWith('.js') && !allowed.includes(n))) {
+        const code = fs.readFileSync(path.join(root, f), 'utf8');
+        assert.ok(!/towerDamage\(|TOWER_POWER_ATTACK/.test(code), f + ': use defense.staffing.towerHit');
+    }
+});

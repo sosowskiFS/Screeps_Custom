@@ -101,17 +101,6 @@ function build(name, terrain, objects, exits = {}) {
     return v;
 }
 
-// A tower's damage multiplier from power effects on it (an operator's OPERATE_TOWER raises it).
-function towerPower(s) {
-    let power = 1;
-    if (typeof PWR_OPERATE_TOWER === 'undefined' || typeof POWER_INFO === 'undefined') return power;
-    for (const e of s.effects || []) {
-        if ((e.effect === PWR_OPERATE_TOWER || e.effect === PWR_DISRUPT_TOWER) && POWER_INFO[e.effect] && POWER_INFO[e.effect].effect) {
-            power *= POWER_INFO[e.effect].effect[(e.level || 1) - 1] || 1;
-        }
-    }
-    return power;
-}
 // A live room in sight. Everything not ours and not unowned counts as its.
 let viewTick = -1, viewCache = {};
 function viewOf(room) {
@@ -132,7 +121,7 @@ function buildView(room) {
             const boost = typeof RESOURCE_CATALYZED_KEANIUM_ALKALIDE !== 'undefined' ? RESOURCE_CATALYZED_KEANIUM_ALKALIDE : 'XKHO2';
             o.boostStock = s.store[boost] || 0;
         }
-        if (s.structureType === STRUCTURE_TOWER && !o.my) { o.energy = store(s); o.power = towerPower(s); }
+        if (s.structureType === STRUCTURE_TOWER && !o.my) { o.energy = store(s); o.power = staffing.towerPower(s); }
         objects.push(o);
     }
     for (const s of room.find(FIND_SOURCES)) objects.push({ type: 'source', x: s.pos.x, y: s.pos.y });

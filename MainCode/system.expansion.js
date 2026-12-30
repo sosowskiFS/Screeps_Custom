@@ -53,6 +53,7 @@ const roomCpu = require('runtime.roomCpu');
 const reachability = require('system.reachability');
 const badRooms = require('system.badRooms');
 const planner = require('base.planner');
+const { promised } = require('system.promised');
 const { Traveler } = require('traveler');
 
 const CPU_MARGIN = 0.85;
@@ -330,10 +331,10 @@ function coverage(homes) {
 }
 
 // Not ours to support: a decoy (W1N9 adopted the bait room E2N11 as a young room and sent it helpers and guards for
-// days), or a shardX target, supported from the other shards (system.shardX). One under way is dropped, and its
-// helpers go home to work there.
+// days), a shardX target, supported from the other shards (system.shardX), or a room promised to a neighbour. One under
+// way is dropped, and its helpers go home to work there.
 function unsupported(roomName) {
-    return require('system.bait').isBait(roomName) ||
+    return !!promised(roomName) || require('system.bait').isBait(roomName) ||
         (onShardX() && require('system.shardX').targets().some(t => t.r === roomName));
 }
 
@@ -452,6 +453,7 @@ function never(name) {
 }
 
 function invalidReason(name, entry, ctx) {
+    if (promised(name)) return 'left to ' + promised(name);
     if (never(name)) return 'given up for good';
     if (!entry || !fresh(entry, INTEL_MAX_AGE)) return 'no intel';
     if (!require('room.status').open(name)) return 'closed (cannot be entered)';
@@ -486,7 +488,7 @@ function remotePotential(name) {
         const entry = Memory.expandIntel && Memory.expandIntel[next];
         if (!entry || !entry.n || entry.k || entry.o) continue;
         if (entry.r && entry.r !== myName()) continue;
-        if (ownerOf(next)) continue;
+        if (ownerOf(next) || promised(next)) continue;
         total += entry.n;
     }
     return total;
@@ -785,7 +787,7 @@ function freeSponsors(except) {
 function progress(j) {
     if (unsupported(j.t)) {
         if (j.sp) recallHelpers(j.t, j.sp);
-        return finish(j, 'dropped (a decoy, or a room supplied from the other shards)');
+        return finish(j, 'dropped (a decoy, a room supplied from the other shards, or one left to a neighbour)');
     }
     const room = Game.rooms[j.t];
     if (j.st === 'claim') {

@@ -82,7 +82,7 @@ function noteLinks(room) {
         }
     }
     st.towers = room.find(FIND_HOSTILE_STRUCTURES, { filter: s => s.structureType === STRUCTURE_TOWER })
-        .filter(t => !t.store || (t.store[RESOURCE_ENERGY] || 0) >= 10).map(t => [t.pos.x, t.pos.y]);
+        .filter(t => !t.store || (t.store[RESOURCE_ENERGY] || 0) >= 10).map(t => [t.pos.x, t.pos.y, require('combat.intel').towerPower(t)]);
 }
 
 // The observer's turn (system.observers): E17N43 every LOOK_EVERY ticks.
@@ -197,7 +197,7 @@ function fireAt(x, y) {
         return ((intel && intel.tw) || 6) * towerDamage(0);
     }
     let dmg = 0;
-    for (const [tx, ty] of towers) dmg += towerDamage(Math.max(Math.abs(tx - x), Math.abs(ty - y)));
+    for (const [tx, ty, power] of towers) dmg += towerDamage(Math.max(Math.abs(tx - x), Math.abs(ty - y))) * (power || 1);
     return dmg;
 }
 

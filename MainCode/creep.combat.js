@@ -147,7 +147,7 @@ function groupNeed(room, intel, group, each) {
     let best = Infinity;
     for (const t of group.members) {
         const required = staffing.rawNeeded(t, combatIntel.supportHealing(t, intel) * staffing.MARGIN);
-        const tower = towers.reduce((n, tw) => n + staffing.towerDamage(Math.max(Math.abs(tw.pos.x - t.pos.x), Math.abs(tw.pos.y - t.pos.y))), 0);
+        const tower = towers.reduce((n, tw) => n + staffing.towerHit(tw, t.pos), 0);
         best = Math.min(best, Math.max(0, required - tower));
     }
     return Math.max(1, Math.ceil(best / Math.max(1, each)));

@@ -51,6 +51,7 @@ const phases = [
     ['roads', roads.run],
     ['swampRoads', () => require('system.swampRoads').run()],   // young rooms: roads only on costly swamp tiles
     ['badRooms', badRooms.update],
+    ['promised', () => require('system.promised').run()],   // rooms left to a neighbour: any of ours is unclaimed
     ['expansion', expansion.run],
     ['retire', retire.run],
     ['powerCreeps', powerCreeps.run],

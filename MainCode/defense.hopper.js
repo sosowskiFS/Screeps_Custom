@@ -168,7 +168,7 @@ function defendersWanted(room, each) {
         .filter(t => (t.store ? t.store[RESOURCE_ENERGY] || 0 : t.energy || 0) >= 10);
     let want = cap;
     for (const h of list) {
-        const tower = towers.reduce((n, t) => n + staffing.towerDamage(Math.max(Math.abs(t.pos.x - h.x), Math.abs(t.pos.y - h.y))), 0);
+        const tower = towers.reduce((n, t) => n + staffing.towerHit(t, h), 0);
         const live = Game.getObjectById(h.id);
         const lands = raw => (live && live.body ? staffing.effectiveDamage(live, raw) : raw) - (h.heal || 0);
         let n = 1;

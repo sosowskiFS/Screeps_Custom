@@ -77,6 +77,13 @@ var creep_claimer = {
 
     /** @param {Creep} creep **/
     run: function(creep) {
+        // Left to a neighbour (system.promised): not claimed, whoever sent it.
+        if (require('system.promised').promised(creep.memory.destination)) {
+            const flag = Game.flags[creep.memory.homeRoom + 'ClaimThis'];
+            if (flag && flag.pos.roomName === creep.memory.destination) flag.remove();
+            creep.suicide();
+            return;
+        }
         /*if (creep.room.name != creep.memory.destination) {
             creep.moveTo(new RoomPosition(34, 47, creep.memory.destination));
         } else {

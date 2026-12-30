@@ -30,6 +30,12 @@ function towerDamage(range) {
     return power * (1 - falloff * (range - near) / (far - near));
 }
 
+// What this tower does to something at pos now, with the power effects on it (combat.intel.towerPower): the range first,
+// then the effects, rounded down, as the engine does it.
+function towerHit(tower, pos) {
+    return Math.floor(towerDamage(rangeBetween(tower.pos, pos)) * combatIntel.towerPower(tower));
+}
+
 // Boosted TOUGH as the engine applies it (the creep tick): the damage landing on a creep in a tick is
 // walked through its body front to back, each part soaking its hits / ratio of it at that ratio (boosted
 // TOUGH 0.3 to 0.7, every other part 1). Once the TOUGH is used up the rest lands in full. A part at 0
@@ -101,7 +107,7 @@ function activeTowers(room) {
         .filter(t => !t.store || (t.store[RESOURCE_ENERGY] || 0) >= 10);
 }
 function towersOn(towers, pos) {
-    return towers.reduce((n, t) => n + towerDamage(rangeBetween(t.pos, pos)), 0);
+    return towers.reduce((n, t) => n + towerHit(t, pos), 0);
 }
 // The damage it takes to beat the healing on one hostile this tick by MARGIN, through its TOUGH.
 function beatHealing(target, intel) {
@@ -365,5 +371,5 @@ function rangedDamage(body) {
     return body.filter(p => p === RANGED_ATTACK).length * RANGED_POWER;
 }
 
-module.exports = { needed, boostShortfall, plan, spotTable, towerDamage, effectiveDamage, damageCurve, rawNeeded, rangedDamage,
+module.exports = { needed, boostShortfall, plan, spotTable, towerDamage, towerHit, towerPower: combatIntel.towerPower, effectiveDamage, damageCurve, rawNeeded, rangedDamage,
     MARGIN, MAX_DEFENDERS, REGION, HOLD_DEFENDERS, HOLD_MAX };

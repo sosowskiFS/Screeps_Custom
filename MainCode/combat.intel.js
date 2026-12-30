@@ -72,13 +72,25 @@ function sideTotals(creeps) {
     return total;
 }
 
+// A tower's damage multiplier from the power effects on it now: an operator's OPERATE_TOWER raises it, an enemy's
+// DISRUPT_TOWER lowers it. Every estimate of tower damage goes through this (defense.staffing.towerHit).
+function towerPower(tower) {
+    let power = 1;
+    if (typeof PWR_OPERATE_TOWER === 'undefined' || typeof POWER_INFO === 'undefined') return power;
+    for (const e of (tower && tower.effects) || []) {
+        if (e.effect !== PWR_OPERATE_TOWER && e.effect !== PWR_DISRUPT_TOWER) continue;
+        const info = POWER_INFO[e.effect];
+        power *= (info && info.effect && info.effect[(e.level || 1) - 1]) || 1;
+    }
+    return power;
+}
 function hostileTowerDps(room) {
     const controller = room.controller;
     if (!controller || !controller.owner || controller.my || Memory.whiteList.includes(controller.owner.username)) return 0;
     if (controller.safeMode) return 0;
     let dps = 0;
     for (const tower of runtimeCache.find(room, FIND_HOSTILE_STRUCTURES, { filter: { structureType: STRUCTURE_TOWER } })) {
-        if (tower.store && tower.store[RESOURCE_ENERGY] >= 10) dps += TOWER_DPS;
+        if (tower.store && tower.store[RESOURCE_ENERGY] >= 10) dps += TOWER_DPS * towerPower(tower);
     }
     return dps;
 }
@@ -88,7 +100,7 @@ function ownTowerDps(room) {
     if (!room.controller || !room.controller.my) return 0;
     let dps = 0;
     for (const tower of runtimeCache.find(room, FIND_MY_STRUCTURES, { filter: { structureType: STRUCTURE_TOWER } })) {
-        if (tower.store && tower.store[RESOURCE_ENERGY] >= 10) dps += TOWER_DPS;
+        if (tower.store && tower.store[RESOURCE_ENERGY] >= 10) dps += TOWER_DPS * towerPower(tower);
     }
     return dps;
 }
@@ -458,7 +470,7 @@ function focusTarget(room) {
 }
 
 module.exports = {boostOf, 
-    COMBAT_ROLES, MASS_FACTOR,
+    COMBAT_ROLES, MASS_FACTOR, towerPower,
     assess, roomIntel, verdictFor, simFighter, simulate, focusTarget, bestOf, onRampart, killTime, supportHealing, onExit, wallThreat, barriersUnderFire, barrierBreachedAt, WALL_FIRST,
     isDangerous, markOutmatched, isOutmatched, remoteThreat,
 };

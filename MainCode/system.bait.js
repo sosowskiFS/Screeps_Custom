@@ -251,7 +251,9 @@ function report(targets) {
 // own reservers out. Containers and roads stay, for mining it as a remote.
 const LEAVE_PER_TICK = 25;       // destroyed a tick, all rooms together (0.2 CPU each)
 const LEAVE_MAX = 50;            // ticks: unclaimed anyway (nothing can be destroyed while others' creeps are there)
-const KEPT = () => new Set([STRUCTURE_CONTROLLER, STRUCTURE_CONTAINER, STRUCTURE_ROAD]);
+// Every shardX room has a neutral terminal node, first in the list: it can't be destroyed, and the teardown used to stop at it.
+const NODE = typeof STRUCTURE_TERMINAL_NODE !== 'undefined' ? STRUCTURE_TERMINAL_NODE : 'terminalNode';
+const KEPT = () => new Set([STRUCTURE_CONTROLLER, STRUCTURE_CONTAINER, STRUCTURE_ROAD, NODE, 'terminalNode']);
 function giveUp(name) {
     const s = state(), room = Game.rooms[name];
     // Still ours for now: the mark stays until the next report after, or it would pass for a normal room.
@@ -265,21 +267,28 @@ function giveUp(name) {
     return true;
 }
 
+// Destroys what stands in a room of ours but containers and roads, at most budget of them: { standing, destroyed }.
+function strip(room, budget = LEAVE_PER_TICK) {
+    const kept = KEPT(), standing = room.find(FIND_STRUCTURES).filter(s => !kept.has(s.structureType));
+    let destroyed = 0;
+    for (const s of standing) {
+        if (destroyed >= budget) break;
+        if (typeof s.destroy === 'function' && s.destroy() === OK) destroyed++;   // refused: others' creeps about, or not ours to destroy
+    }
+    return { standing: standing.length, destroyed };
+}
+
 // shardX, every tick: see giveUp.
 function leave() {
     const rooms = Memory.bait && Memory.bait.rooms;
     let budget = LEAVE_PER_TICK;
     for (const name in rooms) {
         if (rooms[name].gone === undefined || rooms[name].left || !mine(name)) continue;
-        const room = Game.rooms[name], kept = KEPT();
-        const standing = room.find(FIND_STRUCTURES).filter(s => !kept.has(s.structureType));
-        if (standing.length && Game.time - rooms[name].gone < LEAVE_MAX) {
-            for (const s of standing) {
-                if (budget <= 0) return;
-                if (s.destroy() !== OK) break;      // others' creeps about: again next tick
-                budget--;
-            }
-            continue;
+        const room = Game.rooms[name];
+        if (Game.time - rooms[name].gone < LEAVE_MAX) {
+            const { standing, destroyed } = strip(room, budget);
+            budget -= destroyed;
+            if (standing) continue;       // again next tick
         }
         const result = room.controller.unclaim();
         if (result === OK) rooms[name].left = Game.time;
@@ -437,5 +446,5 @@ function noteWalls(roomName, hits) {
     else delete s.wall[roomName];
 }
 
-module.exports = { isBait, wanted, realRooms, beside, localSponsor, release, held, leave, LEAVE_MAX, dropFor, slotTaken, keepLocal, localBody, LOCAL_FULL, LOCAL_MIN, LOCAL_CHECK, report, freeSlots, due, body, digBody, noteBlock, noteGcl, claimed, noteWalls, controllerRoom, state,
+module.exports = { isBait, wanted, realRooms, beside, localSponsor, release, held, leave, strip, LEAVE_MAX, dropFor, slotTaken, keepLocal, localBody, LOCAL_FULL, LOCAL_MIN, LOCAL_CHECK, report, freeSlots, due, body, digBody, noteBlock, noteGcl, claimed, noteWalls, controllerRoom, state,
     CLAIM_BODY, KEEP_BODY, GAP, EXPANSION_SLOTS, BUCKET_MIN, DIG_HITS, DIG_LEAD };

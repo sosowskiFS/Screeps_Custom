@@ -4515,3 +4515,69 @@ test('in a line every one of them fires each time in, the ends too: no heal at r
     for (let t = 0; t < 120; t++) { const n = s.list[0].filter(c => c.room.name === 'E14N47').length; if (n === 4) ins++; s.step(); }
     assert.ok(ins > 15 && shots() - before >= 3.7 * ins, (shots() - before) + ' shots in ' + ins + ' ticks');
 });
+
+// ---------------------------------------------------------------- the home isn't safe (system.attackQuads.homeTrouble, 2026-12-30)
+function troubled(change) {
+    const w = world('E17N43'), { g, attack } = w, stock = { XZHO2: 3000, XGHO2: 3000, XKHO2: 3000, XLHO2: 3000 };
+    w.order();
+    const o = g.Memory.attackQuads.orders.E17N43, room = g.Game.rooms.HOME;
+    home(w, stock);
+    room.storage = { my: true, store: Object.assign({ [g.RESOURCE_ENERGY]: 300000 }, stock) };
+    g.Memory.roomsUnderAttack = [];
+    g.Memory.guardBoosts.rooms.HOME.need = {};
+    w.ours.length = 0;
+    for (const n in g.Game.creeps) delete g.Game.creeps[n];
+    o.squads = [];
+    attack.look = () => {};
+    g.Game.time = 50000;
+    o.plan.at = g.Game.time;
+    if (change) change(g, room, o, w);
+    return { w, g, attack, o, room, tick: (n = 1) => { for (let i = 0; i < n; i++) { g.Game.time++; o.plan.at = g.Game.time; attack.run(); } } };
+}
+test('nothing is spawned for an attack while its home is attacked, was a while ago, or is short of energy; the labs are its own again', () => {
+    const well = troubled();
+    well.tick();
+    assert.equal(well.o.paused, undefined);
+    assert.ok(well.attack.spawnOrder('HOME'), 'a squad member');
+    assert.equal(well.attack.boostNeeds().length, 1);
+    for (const [why, change] of Object.entries({
+        'under attack': g => { g.Memory.roomsUnderAttack = ['HOME']; },
+        'attacked 300 ticks ago': g => { g.Memory.defenseWatch = { HOME: { first: 1, last: 50001 - 300, deep: true } }; },
+        'short of energy': (g, room) => { room.storage.store[g.RESOURCE_ENERGY] = 930; },
+    })) {
+        const s = troubled(change);
+        s.tick();
+        assert.ok(s.o.paused && s.o.paused.why.startsWith(why), why + ': ' + JSON.stringify(s.o.paused));
+        assert.equal(s.attack.spawnOrder('HOME'), null, why);
+        assert.equal(s.attack.boostNeeds().length, 0, why);
+        assert.match(s.o.status, /^paused: HOME is /);
+    }
+});
+test('paused: goes on once safe, energy with some to spare; a squad half spawned is recalled, one out goes on; an order of its own ends with nobody out', () => {
+    const s = troubled((g, room) => { room.storage.store[g.RESOURCE_ENERGY] = 930; }), { g, o, room, attack } = s;
+    const creep = (id, i, extra) => (g.Game.creeps[id + i] = Object.assign({ name: id + i, ticksToLive: 1200, body: [], room: { name: 'X' }, memory: { attackSquad: id, attackSlot: i, destination: 'E17N43', homeRoom: 'HOME', guardBoostDone: true } }, extra));
+    o.squads = [{ id: 'out', created: 49000, spawned: 4, done: 1 }, { id: 'half', created: 49990, spawned: 2 }];
+    for (let i = 0; i < 4; i++) creep('out', i);
+    for (let i = 0; i < 2; i++) creep('half', i, { room });
+    s.tick(attack.PAUSE_RECALL - 5);
+    assert.ok(!g.Game.creeps.half0.memory.attackRecall);
+    s.tick(10);
+    assert.deepEqual([g.Game.creeps.half0.memory.attackRecall, g.Game.creeps.out0.memory.attackRecall], [1, undefined]);
+    assert.deepEqual(o.squads.map(q => q.id).join(), 'out');
+    room.storage.store[g.RESOURCE_ENERGY] = 80000;
+    s.tick(20);
+    assert.ok(o.paused, 'more than it was paused at isn\'t enough');
+    room.storage.store[g.RESOURCE_ENERGY] = 120000;
+    s.tick(20);
+    assert.equal(o.paused, undefined);
+    // For good: ended, if it opened by itself and its creeps are gone.
+    room.storage.store[g.RESOURCE_ENERGY] = 930;
+    for (const n in g.Game.creeps) delete g.Game.creeps[n];
+    o.seen = {};
+    s.tick(attack.PAUSE_MAX + 50);
+    assert.ok(attack.order('E17N43'), 'ordered by hand: only paused');
+    o.auto = 1;
+    s.tick(1);
+    assert.equal(attack.order('E17N43'), undefined);
+    assert.match(attack.state().done[0].result, /HOME is not safe/);
+});

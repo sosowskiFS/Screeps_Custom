@@ -35,6 +35,7 @@ const combatIntel = require('combat.intel');
 const { getRoomAtOffset } = require('util.common');
 const governor = require('runtime.cpuGovernor');
 const maintenance = require('system.maintenance');
+const { promised } = require('system.promised');
 
 const ME = 'Montblanc';
 const REMOTE_RANGE = 2;            // rooms (linear) from home considered for mining
@@ -223,10 +224,11 @@ function friendAtWork(room) {
     const sources = runtimeCache.find(room, FIND_SOURCES);
     return friends.some(h => (has(h, CLAIM) && near(h.pos, c.pos)) || (has(h, WORK) && sources.some(s => near(h.pos, s.pos))));
 }
-// A room left to a whitelisted player: theirs, reserved by them, or worked by them already. Seen now, else the
-// last intel.
+// A room left to a whitelisted player: promised to them (system.promised), theirs, reserved by them, or worked by them
+// already. Seen now, else the last intel.
 function ceded(roomName) {
     const room = Game.rooms[roomName];
+    if (promised(roomName)) return !(room && room.controller && room.controller.my);
     if (room) {
         const c = room.controller;
         return !!c && !c.my && (friend(c.owner && c.owner.username) || friend(c.reservation && c.reservation.username) || friendAtWork(room));
@@ -411,9 +413,10 @@ function contestable(intel) {
 }
 
 // Rooms left to a neighbour by agreement, per shard: never planned as remotes (so never contested or
-// harassed either). Creeps may still path through them. shardSeason E14S21 and E13S21: QzarSTB's.
+// harassed either). Creeps may still path through them. Rooms not to be claimed either: system.promised. shardSeason E14S21 and E13S21: QzarSTB's.
 const HANDS_OFF = { shardSeason: ['E14S21', 'E13S21'] };
 function handsOff(roomName) {
+    if (promised(roomName)) return true;
     const list = HANDS_OFF[Game.shard && Game.shard.name];
     return !!list && list.includes(roomName);
 }

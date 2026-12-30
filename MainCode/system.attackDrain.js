@@ -597,9 +597,9 @@ function tick(o) {
     const again = !o.strike && resumable(o);
     if (!drains && !o.strike && !again) return;
     look(o);
-    supply(o);
+    if (!o.paused) supply(o);              // paused: its home isn't safe (system.attackQuads.homeTrouble)
     if (o.strike) upkeep(o);
-    else if (again || !held(o)) start(o);
+    else if (!o.paused && (again || !held(o))) start(o);
 }
 // For attackQuads(): a line on both, or null.
 function describe(o) {

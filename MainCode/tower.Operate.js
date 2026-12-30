@@ -52,7 +52,7 @@ var tower_Operate = {
             let defenders = _.filter(runtimeCache.current().roomCreeps[thisRoom.name], (creep) => creep.memory.priority == 'defender');
 
             let closestHostile = Game.getObjectById(Memory.towerPickedTarget[thisRoom.name]);
-            if (closestHostile && (closestHostile.pos.roomName != thisRoom.name || (isBorderPos(closestHostile.pos) && !killNow(closestHostile, thisRoom) && !hopper.clear(thisRoom, closestHostile)))) {
+            if (closestHostile && (closestHostile.pos.roomName != thisRoom.name || !targetable(closestHostile, thisRoom))) {
                 closestHostile = null;
                 Memory.towerPickedTarget[thisRoom.name] = '';
             }
@@ -67,12 +67,13 @@ var tower_Operate = {
                 if (roomIntel && roomIntel.hostiles && roomIntel.pHostiles && roomIntel.allTowers) {
                     // On the border only when one volley kills it (killNow): it hops out otherwise. Or when
                     // nothing waits across the border to heal it (defense.hopper.clear): it heals only itself there.
-                    allHostiles = roomIntel.hostiles.filter((eCreep) => !isBorderPos(eCreep.pos) || killNow(eCreep, thisRoom) || hopper.clear(thisRoom, eCreep));
+                    // NPC invaders anywhere (targetable).
+                    allHostiles = roomIntel.hostiles.filter((eCreep) => targetable(eCreep, thisRoom));
                     pHostiles = roomIntel.pHostiles.filter((eCreep) => !isBorderPos(eCreep.pos));
                     allTowers = roomIntel.allTowers;
                 } else {
                     allHostiles = runtimeCache.find(tower.room, FIND_HOSTILE_CREEPS, {
-                        filter: (eCreep) => (!Memory.whiteList.includes(eCreep.owner.username) && (!isBorderPos(eCreep.pos) || killNow(eCreep, thisRoom) || hopper.clear(thisRoom, eCreep)))
+                        filter: (eCreep) => (!Memory.whiteList.includes(eCreep.owner.username) && targetable(eCreep, thisRoom))
                     });
                     pHostiles = runtimeCache.find(tower.room, FIND_HOSTILE_POWER_CREEPS, {
                         filter: (eCreep) => (!Memory.whiteList.includes(eCreep.owner.username) && !isBorderPos(eCreep.pos))
@@ -89,22 +90,20 @@ var tower_Operate = {
                     hostileCount += pHostiles.length;
                 }
 
-                // Fire when the towers and the defenders in range kill the target within KILL_WITHIN ticks,
-                // played out against the healing in reach of it (killTicks), the quickest kill first. Joining
-                // defenders already shooting one we can't kill is only a test (JOINT_FIRE below), and none at
-                // all with the room short of energy. The rest of the time they hold fire: the energy is kept
-                // and the burst comes as a surprise.
+                // Fire when the towers and the defenders in range out-damage the healing in reach of a target, however long
+                // the kill takes; the quickest kill first (killTicks). Else they hold fire: the energy is kept and the burst
+                // comes as a surprise. Fire that shows nothing is suspended (noteFire). NPC invaders are always shot (isInvader).
                 let damageRecord = -Infinity;
                 let targetToShoot = undefined;
-                let targetKill = Infinity;
                 let targetRatio = 0;
-                const consider = (hostile, net, engaged, raw, heal) => {
+                let targetNet = 0;
+                const consider = (hostile, net, raw, heal) => {
+                    const npc = isInvader(hostile);
                     // In safe mode they cannot heal (no intent but moving works): nothing is drain bait.
-                    if (!thisRoom.controller.safeMode && isDrainBait(hostile, net, thisRoom)) return;
+                    if (!npc && !thisRoom.controller.safeMode && isDrainBait(hostile, net, thisRoom)) return;
                     const kill = net > 0 ? killTicks(hostile, raw, heal) : Infinity;
                     const ratio = raw / Math.max(1, heal);
-                    if (kill === Infinity && (!engaged || !jointFireWorth(thisRoom))) return;
-                    if (!fireAllowed(thisRoom.name, kill, ratio)) return;
+                    if (!npc && (!(net > 0) || !fireAllowed(thisRoom.name, kill, ratio))) return;
                     // One we kill before any we don't; of those a creep taking our walls down first
                     // (combat.intel.wallThreat), the fastest breaker first; then the quickest kill.
                     const breaking = require('combat.intel').wallThreat(hostile, thisRoom);
@@ -112,8 +111,8 @@ var tower_Operate = {
                     if (score > damageRecord) {
                         damageRecord = score;
                         targetToShoot = hostile;
-                        targetKill = kill;
                         targetRatio = ratio;
+                        targetNet = net;
                     }
                 };
 
@@ -122,46 +121,10 @@ var tower_Operate = {
                 for (let thisHostile in allHostiles) {
                     //Shoot at whatever target you can do the most damage to
                     //Calculate flat tower damage
-                    let flatDamage = 0;
-                    for (let thisTower in allTowers) {
-                        if (!runtimeCache.active(allTowers[thisTower]) || allTowers[thisTower].energy <= 0) {
-                            continue;
-                        }
-                        let thisRange = allTowers[thisTower].pos.getRangeTo(allHostiles[thisHostile]);
-                        let thisTowerDamage = TOWER_POWER_ATTACK;
-                        if (thisRange > TOWER_OPTIMAL_RANGE) {
-                            if (thisRange > TOWER_FALLOFF_RANGE) {
-                                thisRange = TOWER_FALLOFF_RANGE;
-                            }
-                            thisTowerDamage -= thisTowerDamage * TOWER_FALLOFF * (thisRange - TOWER_OPTIMAL_RANGE) / (TOWER_FALLOFF_RANGE - TOWER_OPTIMAL_RANGE);
-                        }
-                        if (allTowers[thisTower].effects) {
-                            for (let thisPower in allTowers[thisTower].effects) {
-                                let powerEffect = allTowers[thisTower].effects[thisPower];
-                                if (powerEffect.effect == PWR_OPERATE_TOWER || powerEffect.effect == PWR_DISRUPT_TOWER) {
-                                    thisTowerDamage *= POWER_INFO[powerEffect.effect].effect[powerEffect.level - 1];
-                                }
-                            }
-                        }
-                        flatDamage += Math.floor(thisTowerDamage);
-                    }
+                    let flatDamage = towersDamage(allTowers, allHostiles[thisHostile]);
 
                     //Add in potential defender damage
-                    let defenderDamage = 0;             
-                    for (let thisDefender in defenders) {
-                        if (defenders[thisDefender].pos.inRangeTo(allHostiles[thisHostile], 3)) {
-                            defenders[thisDefender].body.forEach(function(thisPart) {
-                                if (thisPart.hits > 0) {
-                                    if (thisPart.type == RANGED_ATTACK && thisPart.boost) {
-                                        defenderDamage += RANGED_ATTACK_POWER * BOOSTS['ranged_attack'][thisPart.boost]['rangedAttack']
-                                    } else if (thisPart.type == RANGED_ATTACK) {
-                                        defenderDamage += RANGED_ATTACK_POWER
-                                    }
-                                }
-                            });
-                        }                      
-                    }
-                    flatDamage += defenderDamage;
+                    flatDamage += defenderDamage(defenders, allHostiles[thisHostile]);
                     let rawDamage = flatDamage;
 
                     //Subtract target's TOUGH & HEAL damage soak
@@ -218,52 +181,16 @@ var tower_Operate = {
                     }
 
                     //Determine if this beats the best
-                    consider(allHostiles[thisHostile], flatDamage - damageReduction, defenderDamage > 0, rawDamage, damageReduction);
+                    consider(allHostiles[thisHostile], flatDamage - damageReduction, rawDamage, damageReduction);
                 }
 
                 for (let thisHostile in pHostiles) {
                     //Shoot at whatever target you can do the most damage to
                     //Calculate flat tower damage
-                    let flatDamage = 0;
-                    for (let thisTower in allTowers) {
-                        if (!runtimeCache.active(allTowers[thisTower]) || allTowers[thisTower].energy <= 0) {
-                            continue;
-                        }
-                        let thisRange = allTowers[thisTower].pos.getRangeTo(pHostiles[thisHostile]);
-                        let thisTowerDamage = TOWER_POWER_ATTACK;
-                        if (thisRange > TOWER_OPTIMAL_RANGE) {
-                            if (thisRange > TOWER_FALLOFF_RANGE) {
-                                thisRange = TOWER_FALLOFF_RANGE;
-                            }
-                            thisTowerDamage -= thisTowerDamage * TOWER_FALLOFF * (thisRange - TOWER_OPTIMAL_RANGE) / (TOWER_FALLOFF_RANGE - TOWER_OPTIMAL_RANGE);
-                        }
-                        if (allTowers[thisTower].effects) {
-                            for (let thisPower in allTowers[thisTower].effects) {
-                                let powerEffect = allTowers[thisTower].effects[thisPower];
-                                if (powerEffect.effect == PWR_OPERATE_TOWER || powerEffect.effect == PWR_DISRUPT_TOWER) {
-                                    thisTowerDamage *= POWER_INFO[powerEffect.effect].effect[powerEffect.level - 1];
-                                }
-                            }
-                        }
-                        flatDamage += Math.floor(thisTowerDamage);
-                    }
+                    let flatDamage = towersDamage(allTowers, pHostiles[thisHostile]);
 
                     //Add in potential defender damage
-                    let defenderDamage = 0;             
-                    for (let thisDefender in defenders) {
-                        if (defenders[thisDefender].pos.inRangeTo(pHostiles[thisHostile], 3)) {
-                            defenders[thisDefender].body.forEach(function(thisPart) {
-                                if (thisPart.hits > 0) {
-                                    if (thisPart.type == RANGED_ATTACK && thisPart.boost) {
-                                        defenderDamage += RANGED_ATTACK_POWER * BOOSTS['ranged_attack'][thisPart.boost]['rangedAttack']
-                                    } else if (thisPart.type == RANGED_ATTACK) {
-                                        defenderDamage += RANGED_ATTACK_POWER
-                                    }
-                                }
-                            });
-                        }                      
-                    }
-                    flatDamage += defenderDamage;
+                    flatDamage += defenderDamage(defenders, pHostiles[thisHostile]);
 
                     //Subtract target's TOUGH & HEAL damage soak
                     let damageReduction = 0;
@@ -319,7 +246,7 @@ var tower_Operate = {
                         }
 
                         //Determine if this beats the best
-                        consider(pHostiles[thisHostile], flatDamage - damageReduction, defenderDamage > 0, rawDamage, damageReduction);
+                        consider(pHostiles[thisHostile], flatDamage - damageReduction, rawDamage, damageReduction);
                     }
                     
                 }
@@ -328,14 +255,15 @@ var tower_Operate = {
                 if (targetToShoot) {
                     closestHostile = targetToShoot;
                 }
-                noteFire(thisRoom, targetToShoot, targetKill, targetRatio);
+                // (Shots at an invader are no test: they never count towards holding fire.)
+                noteFire(thisRoom, isInvader(targetToShoot) ? undefined : targetToShoot, targetNet, targetRatio);
                 if (!targetToShoot) held[thisRoom.name] = 1;
             }
             // Against Harabi, read by his squads' speech while it keeps matching (combat.harabi): a burst
             // big enough to make his squad retreat, or no shot at all.
             const harabiOrder = require('combat.harabi').towerOrder(thisRoom);
             if (harabiOrder) {
-                closestHostile = harabiOrder.target || null;
+                closestHostile = harabiOrder.target || (isInvader(closestHostile) ? closestHostile : null);
                 if (!closestHostile) Memory.towerPickedTarget[thisRoom.name] = '';
             }
 
@@ -660,17 +588,38 @@ function budgetRepairDelay(room, roomIntel) {
     return Math.max(1, Math.min(REPAIR_DELAY_MAX, Math.ceil(effs.length * cost / (budget * share * efficiency))));
 }
 
-// How many ticks of `raw` damage a tick kill it, healed by `heal` a tick (HEAL_SLACK over: more healers step up to one
-// under fire); Infinity past KILL_WITHIN. Played out tick by tick: with its TOUGH gone it falls faster than it does at first.
-const KILL_WITHIN = 10;
+// What the towers do to it a tick at their ranges, power effects on them counted (defense.staffing.towerHit).
+function towersDamage(towers, hostile) {
+    const staffing = require('defense.staffing');
+    return towers.reduce((n, t) => (runtimeCache.active(t) && t.energy > 0 ? n + staffing.towerHit(t, hostile.pos) : n), 0);
+}
+
+// What the defenders in range deal to it a tick: ranged within 3, melee beside it, boosts counted.
+function defenderDamage(defenders, hostile) {
+    let damage = 0;
+    for (const d of defenders) {
+        const range = d.pos.getRangeTo(hostile);
+        if (range > 3) continue;
+        for (const p of d.body || []) {
+            if (!(p.hits > 0)) continue;
+            if (p.type === RANGED_ATTACK) damage += RANGED_ATTACK_POWER * (p.boost ? BOOSTS[RANGED_ATTACK][p.boost].rangedAttack : 1);
+            else if (p.type === ATTACK && range <= 1) damage += ATTACK_POWER * (p.boost ? BOOSTS[ATTACK][p.boost].attack : 1);
+        }
+    }
+    return damage;
+}
+
+// How many ticks of `raw` damage a tick kill it, healed by `heal` a tick; Infinity past KILL_LOOK. Played out tick by tick:
+// with its TOUGH gone it falls faster than it does at first. Only orders the targets: a kill of 12 ticks used to be refused
+// (a limit of 10), and far towers never fired on creeps with no healing at all.
+const KILL_LOOK = 50;
 const KILL_SURE = 3;
-const HEAL_SLACK = 1.1;
 function killTicks(hostile, raw, heal) {
     const staffing = require('defense.staffing'), max = hostile.hitsMax || hostile.hits;
     const body = (hostile.body || []).map(p => ({ type: p.type, boost: p.boost, hits: p.hits }));
     let hits = hostile.hits;
-    for (let t = 1; t <= KILL_WITHIN; t++) {
-        const lost = staffing.effectiveDamage({ body }, raw) - heal * HEAL_SLACK;
+    for (let t = 1; t <= KILL_LOOK; t++) {
+        const lost = staffing.effectiveDamage({ body }, raw) - heal;
         if (lost <= 0) return Infinity;
         hits = Math.min(max, hits - lost);
         if (hits <= 0) return t;
@@ -679,32 +628,26 @@ function killTicks(hostile, raw, heal) {
     return Infinity;
 }
 
-// JOINT_FIRE: towers joining defenders on a creep they don't kill together, and any fire that was to kill but doesn't, is a
-// test. It goes on only while it shows: a creep shot at dies, falls to a new low (PROBE_WEAR of its hits under its last) or backs
-// off from the towers. PROBE_TICKS of shots without any of that, whichever creeps they went to, and the towers hold fire for
-// SUSPEND_TICKS, twice as long each time in a row (to SUSPEND_MAX), but for a kill within KILL_SURE ticks or REENGAGE more damage
-// against the healing than then. It used to count any hostile in the room moving as an effect: with twenty of Atanner's about
-// there always was one, and shardX W1N9's towers spent 90,000 energy (9,042 of 11,061 shots, 9833000-9837500, 2026-12-30) on
-// creeps healed back to full every tick. All but a few of the 49 they killed died within 6 ticks of the first shot that hurt.
-// Heap: room -> { last: { id, hits, d }, low: { id: hits }, vain: ticks, n: times held, until, ratio, t }.
+// Fire that should wear a creep down is checked against what it does: more healers may step up than were in reach. It goes on
+// while a creep shot at dies, falls under its last low by what one shot was to take off it (PROBE_WEAR of its hits at most), or
+// backs off from the towers. PROBE_TICKS of shots without any of that, whichever creeps they went to, and the towers hold fire
+// for SUSPEND_TICKS, twice as long each time in a row (to SUSPEND_MAX), but for a kill within KILL_SURE ticks or REENGAGE more
+// damage against the healing than then. shardX W1N9's towers spent 90,000 energy (9,042 of 11,061 shots, 9833000-9837500,
+// 2026-12-30) on creeps healed back to full every tick.
+// Heap: room -> { last: { id, hits, max, d, net }, low: { id: hits }, vain: ticks, n: times held, until, ratio, t }.
 const PROBE_TICKS = 3;
 const SUSPEND_TICKS = 50;
 const SUSPEND_MAX = 400;
 const PROBE_WEAR = 0.05;
 const REENGAGE = 1.25;
 const FIRE_FORGET = 500;
-const JOINT_ENERGY = 50000;       // stored under this, only kills are fired for
 const fires = Object.create(null);
-function jointFireWorth(room) {
-    const stored = s => (s && s.store && s.store[RESOURCE_ENERGY]) || 0;
-    return !(room.controller && room.controller.level >= 8 && room.storage) || stored(room.storage) + stored(room.terminal) >= JOINT_ENERGY;
-}
 function fireAllowed(roomName, kill, ratio) {
     const f = fires[roomName];
     return !f || !f.until || Game.time >= f.until || kill <= KILL_SURE || ratio >= f.ratio * REENGAGE;
 }
 // Once a tick, with what the towers fire on now (or nothing).
-function noteFire(room, target, kill, ratio) {
+function noteFire(room, target, net, ratio) {
     let f = fires[room.name];
     if (f && Game.time - f.t > FIRE_FORGET) f = fires[room.name] = undefined;
     const away = c => {
@@ -714,18 +657,19 @@ function noteFire(room, target, kill, ratio) {
     if (f && f.last) {
         const was = f.last, now = Game.getObjectById(was.id);
         const gone = !now || !now.pos || now.pos.roomName !== room.name;
-        if (gone ? was.hits < was.max / 2 : now.hits <= f.low[was.id] - was.max * PROBE_WEAR || away(now) > was.d) {
+        const worn = !gone && now.hits <= f.low[was.id] - Math.min(was.net, was.max * PROBE_WEAR);
+        if (gone ? was.hits < was.max / 2 : worn || away(now) > was.d) {
             f.vain = 0;
             if (gone) f.n = 0;
         }
-        if (!gone) f.low[was.id] = Math.min(f.low[was.id], now.hits);
+        if (worn) f.low[was.id] = now.hits;
         f.last = null;
     }
     if (!target) return;
     if (!f) f = fires[room.name] = { low: {}, vain: 0, n: 0 };
     if (f.until && Game.time >= f.until) { f.until = 0; f.vain = 0; f.low = {}; }
     if (!(target.id in f.low)) f.low[target.id] = target.hits;
-    f.last = { id: target.id, hits: target.hits, max: target.hitsMax || target.hits, d: away(target) };
+    f.last = { id: target.id, hits: target.hits, max: target.hitsMax || target.hits, d: away(target), net };
     f.t = Game.time;
     if (++f.vain > PROBE_TICKS) {
         f.until = Game.time + Math.min(SUSPEND_MAX, SUSPEND_TICKS * Math.pow(2, f.n++));
@@ -766,7 +710,7 @@ function killNow(hostile, room) {
     let damage = 0;
     for (const t of runtimeCache.find(room, FIND_MY_STRUCTURES, { filter: { structureType: STRUCTURE_TOWER } })) {
         if ((t.store ? t.store[RESOURCE_ENERGY] || 0 : t.energy || 0) < 10 || !runtimeCache.active(t)) continue;
-        damage += staffing.towerDamage(t.pos.getRangeTo(hostile));
+        damage += staffing.towerHit(t, hostile.pos);
     }
     damage = staffing.effectiveDamage(hostile, damage);
     const healOf = (creep, adjacent) => (creep.body || []).reduce((n, p) => {
@@ -786,7 +730,8 @@ function killNow(hostile, room) {
     return (killCache.ids[hostile.id] = damage - heal >= hostile.hits);
 }
 
-// A hostile one volley kills, not whitelisted, in a room not under attack; or null. Per room per tick.
+// A hostile one volley kills, or any NPC invader (its healers carry no weapons, and put no room under attack), not
+// whitelisted, in a room not under attack; or null. Per room per tick.
 let oneShotCache = { t: -1, rooms: Object.create(null) };
 function oneShotTarget(room, roomIntel) {
     if (oneShotCache.t !== Game.time) oneShotCache = { t: Game.time, rooms: Object.create(null) };
@@ -794,8 +739,17 @@ function oneShotTarget(room, roomIntel) {
     const hostiles = (roomIntel && roomIntel.hostiles) || runtimeCache.find(room, FIND_HOSTILE_CREEPS, {
         filter: c => !Memory.whiteList.includes(c.owner.username)
     });
-    const target = hostiles.find(c => killNow(c, room)) || null;
+    const target = hostiles.find(c => killNow(c, room)) || hostiles.find(isInvader) || null;
     return (oneShotCache.rooms[room.name] = target);
+}
+
+// NPC invaders are always shot: they don't drain towers on purpose or step out to heal. Season E21S28's three towers, 21-23
+// tiles off (450 damage a tick), let one with 5,000 hits and no HEAL kill miners: 12 ticks to kill, past the limit of 10 there was.
+function isInvader(creep) {
+    return !!(creep && creep.owner && creep.owner.username === 'Invader');
+}
+function targetable(creep, room) {
+    return !isBorderPos(creep.pos) || isInvader(creep) || killNow(creep, room) || hopper.clear(room, creep);
 }
 
 function isBorderPos(pos) {

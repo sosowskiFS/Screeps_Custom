@@ -42,7 +42,7 @@ function world({ xuh2o = 10000, walks = {}, owners = {}, nodes = AROUND, inactiv
     const nuker = { id: 'nuker', cooldown: 0, launched: [], store: { getFreeCapacity: () => 0 }, launchNuke(p) { this.launched.push(p); this.cooldown = 100000; return 0; } };
     g.Game.getObjectById = id => ({ lab, nuker })[id] || null;
     const home = g.Game.rooms[HOME] = { name: HOME, energyCapacityAvailable: 12900, controller: { my: true, level: 8, owner: { username: 'Me' } },
-        storage: { my: true, store: { XUH2O: xuh2o } }, find: () => [] };
+        storage: { my: true, store: { XUH2O: xuh2o, [g.RESOURCE_ENERGY]: 300000 } }, find: () => [] };
     g.Game.spawns.S = { room: home, pos: new Pos(25, 25, HOME), owner: { username: 'Me' } };
     const nukes = [];
     g.Game.rooms[TARGET] = { name: TARGET, controller: { owner: { username: 'Kalgen' } }, find: finder(() => ({ FIND_STRUCTURES: structures.map(s => Object.assign({ hits: 1000 }, s, { pos: new Pos(s.x, s.y, TARGET) })), FIND_NUKES: nukes })) };

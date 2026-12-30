@@ -10,7 +10,7 @@
 // for RECHECK ticks is looked at again: by an observer in range when there is one, otherwise by
 // a 1-MOVE scout from the nearest home (system.spawning), so the designation does not go stale.
 //
-// Memory.badRooms[room] = { o: owner, t: tick last seen claimed }
+// Memory.badRooms[room] = { o: owner, t: tick last seen claimed, l: controller level then }
 const UPDATE_EVERY = 5;
 const RECHECK = 20000;          // ticks without vision before a bad room is looked at again
 const OBSERVER_RANGE = 10;
@@ -34,7 +34,7 @@ function record(room) {
         ? controller.owner.username : undefined;
     if (owner) {
         if (!bad[room.name] || bad[room.name].o !== owner) version++;
-        bad[room.name] = { o: owner, t: Game.time };
+        bad[room.name] = { o: owner, t: Game.time, l: controller.level };
     } else if (bad[room.name]) {
         delete bad[room.name];
         version++;

@@ -215,7 +215,8 @@ function nextHaul(room) {
     return null;
 }
 
-function finish(room) {
+// Unclaims a room and forgets it: its orders, creeps, flags and Memory entries.
+function release(room) {
     const name = room.name;
     if (require('runtime.world').market()) for (const id in Game.market.orders) {
         if (Game.market.orders[id].roomName === name) Game.market.cancelOrder(id);
@@ -244,6 +245,12 @@ function finish(room) {
         const list = Memory[key];
         if (Array.isArray(list) && list.indexOf(name) !== -1) list.splice(list.indexOf(name), 1);
     }
+    return true;
+}
+
+function finish(room) {
+    const name = room.name;
+    if (!release(room)) return false;
     state().rooms[name] = { st: 'done', t: Game.time };
     console.log('[retire] ' + name + ' unclaimed');
     return true;
@@ -344,4 +351,4 @@ function report(arg) {
     return p.retire.length + ' rooms to retire';
 }
 
-module.exports = { run, sample, ranking, choose, plan, retiring, spawnDrainer, nextHaul, drainTerminal, finish, report, missingMinerals, KEEP };
+module.exports = { run, sample, ranking, choose, plan, retiring, spawnDrainer, nextHaul, drainTerminal, finish, release, report, missingMinerals, KEEP };
