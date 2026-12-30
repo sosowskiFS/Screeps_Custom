@@ -278,8 +278,8 @@ function intelCards() {
         }
     }
     const names = new Set(Object.keys(remote).concat(Object.keys(bad), Object.keys(mined), Object.keys(expand)));
-    const exp = Memory.expansion && Memory.expansion.t;
-    if (exp) names.add(exp);
+    const expansions = require('system.expansion');
+    for (const j of expansions.jobs()) names.add(j.t);
     const cards = [];
     for (const name of names) {
         const live = Game.rooms[name];
@@ -296,7 +296,7 @@ function intelCards() {
         else if (mined[name]) card = { k: 1, colour: off ? C.bad : C.good,
             main: '⛏' + mined[name].nodes + '/' + (sources || mined[name].nodes) + ' ' + mined[name].home,
             side: off ? 'ALERT' + (st.strikes > 1 ? ' x' + st.strikes : '') : (reserver && reserver !== 'Invader' ? '' : reserver === 'Invader' ? 'INV' : '') };
-        else if (name === exp) card = { k: 2, colour: C.violet, main: (Memory.expansion.st || 'target') + ' →', side: '' };
+        else if (expansions.job(name)) card = { k: 2, colour: C.violet, main: (expansions.job(name).st || 'target') + ' →', side: '' };
         else if (reserver) card = { k: 3, colour: reserver === 'Invader' ? C.dim : C.warn, main: '🚩' + reserver.slice(0, 10), side: sources ? sources + ' src' : '' };
         else if (ri.k || ei.k) card = { k: 4, colour: C.dim, main: 'SK', side: sources ? sources + ' src' : '' };
         else if (sources) card = { k: 5, colour: C.dim, main: sources + ' src', side: '', faint: true };

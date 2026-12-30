@@ -212,8 +212,10 @@ function groupsOf(room, intel) {
 // room's ranged boost adds a part; stock: boosted parts the room holds the mineral for.
 function groupPlan(group, intel, table, towers, each, gain, stock) {
     let target = null, need = Infinity;
+    const needs = new Map();
     for (const m of group.members) {
         const n = group.move ? rawNeeded(m, group.move(m) + combatIntel.supportHealing(m, intel)) : beatHealing(m, intel);
+        needs.set(m, n);
         if (n < need) { need = n; target = m; }
     }
     if (!target) return { mode: 'deny', defenders: 0, parts: 0 };
@@ -238,18 +240,31 @@ function groupPlan(group, intel, table, towers, each, gain, stock) {
         break;
     }
     if (mode !== 'hold') return { mode, defenders, parts };
-    // Where it stands now: the spot nearest the target.
-    let here = null;
-    for (const s of region) if (!here || rangeBetween(s, target.pos) < rangeBetween(here, target.pos)) here = s;
-    const now = here ? Math.max(0, need - towersOn(towers, here)) : Infinity;
-    const cap = here ? Math.min(here.posts, HOLD_MAX) : 0;
-    const k = here && now <= cap * each ? Math.ceil(now / each) : 0;
-    // Boosted, the posts there beat it where it stands: those defenders, and the boosted parts it takes.
-    if (here && cap && gain > 0 && now > cap * each) {
-        const extra = Math.ceil((now - cap * each) / gain);
-        if (extra <= cap * perPart && extra <= stock) return { mode, defenders: Math.max(HOLD_DEFENDERS, cap), parts: extra };
+    // Where it stands now: each member in reach of our ramparts, on its own tile; of those the posts there beat, the one that
+    // takes no boosts, else the fewest boosted parts, then the fewest defenders. (Sized for the easiest member alone, W1N6's
+    // plan was for a ranger waiting at 5,37 behind the others, two ramparts near it: nothing would do, so two unboosted
+    // held, with the attacker at 8,34 in reach of six.)
+    const at = new Map(region.map(s => [s.x * 50 + s.y, s]));
+    let stands = group.members.map(m => ({ s: at.get(m.pos.x * 50 + m.pos.y), n: needs.get(m) })).filter(o => o.s && o.s.posts);
+    if (!stands.length) {
+        // None of them there: the spot nearest the easiest.
+        let here = null;
+        for (const s of region) if (!here || rangeBetween(s, target.pos) < rangeBetween(here, target.pos)) here = s;
+        stands = here ? [{ s: here, n: need }] : [];
     }
-    return { mode, defenders: Math.max(HOLD_DEFENDERS, Math.min(HOLD_MAX, k)), parts: 0 };
+    let best = null;
+    for (const { s, n } of stands) {
+        const now = Math.max(0, n - towersOn(towers, s)), cap = Math.min(s.posts, HOLD_MAX);
+        let o = null;
+        if (now <= cap * each) o = { defenders: Math.max(HOLD_DEFENDERS, Math.ceil(now / each)), parts: 0 };
+        else if (cap && gain > 0) {
+            // Boosted, the posts there beat it where it stands: those defenders, and the boosted parts it takes.
+            const extra = Math.ceil((now - cap * each) / gain);
+            if (extra <= cap * perPart && extra <= stock) o = { defenders: Math.max(HOLD_DEFENDERS, cap), parts: extra };
+        }
+        if (o && (!best || o.parts < best.parts || (o.parts === best.parts && o.defenders < best.defenders))) best = o;
+    }
+    return Object.assign({ mode }, best || { defenders: HOLD_DEFENDERS, parts: 0 });
 }
 
 // The room's plan for defenders of damage `each`: { mode, defenders, parts } summed over its groups, or

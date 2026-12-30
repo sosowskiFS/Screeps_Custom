@@ -160,6 +160,8 @@ var spawn_BuildCreeps5 = {
         // after the defenders and the room's essentials (the order below).
         const wallRepair = this.wallRepairDue(thisRoom, repairCapped);
         if (wallRepair) repairMax = Math.max(repairMax, ATTACK_REPAIRERS);
+        // Short of energy with no wall under fire or low (creep.repair.saving): one stays for when there is.
+        if (!require('creep.repair').anyDue(thisRoom)) repairMax = Math.min(repairMax, 1);
         // Their size counts the energy the shard's other rooms could send it (system.energyAid.donorSpare): the
         // aid comes once its stores run low, so it is sized for the fight, not for what it holds alone.
         // Bigger than the room's own tiers: not halved as lean either (lean is its stores falling, which
@@ -182,6 +184,13 @@ var spawn_BuildCreeps5 = {
             aidedRepair = true;
             if (nukeStaff.short && !maintenance.controllerCritical(controller)) upgraderMax = 0;
         }
+        // Attackers on the way to a job outside the walls (or in another walled pocket): nobody is spawned for it (defense.shelter).
+        const shelter = require('defense.shelter');
+        const farSourceAt = strSources.length > 1 && Game.getObjectById(strSources[1]);
+        const upgradeSourceCut = !!farSourceAt && shelter.cutOff(thisRoom, farSourceAt.pos, 1);
+        if (upgradeSourceCut) minerMax = Math.min(minerMax, storageMiners.length ? 0 : 1);
+        if (!maintenance.controllerCritical(thisRoom.controller) && shelter.cutOff(thisRoom, thisRoom.controller.pos, 3)) { upgraderMax = 0; upSupplierMax = 0; }
+        if (readyForMineral && roomMineral && shelter.cutOff(thisRoom, roomMineral.pos, 1)) readyForMineral = false;
         const controllerUpkeep = lowCpu.controllerUpkeep;
             let bareMinConfig = [MOVE, WORK, WORK, CARRY];
         // Supplier spawn directions (see supplierDirections).
@@ -230,6 +239,19 @@ var spawn_BuildCreeps5 = {
                     });
                     global.setSpawnBusy(spawn);
                 }
+            }
+        } else if (this.siegeSalvagerDue(thisRoom, creepCounts)) {
+            // One salvager through an attack, before the next defender: what the dead leave pays for more of them.
+            const body = this.salvagerBody(thisRoom);
+            const cost = calculateConfigCost(body);
+            global.setSpawnBusy(spawn);
+            if (cost <= Memory.CurrentRoomEnergy[energyIndex]) {
+                Memory.CurrentRoomEnergy[energyIndex] -= cost;
+                spawn.spawnCreep(body, 'salvager_' + spawn.name + '_' + Game.time, {
+                    memory: { priority: 'salvager', deathWarn: _.size(body) * 6, storageTarget: thisRoom.storage.id, homeRoom: thisRoom.name },
+                    directions: buildDirections
+                });
+                Memory.creepInQue.push(thisRoom.name, 'salvager', '', spawn.name);
             }
         } else if (Memory.roomsUnderAttack.indexOf(thisRoom.name) != -1 && !thisRoom.controller.safeMode &&
             ((Memory.roomsPrepSalvager.indexOf(thisRoom.name) == -1 && defenders.length < this.defendersWanted(thisRoom) && !defenseWatch.isDraining(thisRoom.name)) ||
@@ -363,7 +385,7 @@ var spawn_BuildCreeps5 = {
                     creepSource = strSources[0];
                     connectedLink = thisRoom.storage.id;
                     jobSpecificPri = 'storageMiner';
-                } else if (!upgradeMiners.length && strSources.length > 1 && !blockedSubRole.includes('upgradeMiner')) {
+                } else if (!upgradeMiners.length && strSources.length > 1 && !upgradeSourceCut && !blockedSubRole.includes('upgradeMiner')) {
                     prioritizedRole = 'miner';
                     creepSource = strSources[1];
                     connectedLink = minerLinkId;   // it stores in any link beside it (creep.miner)
@@ -1374,6 +1396,20 @@ Object.assign(spawn_BuildCreeps5, {
             result.distributorMax = operator && limits.pNeedDist ? 1 : 0;
         }
         return result;
+    },
+
+    // A salvager is kept while a player attacks (creep.salvager takes only what it gets at safely: defense.loot), from the
+    // first defender and the room's essentials on.
+    siegeSalvagerDue: function(room, counts) {
+        if (!room.storage || !(Memory.roomsUnderAttack || []).includes(room.name) || room.controller.safeMode) return false;
+        if (counts.salvagers.length || !counts.defenders.length || !counts.suppliers.length) return false;
+        for (let i = 0; i < Memory.creepInQue.length; i += 4) if (Memory.creepInQue[i] === room.name && Memory.creepInQue[i + 1] === 'salvager') return false;
+        return require('creep.repair').playerAttack(room) && !essentials.missing(room).length;
+    },
+    // 300 carried, 500 where the room can pay for it easily and is attacked (hundreds a tombstone, thousands by a miner).
+    salvagerBody: function(room) {
+        const n = room.energyCapacityAvailable >= 5600 && (Memory.roomsUnderAttack || []).includes(room.name) ? 10 : 6;
+        return Array(n).fill(CARRY).concat(Array(n).fill(MOVE));
     },
 
     // Tombstones/drops worth a salvager trip, or a weak attack whose drops will need collecting.

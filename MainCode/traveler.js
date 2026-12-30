@@ -61,6 +61,7 @@ class Traveler {
                 creep.pos && destination.roomName === creep.pos.roomName) {
                 options.maxRooms = 1;
             }
+            if (!doFlee && Traveler.passes(creep)) options.passing = creep;
             // manage case where creep is nearby destination
             let rangeToDestination = creep.pos.getRangeTo(destination);
             // Waiting near a spot (range > 1, e.g. idle by the spawn), just swapped out of someone's way
@@ -221,7 +222,8 @@ class Traveler {
                 travelData.path = travelData.path.substr(1);
             }
             let nextDirection = parseInt(travelData.path[0], 10);
-            if (state.stuckCount > 0 && nextDirection) {
+            // (One it may displace: at once, not after a tick's standing in front of it.)
+            if (nextDirection && (state.stuckCount > 0 || Traveler.displaces(creep, nextDirection))) {
                 Traveler.pushBlocker(creep, nextDirection);
             }
             Traveler.markMoved(creep);
@@ -277,6 +279,31 @@ class Traveler {
          * the tower supplier, anything at its spot) are never pushed: the path goes around them
          * after stuckValue ticks instead.
          */
+    // Who changes places with a parked one: the operator with defenders and repairers (shardX W1N9, 2026-12-30: boxed in by them
+    // it went round over the wall), and a repairer after the energy in front of the walls with the defender there
+    // (defense.loot). The one displaced goes back to its place the tick after.
+    static mayDisplace(creep, blocker) {
+            const m = creep.memory || {}, role = ((blocker && blocker.memory && blocker.memory.priority) || '').replace(/NearDeath$/, '');
+            if (m.priority === 'baseOp') return role === 'defender' || role === 'repair';
+            return Traveler.passes(creep) && role === 'defender';
+        }
+    // The room's matrix for one that may displace parked creeps: their tiles as if nobody stood there. To every path they are
+    // walls; a line of defenders on the ramparts left W1N9's operator only the way outside.
+    static passMatrix(creep, room) {
+            const matrix = Traveler.getStructureMatrix(room), bare = Traveler._bareMatrix[room.name];
+            const swaps = bare && Traveler.passes(creep) ? Traveler.parkedCreeps(room).filter(c => Traveler.mayDisplace(creep, c)) : [];
+            if (!swaps.length) return matrix;
+            const out = matrix.clone();
+            for (const c of swaps) out.set(c.pos.x, c.pos.y, bare.get(c.pos.x, c.pos.y));
+            return out;
+        }
+    static passes(creep) { const m = creep.memory || {}; return m.priority === 'baseOp' || !!m.loot || !!creep._looting; }
+    static displaces(creep, direction) {
+            if (!Traveler.passes(creep)) return false;
+            const next = Traveler.positionAtDirection(creep.pos, direction);
+            const blocker = next && next.lookFor(LOOK_CREEPS)[0];
+            return !!blocker && blocker.my && Traveler.mayDisplace(creep, blocker);
+        }
     static pushBlocker(creep, direction) {
             const next = Traveler.positionAtDirection(creep.pos, direction);
             if (!next) return false;
@@ -298,7 +325,7 @@ class Traveler {
             // A worker that chose its own tile (builder, upgrader, helper...) holds it only off the room's
             // chokes (room.chokepoints): on one it is swapped aside like anyone. shardX E19N44's builder
             // parked in the single-file way to the south extensions and nothing got past it.
-            if (parked && Traveler.holdsTile(blocker)) return false;
+            if (parked && !Traveler.mayDisplace(creep, blocker) && Traveler.holdsTile(blocker)) return false;
             // Never swapped onto a tile in an armed hostile's reach (with the ticks it would be stuck there:
             // combat.tactics.workerDanger): repairers were pushed out of safe work tiles into a quad's
             // range by creeps coming the other way. Fighters see to themselves.
@@ -549,7 +576,7 @@ class Traveler {
                             Traveler.addCreepsToMatrix(room, matrix);
                         }
                     } else if (options.ignoreCreeps || roomName !== originRoomName) {
-                        matrix = this.getStructureMatrix(room);
+                        matrix = options.passing ? this.passMatrix(options.passing, room) : this.getStructureMatrix(room);
                     } else {
                         matrix = this.getCreepMatrix(room);
                     }
@@ -844,6 +871,7 @@ class Traveler {
             // out of the way, so paths must not plan through them. Planning through the storage
             // miner's tile deadlocked a hauler queue at the storage.
             let matrix = entry.matrix;
+            Traveler._bareMatrix[key] = matrix;
             const parked = Traveler.parkedCreeps(room);
             if (parked.length) {
                 matrix = matrix.clone();
@@ -1129,10 +1157,11 @@ const PARKED_ROLES = new Set(['supplier', 'supplierNearDeath', 'miner', 'minerNe
     'mineralMinerNearDeath', 'farMiner', 'farMinerNearDeath']);
 // travelTo: roles that work only inside their room; a trip to a target in their room never leaves it.
 const ROOM_BOUND = new Set(['distributor', 'distributorNearDeath']);
-const FIGHTERS = new Set(['defender', 'roomGuard', 'guardQuad', 'ranger', 'farGuard', 'PowerGuard', 'attackQuad', 'attackCamper']);   // pushBlocker: no danger check
+const FIGHTERS = new Set(['defender', 'roomGuard', 'guardQuad', 'ranger', 'farGuard', 'PowerGuard', 'attackQuad', 'attackCamper', 'attackNodeGuard', 'nodeDefender']);   // pushBlocker: no danger check
 // giveWay: workers that want the same work tiles; one gives way to another only when it stays in reach.
 const WORK_PEERS = new Set(['builder', 'builderNearDeath', 'upgrader', 'upgraderNearDeath', 'repair', 'repairNearDeath', 'helper']);
 Traveler._structureMatrixCache = {};
+Traveler._bareMatrix = {};          // the same without the parked creeps (passMatrix)
 Traveler._edges = {};               // heap: room -> non-wall edge tiles (terrain never changes)
 Traveler._exitTerrain = Object.create(null);   // heap: room -> edge-cost matrix of a room out of sight (terrain only)
 Traveler._exitMemo = new WeakMap();            // base matrix -> its edge-cost copy (dies with the base matrix)

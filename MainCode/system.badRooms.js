@@ -84,7 +84,8 @@ function nearestHome(roomName) {
     let best, bestDistance = Infinity;
     for (const name in Game.spawns) {
         const home = Game.spawns[name].room.name;
-        if (require('system.bait').isBait(home)) continue;      // its spawns make no scouts
+        const c = Game.spawns[name].room.controller;
+        if ((c && !c.my) || require('system.bait').isBait(home)) continue;      // its spawns make no scouts (nor does one left standing in a room we unclaimed)
         const distance = Game.map.getRoomLinearDistance(home, roomName);
         if (distance < bestDistance) { bestDistance = distance; best = home; }
     }

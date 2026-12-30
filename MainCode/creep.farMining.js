@@ -15,6 +15,12 @@ var creep_farMining = {
                     creep.memory.priority = 'farClaimerNearDeath';
                 }
 
+                // The room is a whitelisted player's now: left to them, never worn down.
+                if (remoteMining.ceded(creep.memory.destination)) {
+                    require('creep.recall').recall(creep);
+                    break;
+                }
+
                 // Flees every armed threat in reach and waits outside rooms our guards are losing.
                 var isEvading = combat.avoidDanger(creep, creep.memory.destination);
 
@@ -41,7 +47,11 @@ var creep_farMining = {
                                 const intel = Memory.remoteIntel || (Memory.remoteIntel = {});
                                 (intel[creep.room.name] || (intel[creep.room.name] = { t: Game.time, s: [], c: 1 })).cw = Game.time;
                             }
-                            if (!busy) creep.travelTo(creep.room.controller, {
+                            // Walled in and nothing to break it with: it can only stand there, and searching a way
+                            // in that isn't there costs ~4 CPU a time (shardX E29N38, behind our old decoy's
+                            // walls). The next one brings an ATTACK part.
+                            if (!busy && creep.memory.breachId) creep.suicide();
+                            else if (!busy) creep.travelTo(creep.room.controller, {
                                 ignoreRoads: true
                             });
                         } else if (reserveResult == ERR_INVALID_TARGET) {

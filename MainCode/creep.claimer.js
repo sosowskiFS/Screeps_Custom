@@ -14,7 +14,9 @@ function signClaim(creep, c) {
 // A shardX claim target (system.shardX). Never attacks a room someone else owns: that is reported
 // and shard2 picks another room. Another player's reservation is worn down first
 // (attackController takes a tick per CLAIM part), then the room is claimed. Anything else that
-// stops the claim is reported too; shard2 keeps sending claimers until one succeeds.
+// stops the claim is reported too; shard2 keeps sending claimers until one succeeds. A whitelisted player's
+// reservation is left alone: reported as theirs, so shard2 picks another room.
+const friend = name => !!name && (Memory.whiteList || []).includes(name);
 function claimX(creep) {
     const shardX = require('system.shardX');
     const room = creep.room, c = room.controller;
@@ -31,6 +33,11 @@ function claimX(creep) {
         return;
     }
     const reserved = c.reservation && c.reservation.username !== creep.owner.username;
+    if (reserved && friend(c.reservation.username)) {
+        shardX.noteBlock(room.name, { ow: c.reservation.username });
+        creep.suicide();
+        return;
+    }
     shardX.noteBlock(room.name, reserved ? { rs: c.reservation.username, e: c.reservation.ticksToEnd } : null);
     if (!creep.pos.isNearTo(c)) {
         // Walls or someone's ramparts closing the controller off: broken on the way (creep.breach).
@@ -123,7 +130,7 @@ var creep_claimer = {
         } else if (creep.memory.xTarget) {
             claimX(creep);
         } else {
-            const forExpansion = Memory.expansion && Memory.expansion.t === creep.room.name;
+            const forExpansion = !!expansion.job(creep.room.name);
             if (creep.room.controller.my) {
                 // Ours: claimed last tick by this claimer (or another): flags and helpers, then done.
                 if (creep.memory.claimedAt) claimed(creep, forExpansion);
@@ -131,6 +138,8 @@ var creep_claimer = {
             } else if (forExpansion && creep.room.controller.owner != undefined && !creep.room.controller.my) {
                 // Someone else got there first: system.expansion abandons the target.
                 creep.suicide();
+            } else if (creep.room.controller.owner != undefined && friend(creep.room.controller.owner.username)) {
+                creep.suicide();   // a whitelisted player's room: never attacked
             } else if (creep.room.controller.owner != undefined) {
                 //Here to attack
                 const attackResult = creep.attackController(creep.room.controller);

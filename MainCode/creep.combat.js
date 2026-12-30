@@ -58,6 +58,7 @@ var creep_combat = {
 
         const room = creep.room;
         const intel = combatIntel.roomIntel(room);
+        stayInside(creep, room, intel);
         if (handleBoosting(creep, intel)) {
             return;
         }
@@ -106,6 +107,35 @@ var creep_combat = {
         combat.act(creep, room, mine && creep.pos.inRangeTo(mine, 3) ? mine : focus);
     }
 };
+
+// ---------------------------------------------------------------- behind the walls
+// With armed hostiles about (or seen a moment ago: defense.shelter) and the ring closed, whatever moves a defender inside it,
+// no step takes it out: only a sortie (skirmish), or the strip along the border on a hop (hopEdges). shardX W1N9
+// (9837138, 9837169, 2026-12-30): three stepped off the ramparts at 28,10 and 28,11 towards creeps two tiles away; the next
+// defenders took their places, and they were shot in front of the wall. 17,400 energy, half the defence.
+function stayInside(creep, room, intel) {
+    if (!(intel.threats || []).length && !require('defense.shelter').state(room)) return;
+    const outside = insideRing(room);
+    if (!outside || outside[creep.pos.x * 50 + creep.pos.y]) return;
+    const move = creep.move;
+    creep.move = function (direction) {
+        const d = STEPS[direction];
+        if (d && !creep._sortie) {
+            const x = creep.pos.x + d[0], y = creep.pos.y + d[1];
+            if (outside[x * 50 + y] && !Object.keys(hopEdges(room)).some(dir => STRIP[dir] && STRIP[dir](x, y))) {
+                if (creep.memory._trav) delete creep.memory._trav.path;
+                return ERR_NO_PATH;
+            }
+        }
+        return move.apply(this, arguments);
+    };
+}
+const STEPS = [null, [0, -1], [1, -1], [1, 0], [1, 1], [0, 1], [-1, 1], [-1, 0], [-1, -1]];
+// To a lab, by a way inside.
+function toLab(creep, lab) {
+    const room = creep.room, intel = combatIntel.roomIntel(room);
+    creep.travelTo(lab, { range: 1, maxRooms: 1, roomCallback: (name, matrix) => (name === room.name && intel.threats.length ? exposeThreatZones(room, intel, matrix, creep) : matrix) });
+}
 
 // ---------------------------------------------------------------- split cover
 // Defenders of average damage `each` a group needs, with the towers, to beat the healing on its easiest
@@ -325,6 +355,7 @@ function sortieTarget(room, intel) {
 function skirmish(creep, room, intel, target) {
     if (creep.hits < creep.hitsMax * SORTIE_RETREAT) return false;      // back to the ring, the towers heal
     creep.memory.atSpot = false;
+    creep._sortie = true;
     const reach = t => { const st = combatIntel.assess(t); return st.ranged > 0 ? 3 : st.melee > 0 ? 1 : 0; };
     const danger = intel.threats.filter(t => {
         const r = reach(t);
@@ -370,7 +401,13 @@ function nearestOf(list, pos) {
 // 1 at 3): every hostile adjacent to the tile is worth more than staying put. A defender sat a step from a
 // free rampart beside the squad instead (shardX E23N31). Ramparts only: on open ground next to them it would
 // be the one taking the full force.
+// Of the tiles beside one, the better the more a mass attack does from there in all (massAt), for the second and third
+// enemy it reaches, worth a step aside: shardX W1N6's defender (9779052) stood at 9,33 beside the attacker with its healer
+// two off, and 8,33, beside both, free.
 const ADJACENT_BONUS = 20;
+const MASS_STEP = 8;             // for each more hit in full (IN_RANGE_STEP)
+const MASS_MOST = 1.5;           // ...counted up to this
+function massAt(tile, threats) { return threats.reduce((n, t) => n + (combatIntel.MASS_FACTOR[cheb(tile, t.pos)] || 0), 0); }
 function tileCost(creep, tile, anchor, extra, threats = [], depth = 0) {
     const dist = cheb(tile, anchor.pos);
     const travel = cheb(tile, creep.pos);
@@ -379,7 +416,7 @@ function tileCost(creep, tile, anchor, extra, threats = [], depth = 0) {
     if (inRange && tile.x === creep.pos.x && tile.y === creep.pos.y) cost -= STAY;
     // Next to an enemy at all: the bonus once. Counting each one held a defender beside two of them on a
     // rampart that blocked the way to two more beside one.
-    if (threats.some(t => cheb(tile, t.pos) <= 1)) cost -= ADJACENT_BONUS;
+    if (threats.some(t => cheb(tile, t.pos) <= 1)) cost -= ADJACENT_BONUS + MASS_STEP * Math.min(MASS_MOST, Math.max(0, massAt(tile, threats) - 1));
     if (inRange && depth) cost -= depth * DEPTH_STEP;
     return cost;
 }
@@ -786,7 +823,7 @@ function handleBoosting(creep, intel) {
         return false;
     }
     if (!creep.pos.isNearTo(lab)) {
-        creep.travelTo(lab);
+        toLab(creep, lab);
         return true;
     }
     if (lab.boostCreep(creep, can(lab)) === OK) creep.memory.boostParts = 0;
@@ -815,7 +852,7 @@ function boostMove(creep) {
         delete creep.memory.moveBoost;
         return false;
     }
-    if (!creep.pos.isNearTo(lab)) creep.travelTo(lab);
+    if (!creep.pos.isNearTo(lab)) toLab(creep, lab);
     else lab.boostCreep(creep);
     return true;
 }
@@ -862,5 +899,7 @@ creep_combat.freshForBoost = freshForBoost;
 creep_combat.BOOST_FRESH_TICKS = BOOST_FRESH_TICKS;
 creep_combat.exposedTicks = exposedTicks;
 creep_combat.postRisk = postRisk;
+creep_combat.insideRing = insideRing;
+creep_combat.stayInside = stayInside;
 
 module.exports = creep_combat;

@@ -33,10 +33,18 @@ const DEFENDER_CAP = 4;                      // defenders planned on any one til
 const BOOST_SHARE = 0.5;                     // of them boosted, while the room holds the ranged boost
 const BOOST_STOCK = 750;                     // XKHO2 for one defender's 25 parts
 const MARGIN = 1.15;                         // tolerance kept over the planned damage
+const LINE_RATE = 0.3;                        // a line: all of them, in one tick of about three
+const LINE_TAKES = 0.7;                      // the share of its hits a member may lose to a volley there
+const LINE_TOUGH = 15, LINE_NEED = 5000;     // the TOUGH that takes it, and the planned damage a body with that much is made for
+const LINE_WORTH = 20000;                    // ticks a wall may take a line, to be planned on
 const HOP_RATE = 0.25;                       // a border hop: two members, firing every other tick
 const UNSAFE_RATE = 0.05;                    // a barrier with no safe spot at all: avoided, not impossible
 const UNWALKABLE = new Set(['road', 'container', 'rampart', 'constructedWall', 'portal']);
+const BATTERY_ENERGY = 10;                   // energy a battery cracks into
 const TOWER_REFILL = 1000;                   // energy elsewhere in his room (storage, terminal, extensions...) that refills an empty tower
+const SHOT_ENERGY = 10;                      // energy a tower shot takes
+const FILLED_FROM = new Set(['storage', 'terminal', 'container', 'link', 'factory']);   // where his fillers load up
+const FILL_REACH = 3;                        // one of his carrying energy this close to an empty tower is about to fill it
 const OWNED_SKIP = new Set(['controller', 'rampart', 'constructedWall', 'keeperLair', 'portal', 'powerBank', 'invaderCore']);
 // His storage and terminal are looted, not destroyed (system.attackQuads camp: looters): only the ramparts
 // over them are broken, last. A structure object here or a game one.
@@ -53,22 +61,31 @@ function towerDamage(r) { return staffing.towerDamage(r); }
 // terrain(x, y): 0 plain, 1 wall, 2 swamp. exits: { 1|3|5|7: neighbour room } (FIND_EXIT_* = direction).
 function build(name, terrain, objects, exits = {}) {
     const v = { name, exits, terrain: new Uint8Array(2500), barriers: new Map(), blocking: new Map(), fixed: new Set(),
-        ramparted: new Map(), posts: new Set(), towers: [], spawns: [], structures: [], hostiles: [], energy: 0, refill: 0,
+        ramparted: new Map(), posts: new Set(), towers: [], spawns: [], structures: [], hostiles: [], carriers: [], energy: 0, refill: 0, reserve: 0, hand: 0, stocks: [],
         boostStock: 0, owner: null, safeMode: 0 };
     for (let x = 0; x < 50; x++) for (let y = 0; y < 50; y++) v.terrain[KEY(x, y)] = terrain(x, y) & 3;
     const under = new Set();
     for (const o of objects) {
         const k = KEY(o.x, o.y);
         switch (o.type) {
-            case 'creep': if (!o.my && (o.ranged || o.melee)) v.hostiles.push(o); continue;
+            case 'creep':
+                if (!o.my && (o.ranged || o.melee)) v.hostiles.push(o);
+                if (!o.my && o.energy >= SHOT_ENERGY) v.carriers.push(o);
+                continue;
             case 'controller': v.fixed.add(k); v.owner = o.owner || v.owner; v.safeMode = o.safeMode || 0; continue;
             case 'source': case 'mineral': case 'portal': case 'keeperLair': v.fixed.add(k); continue;
             case 'rampart': if (!o.my) { v.ramparted.set(k, o); v.barriers.set(k, o); } continue;
             case 'constructedWall': v.barriers.set(k, o); continue;
             case 'road': continue;
         }
-        if (o.energy) v.energy += o.energy;
-        if (o.energy && o.type !== 'tower') v.refill += o.energy;
+        // (Not his nuker's: nothing takes energy back out of one. E27N36, drained to nothing, read as 330,000 with it.)
+        if (o.energy && o.type !== 'nuker') {
+            v.energy += o.energy;
+            if (o.type !== 'tower') v.refill += o.energy;
+            if (o.type !== 'tower' && o.type !== 'lab') v.reserve += o.energy;
+            if (FILLED_FROM.has(o.type)) { v.hand += o.energy; if (o.type === 'container') v.stocks.push(o); }
+        }
+        if (o.battery) v.reserve += o.battery * BATTERY_ENERGY;
         if (o.boostStock) v.boostStock += o.boostStock;
         // A spared one (his storage, terminal) is in the way for good: never broken through.
         if (!UNWALKABLE.has(o.type)) { under.add(k); if (!o.my && !spared(o)) v.blocking.set(k, o); else v.fixed.add(k); }
@@ -111,6 +128,7 @@ function buildView(room) {
             o.owner = s.owner && s.owner.username; o.safeMode = s.safeMode || 0;
         } else if (!o.my && s.store) {
             o.energy = store(s);
+            o.battery = s.store[typeof RESOURCE_BATTERY !== 'undefined' ? RESOURCE_BATTERY : 'battery'] || 0;
             const boost = typeof RESOURCE_CATALYZED_KEANIUM_ALKALIDE !== 'undefined' ? RESOURCE_CATALYZED_KEANIUM_ALKALIDE : 'XKHO2';
             o.boostStock = s.store[boost] || 0;
         }
@@ -125,7 +143,12 @@ function buildView(room) {
         if (c.owner && white.includes(c.owner.username)) continue;
         const a = intel.assess(c);
         objects.push({ type: 'creep', x: c.pos.x, y: c.pos.y, id: c.id, ranged: a.ranged, melee: a.melee, heal: a.heal, hits: c.hits,
-            boosted: (c.body || []).some(p => p.boost && p.type === RANGED_ATTACK), owner: c.owner && c.owner.username });
+            boosted: (c.body || []).some(p => p.boost && p.type === RANGED_ATTACK), owner: c.owner && c.owner.username, energy: store(c) });
+    }
+    // His operators only for the energy they may carry to his towers.
+    if (typeof FIND_HOSTILE_POWER_CREEPS !== 'undefined') for (const c of room.find(FIND_HOSTILE_POWER_CREEPS)) {
+        if (c.owner && white.includes(c.owner.username)) continue;
+        objects.push({ type: 'creep', x: c.pos.x, y: c.pos.y, id: c.id, energy: store(c) });
     }
     const terrain = room.getTerrain();
     const exits = Game.map.describeExits(room.name) || {};
@@ -135,21 +158,43 @@ function buildView(room) {
 }
 
 // ---------------------------------------------------------------- damage
-// Kept across ticks while the towers that count, and their power, are the same (heap, one map a room). Read only.
+// Does this tower count? One with a shot in it, yes. An empty one:
+//   - Planning (the body, the way in: a squad there long after): in full while the room holds energy to refill it,
+//     his labs' too. E17N43's towers, drained repairing through a safe mode, were planned on empty at 9018600, the
+//     squad that came was built for almost no tower damage (3 TOUGH), and full towers killed it at the edge.
+//   - In the fight: only if it is about to be filled: energy where his fillers load up (v.hand: not what sits in his
+//     labs, extensions and spawns), or one of his carrying some within FILL_REACH of it. shardX E23N51 (2026-12-27, 9742516): six empty towers,
+//     storage and terminal at 0, counted in full for the 20,000 in his labs; with them one boosted defender looked
+//     like too much, and an unhurt squad left the wall and paced by the border for 300 ticks. Later that day (9743911) 811
+//     in his extensions and 201 in his spawns counted as at hand: a ranged squad stood out of range of the wall for 145
+//     ticks, nobody in the room but his fillers, until he spent them.
+// (Not what lies in containers outside his walls, his miners': it has to be hauled in first. E23N51, 2026-12-28: 1,610 at 13,6 and
+//     800 at 9,9, thirty tiles off, and six towers all but empty counted in full: 2,700 a tick. They fired once in 1,000 ticks,
+//     and two whole squads paced by the south border with one defender there.)
+function handy(v) {
+    if (v._handy !== undefined) return v._handy;
+    const open = v.hand >= TOWER_REFILL && v.stocks.length ? outside(v) : null;
+    return (v._handy = v.hand - (open ? v.stocks.reduce((n, s) => n + (open[KEY(s.x, s.y)] || neighbours(KEY(s.x, s.y)).some(k => open[k]) ? s.energy : 0), 0) : 0));
+}
+function towerCounts(v, t, plan) {
+    if (t.energy === undefined || t.energy >= SHOT_ENERGY) return true;
+    if (plan) return v.refill >= TOWER_REFILL;
+    return handy(v) >= TOWER_REFILL || (v.carriers || []).some(c => range(c.x, c.y, t.x, t.y) <= FILL_REACH);
+}
+// Kept across ticks while the towers that count, and their power, are the same (heap, two maps a room). Read only.
+// plan: for planning (towerCounts), else what they do in the fight now.
 const towerMaps = Object.create(null);
-function towerMap(v) {
-    if (v._towers) return v._towers;
-    const same = v.towers.map(t => t.x + ',' + t.y + ',' + (t.power || 1) + (t.energy !== undefined && t.energy < 10 && !(v.refill >= TOWER_REFILL) ? '-' : '')).join(' ');
-    const kept = towerMaps[v.name];
-    if (kept && kept.same === same) return (v._towers = kept.out);
+function towerMap(v, plan = false) {
+    const mine = plan ? '_towersPlan' : '_towers';
+    if (v[mine]) return v[mine];
+    const firing = v.towers.filter(t => towerCounts(v, t, plan));
+    const same = firing.map(t => t.x + ',' + t.y + ',' + (t.power || 1)).join(' ');
+    const slot = v.name + (plan ? '+' : ''), kept = towerMaps[slot];
+    if (kept && kept.same === same) return (v[mine] = kept.out);
     const out = new Float32Array(2500);
     const byRange = new Float32Array(50);
     for (let r = 0; r < 50; r++) byRange[r] = towerDamage(r);
-    for (const t of v.towers) {
-        // An empty tower counts in full while the room holds energy to refill it (his fillers do in a tick or
-        // two): E17N43's towers, drained repairing through a safe mode, were planned on empty at 9018600, the
-        // squad that came was built for almost no tower damage (3 TOUGH), and full towers killed it at the edge.
-        if (t.energy !== undefined && t.energy < 10 && !(v.refill >= TOWER_REFILL)) continue;
+    for (const t of firing) {
         const power = t.power || 1;
         for (let x = 0; x < 50; x++) {
             const dx = Math.abs(t.x - x);
@@ -159,8 +204,8 @@ function towerMap(v) {
             }
         }
     }
-    towerMaps[v.name] = { same, out };
-    return (v._towers = out);
+    towerMaps[slot] = { same, out };
+    return (v[mine] = out);
 }
 // Posts within 3 of each tile (2D prefix sums over the post tiles).
 function postMap(v) {
@@ -204,11 +249,11 @@ function planDamage(v, k) {
         const plain = Math.max(dp.plain, here ? seen.plain : 0), strong = Math.max(dp.boosted, v.hostiles.some(h => h.boosted) ? seen.boosted : 0);
         const boosted = strong > 0 ? Math.ceil(posts * dp.boostShare) : 0;
         const melee = meleeCap ? Math.min(adjacentPosts(v)[k], meleeCap) * (dp.melee || 0) : 0;
-        return towerMap(v)[k] + boosted * strong + (posts - boosted) * plain + melee;
+        return towerMap(v, true)[k] + boosted * strong + (posts - boosted) * plain + melee;
     }
     const posts = Math.min(postMap(v)[k], DEFENDER_CAP);
     const boosted = v.boostStock >= BOOST_STOCK || v.hostiles.some(h => h.boosted) ? Math.ceil(posts * BOOST_SHARE) : 0;
-    return towerMap(v)[k] + boosted * seen.boosted + (posts - boosted) * seen.plain;
+    return towerMap(v, true)[k] + boosted * seen.boosted + (posts - boosted) * seen.plain;
 }
 // What can land on a member at tile k this tick: the towers, and every armed hostile in reach now (ranged
 // within 3, melee beside it). For the heals (what each member is about to take).
@@ -531,6 +576,32 @@ function hopSafe(raw, b) {
     return stick < hits * 0.5 && stick <= healed;
 }
 
+// His walls up against the border on that side: no 2x2 has room to stand anywhere along it (shardX E14N47: walls on the second
+// row in, one free row before them). Attacked in a line over the border (creep.attackQuad.lineTick).
+// rows: how deep the room must go, two tiles wide (2: the 2x2 itself).
+function sideTile(side, a, d) { return side === 7 ? [d, a] : side === 3 ? [49 - d, a] : side === 1 ? [a, d] : [a, 49 - d]; }
+function cramped(v, side, rows = 2) {
+    const cache = v._cramped || (v._cramped = {}), id = side + ' ' + rows;
+    if (cache[id] !== undefined) return cache[id];
+    let exits = 0;
+    for (let a = 1; a <= 47; a++) {
+        if (![a, a + 1].some(n => !wall(v, KEY(...sideTile(side, n, 0))))) continue;
+        exits++;
+        let free = true;
+        for (let d = 1; free && d <= rows; d++) free = [a, a + 1].every(n => standable(v, KEY(...sideTile(side, n, d))));
+        if (free) return (cache[id] = false);
+    }
+    return (cache[id] = exits > 0);
+}
+// Can a member take one volley there, alone, and live to be healed next door? (All four go in: a line's test, not the border
+// hop's, which wants a volley healed back by the next.) b: member body.
+function lineSafe(raw, b) {
+    if (!b) return false;
+    // (The squad planned for it brings LINE_TOUGH at least: planNeed.)
+    const tough = Math.max(LINE_TOUGH, b.back ? Math.min(b.tough, b.back.tough) : b.tough), soak = tough * TOUGH_SOAK;
+    return (raw <= soak ? raw * T3.tough : tough * 100 + (raw - soak)) <= BODY_PARTS * 100 * LINE_TAKES;
+}
+
 // ---------------------------------------------------------------- the breach plan
 // The way in of least resistance, as a list of barriers to break in order.
 //   opts.body          member body (composition): firing rate and tolerance
@@ -550,11 +621,13 @@ function plan(v, opts = {}) {
     const passable = opts.passable || (() => true);
     const extra = opts.extraDamage;
     const damageAt = k => planMap(v)[k] + (extra ? extra[k] || 0 : 0);
-    const goals = v.towers.length ? v.towers : v.spawns.length ? v.spawns : toBreak(v);
+    // opts.goal(x, y): only goals there (two fronts: each has its side of the base).
+    const ours = opts.goal ? list => list.filter(g => opts.goal(g.x, g.y)) : list => list;
+    const goals = [v.towers, v.spawns, toBreak(v)].map(ours).find(list => list.length) || [];
     if (!goals.length) return null;
     // Ticks to break each blocked tile.
     const tileCost = new Float32Array(2500);
-    const modes = new Map();
+    const modes = new Map(), lines = new Set();
     const breakable = k => v.barriers.has(k) || v.blocking.has(k);
     const out = outside(v, passable);
     for (let k = 0; k < 2500; k++) {
@@ -582,6 +655,7 @@ function plan(v, opts = {}) {
         }
         if (best <= tol) { rate = dps; mode = 'stand'; }
         else if (hopTiles(v, k, passable).some(h => hopSafe(damageAt(h.k), b))) { rate = dps * HOP_RATE; mode = 'hop'; }
+        else if (hits / (dps * LINE_RATE) <= LINE_WORTH && hopTiles(v, k, passable).some(h => cramped(v, h.side) && lineSafe(damageAt(h.k), b))) { rate = dps * LINE_RATE; mode = 'hop'; lines.add(k); }
         if (opts.prefer === k) rate *= 4;
         tileCost[k] = hits / rate;
         modes.set(k, mode);
@@ -603,7 +677,8 @@ function plan(v, opts = {}) {
             c += tileCost[t] / size;
             worst = Math.max(worst, damageAt(t));
         }
-        return c + 2 * worst / Math.max(1, tol);
+        // opts.shun(x, y): kept away from if there is any other way (the other front, where his defenders are drawn).
+        return c + 2 * worst / Math.max(1, tol) + (opts.shun && opts.shun(x, y) ? SHUN : 0);
     };
     const sideOf = (x, y) => x === 1 ? 7 : y === 1 ? 1 : x === 49 - size ? 3 : y === 49 - size ? 5 : 0;
     for (let x = 1; x <= 49 - size; x++) for (let y = 1; y <= 49 - size; y++) {
@@ -650,7 +725,7 @@ function plan(v, opts = {}) {
     const [sx, sy] = XY(path[0]);
     return {
         size, side: sideOf(sx, sy), staging: v.exits[sideOf(sx, sy)], entry: path[0], path, goal: goal ? goal.type : null, goalAt: goal ? KEY(goal.x, goal.y) : null,
-        barriers: barriers.map(k => { const [x, y] = XY(k); return { x, y, k, mode: modes.get(k) || 'stand', hits: (v.barriers.get(k) || v.blocking.get(k) || {}).hits || 0 }; }),
+        barriers: barriers.map(k => { const [x, y] = XY(k); return { x, y, k, mode: modes.get(k) || 'stand', line: lines.has(k), hits: (v.barriers.get(k) || v.blocking.get(k) || {}).hits || 0 }; }),
         ticks: Math.round(cost[end]), tolerance: Math.round(tol),
     };
 }
@@ -688,6 +763,33 @@ function fallback(v, ideal, opts = {}) {
     }
     return null;
 }
+// The way in on another side of his base altogether, for a second squad at the same time (system.attackQuads: two fronts): the
+// cheapest whose first barrier is at least FRONT_APART tiles from `first` and, seen from the middle of his base, turned
+// from it by 120 degrees; 90, then 60 where there is none. { x, y } of its first barrier, or null.
+const FRONT_APART = 8;
+const SHUN = 50;
+const FRONT_TURN = [-0.5, 0, 0.5];           // cosines
+function otherSide(v, first, opts = {}) {
+    const list = v.structures.filter(s => s.ramparted), of = list.length ? list : v.structures;
+    if (!of.length) return null;
+    const cx = of.reduce((n, s) => n + s.x, 0) / of.length, cy = of.reduce((n, s) => n + s.y, 0) / of.length;
+    const ax = first.x - cx, ay = first.y - cy, al = Math.hypot(ax, ay) || 1, out = outside(v, opts.passable || (() => true));
+    for (const most of FRONT_TURN) {
+        const near = (x, y) => {
+            const bx = x - cx, by = y - cy;
+            return range(x, y, first.x, first.y) < FRONT_APART || (ax * bx + ay * by) / (al * (Math.hypot(bx, by) || 1)) > most;
+        };
+        // (The outer walls and what it goes for; further in, the way is free.)
+        const p = plan(v, Object.assign({}, opts, { forbid: (x, y) => near(x, y) && neighbours(KEY(x, y)).some(k => out[k]), goal: (x, y) => !near(x, y) })), b = p && p.barriers[0];
+        if (b && !near(b.x, b.y)) return { x: b.x, y: b.y };
+    }
+    return null;
+}
+// Two fronts, each by its first wall ([x, y]): which one a tile of his walls belongs to, 0 or 1 (the nearer).
+function frontOf(at, x, y) {
+    const d = i => Math.hypot(at[i][0] - x, at[i][1] - y);
+    return d(1) < d(0) ? 1 : 0;
+}
 // What the members must hold: the planned damage where the plan's first barriers are fought from, and never less
 // than his towers do anywhere on the way in. With the way in open (no barrier left), where the goal is fought from.
 // close: dismantlers fight from beside it (creep.attackQuad.choose), nearer his towers than from range 3.
@@ -697,11 +799,11 @@ function fallback(v, ideal, opts = {}) {
 function planNeed(v, p, size = 2, close = false) {
     let need = 0;
     for (const bar of p.barriers.slice(0, 3)) {
-        if (bar.mode === 'hop') continue;
+        if (bar.mode === 'hop') { if (bar.line) need = Math.max(need, LINE_NEED); continue; }
         const s = spots(v, bar.k, { size, close })[0];
         if (s) need = Math.max(need, s.worst);
     }
-    const towers = towerMap(v);
+    const towers = towerMap(v, true);
     for (const a of p.path) for (const t of footprint(...XY(a), size)) need = Math.max(need, towers[t]);
     if (!p.barriers.length && p.goalAt !== null) {
         const s = spots(v, p.goalAt, { size, close })[0];
@@ -764,6 +866,6 @@ class Heap {
     }
 }
 
-module.exports = { KEY, XY, OFFSETS, build, viewOf, outside, towerMap, postMap, planMap, planDamage, liveMap, nowMap, defenderDamage, tolerance, rebounds, composition,
+module.exports = { sideTile, cramped, lineSafe, range, otherSide, frontOf, FRONT_APART, memberCost, KEY, XY, OFFSETS, build, viewOf, outside, towerMap, postMap, planMap, planDamage, liveMap, nowMap, defenderDamage, tolerance, rebounds, composition,
     parts, bodyCost, damageOf, footprint, anchorOk, standable, reach, spots, hopTiles, hopSafe, plan, fallback, FALLBACK_APART, FALLBACK_WALK, planNeed, prepare, Heap, dismantler, DISMANTLE_PER_PART, DISMANTLERS, memberBody, squadParts, arm, spared, toBreak, SPARED,
     HEAL_PER_PART, RANGED_PER_PART, DEFENDER_CAP, MARGIN, T3, neighbours, behind, heldReach };

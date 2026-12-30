@@ -67,9 +67,20 @@ function path(role, from, to, used) {
 }
 
 // End of tick: count the tick and fold this tick's per-room usage into the sums.
+const WINDOW_KEEP = 5000;
 function endTick(roomUsage) {
-    if (!on()) return;
+    if (!on()) {
+        // A window's results (runtime.config PROFILE_WINDOW), read by now.
+        if (Memory.profile && config.profileWindowOver() > WINDOW_KEEP) { delete Memory.profile; delete Memory.phaseCPU; }
+        return;
+    }
     const p = store();
+    // What the game loads for us each tick, once: rooms in sight and ours, structures of ours, and those in rooms not ours.
+    if (!p.world) {
+        const all = Object.values(Game.structures || {}), away = all.filter(s => !(s.room && s.room.controller && s.room.controller.my));
+        p.world = { rooms: Object.keys(Game.rooms).length, ours: Object.values(Game.rooms).filter(r => r.controller && r.controller.my).length,
+            creeps: Object.keys(Game.creeps).length, structures: all.length, away: away.length, awayRooms: new Set(away.map(s => s.room && s.room.name)).size };
+    }
     p.ticks++;
     for (const room in roomUsage || {}) p.rooms[room] = (p.rooms[room] || 0) + roomUsage[room];
     // Keep the stored floats short.

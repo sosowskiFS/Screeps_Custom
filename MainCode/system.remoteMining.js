@@ -27,7 +27,8 @@
 //         now and then kept it shut (shardSeason: E18S22 and E15S21 lost every remote to Shylo132).
 //         A shardX decoy of ours is always in sight, and the cheapest remote there is (no reservation
 //         to pay for): DECOY_QUIET ticks with no attack and it is back in the plan, whatever its
-//         strikes. shardX E22N31, reclaimed, had 8,700 ticks of back-off left 39,000 ticks after its
+//         strikes. A room a whitelisted player owns, reserves or already works is left to them at once
+//         (ceded): out of every plan, its creeps recalled. shardX E22N31, reclaimed, had 8,700 ticks of back-off left 39,000 ticks after its
 //         last attack, and E23N32's and E24N32's 85 and 141 strikes kept them out as well.
 const runtimeCache = require('runtime.cache');
 const combatIntel = require('combat.intel');
@@ -95,6 +96,7 @@ function recordIntel(room) {
         o: controller && controller.owner && !ours ? controller.owner.username : undefined,
         b: ours ? 1 : undefined,
         r: controller && controller.reservation ? controller.reservation.username : undefined,
+        f: friendAtWork(room) ? 1 : undefined,
         k: runtimeCache.find(room, FIND_STRUCTURES, { filter: { structureType: STRUCTURE_KEEPER_LAIR } }).length ? 1 : 0,
         tw: towers,
     };
@@ -205,8 +207,52 @@ function workable(roomName) {
     return !(intel && (theirs(intel.o) || theirs(intel.r)));
 }
 
+// A whitelisted player (never us, though we may be on our own list).
+function friend(name) {
+    return !!name && name !== ME && (Memory.whiteList || []).includes(name);
+}
+// Whitelisted miners at a source or a claimer at the controller of a room neither owned nor reserved by us:
+// they were there first. Creeps only passing through don't count.
+function friendAtWork(room) {
+    const c = room.controller;
+    if (!c || c.my || (c.reservation && c.reservation.username === ME)) return false;
+    const friends = runtimeCache.find(room, FIND_HOSTILE_CREEPS).filter(h => h.owner && friend(h.owner.username) && h.body);
+    if (!friends.length) return false;
+    const near = (a, b) => !!a && !!b && Math.max(Math.abs(a.x - b.x), Math.abs(a.y - b.y)) <= 1;
+    const has = (h, type) => h.body.some(p => p.type === type);
+    const sources = runtimeCache.find(room, FIND_SOURCES);
+    return friends.some(h => (has(h, CLAIM) && near(h.pos, c.pos)) || (has(h, WORK) && sources.some(s => near(h.pos, s.pos))));
+}
+// A room left to a whitelisted player: theirs, reserved by them, or worked by them already. Seen now, else the
+// last intel.
+function ceded(roomName) {
+    const room = Game.rooms[roomName];
+    if (room) {
+        const c = room.controller;
+        return !!c && !c.my && (friend(c.owner && c.owner.username) || friend(c.reservation && c.reservation.username) || friendAtWork(room));
+    }
+    const intel = Memory.remoteIntel && Memory.remoteIntel[roomName];
+    return !!intel && (friend(intel.o) || friend(intel.r) || !!intel.f);
+}
+// Out of every home's plan now, not at its next one; its creeps go home (cutOff), and no guard, reserver or
+// harasser is wanted there.
+function cede(room) {
+    const plans = mem('remotePlan'), name = room.name;
+    const planned = Object.values(plans).some(p => p.list.some(e => e.r === name));
+    const intel = mem('remoteIntel')[name];
+    if (planned || !intel || Game.time - intel.t >= INTEL_REFRESH) recordIntel(room);
+    for (const plan of Object.values(plans)) plan.list = plan.list.filter(e => e.r !== name);
+    delete mem('remoteStatus')[name];
+    if (Memory.remoteLost) delete Memory.remoteLost[name];
+    if (Memory.FarClaimerNeeded) delete Memory.FarClaimerNeeded[name];
+    const list = Memory.FarRoomsUnderAttack, at = list ? list.indexOf(name) : -1;
+    if (at !== -1) list.splice(at, 1);
+    if (planned) console.log(Game.time + ' : remote ' + name + ' left to a whitelisted player');
+}
+
 // Hostile signals in a visible room we mine (or plan to).
 function inspectRoom(room) {
+    if (ceded(room.name)) return cede(room);
     const controller = room.controller;
     if (controller && controller.owner && controller.owner.username !== ME) {
         noteIncident(room.name, 'claimed by ' + controller.owner.username);
@@ -376,6 +422,7 @@ function handsOff(roomName) {
 function eligibleRoom(roomName, intel, homeName, contesting) {
     if (!intel || !intel.c || !intel.s.length) return false;
     if (handsOff(roomName)) return false;
+    if (intel.f && !intel.b) return false;                       // a whitelisted player mines it
     if (intel.o) return false;                                   // owned by anyone (us included: that's a home)
     if (playerReserved(intel) && !(contesting && contestable(intel))) return false; // reserved by a player
     if (intel.k || intel.tw) return false;                       // keeper rooms and towers need other roles
@@ -391,10 +438,15 @@ function reachable(homeName, roomName) {
     return require('room.status').accessible(homeName, roomName);
 }
 
-// A remote creep whose work is out of reach goes home and is recycled. True when it was handled.
+// A remote creep whose work is out of reach, or left to a whitelisted player, goes home and is recycled. True when
+// it was handled.
 function cutOff(creep) {
     const work = target(creep);
     const home = creep.memory.homeRoom;
+    if (work && home && ceded(work.pos.roomName)) {
+        require('creep.recall').recall(creep);
+        return true;
+    }
     if (!work || !home || creep.room.name === work.pos.roomName || reachable(home, work.pos.roomName)) return false;
     require('creep.recall').recall(creep);
     return true;
@@ -648,5 +700,5 @@ function run() {
 module.exports = { routeLength, SCOUT_ROUTE_MAX, expireStrikes, clearQuietAttacks, enabled,
     run, recordIntel, noteIncident, isDisabled, hold, HOLD_BASE, MAX_HOLD, RECENT, workable, reachable, cutOff, needsProbe, needsScout, scoutTargets, observeRequest,
     planHome, applyPlan, roundTrip, muleCapacity, inspectRoom, tripFor, SOURCE_RATE, nodes, target, nodeRef, guardRef, rescoutAge,
-    haul, haulFor, netGain, worthMining, replanNear, contestable,
+    haul, haulFor, netGain, worthMining, replanNear, contestable, ceded, friendAtWork,
 };

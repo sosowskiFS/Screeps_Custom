@@ -18,8 +18,8 @@
 // isn't loaded: its readers (base.builder.run, system.shardX.run) wait a tick instead of taking it
 // for empty. Anything written to such a key on that tick is dropped.
 //
-// RawMemory.setActiveSegments replaces the whole list: other modules ask through activate(ids)
-// (system.tabTrade), which keeps these segments in it.
+// RawMemory.setActiveSegments replaces the whole list: other modules ask through activate(ids), which keeps these
+// segments in it. (system.allies only writes its segment, 90, which takes no request.)
 const KEYS = [
     { name: 'basePlan', path: ['basePlan'], id: 80 },
     { name: 'xs.tag', path: ['xs', 'tag'], id: 81 },

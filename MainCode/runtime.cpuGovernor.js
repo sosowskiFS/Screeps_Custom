@@ -76,6 +76,22 @@ function update(usedThisTick) {
     }
 }
 
+// Recovery: the bucket all but empty. Ticks then run out of CPU and are cut off or skipped whole (towers, defenders and
+// all), a cut-off tick starts the next on cold caches, which costs more again, and shed 3 alone could not get out of it
+// (shard2, 2026-12-23: average 148 -> 158 of 138, one tick in six lost). Until the bucket is back at RECOVER_TO the work
+// that can wait does (DEFERRED, runtime.metrics.runPhases) and economy creeps run one tick in four. Read from the bucket
+// itself: a tick cut off never saves Memory, nor reaches update().
+const RECOVER_AT = 300, RECOVER_TO = 2000;
+const DEFERRED = new Set(['construction', 'roads', 'swampRoads', 'expansion', 'retire']);
+const RECOVER_SLOTS = { essential: 4, economy: 1, optional: 1 };
+function recovering() {
+    const gov = state(), bucket = Game.cpu.bucket;
+    if (bucket < RECOVER_AT) { if (!gov.low) gov.low = Game.time; }
+    else if (gov.low && !(bucket < RECOVER_TO)) delete gov.low;
+    return !!gov.low;
+}
+function deferred(phase) { return DEFERRED.has(phase) && recovering(); }
+
 function shedLevel() {
     return state().shed;
 }
@@ -94,7 +110,7 @@ function nameSlot(name) {
 
 // Whether a creep of this tier runs this tick. Stagger by name so each tick sheds about the same.
 function shouldRun(name, tier) {
-    const slots = (RUN_SLOTS[tier] || RUN_SLOTS.essential)[state().shed];
+    const slots = recovering() ? RECOVER_SLOTS[tier] || 4 : (RUN_SLOTS[tier] || RUN_SLOTS.essential)[state().shed];
     if (slots >= 4) return true;
     return (Game.time + nameSlot(name)) % 4 < slots;
 }
@@ -102,6 +118,7 @@ function shouldRun(name, tier) {
 // True while no tier is thinned at the current shed level: every creep runs, so its tier needn't be
 // worked out (creep.registry.tierOf costs a threat scan per room and per-role checks).
 function thinsNothing() {
+    if (recovering()) return false;
     const shed = state().shed;
     for (const tier in RUN_SLOTS) if (RUN_SLOTS[tier][shed] < 4) return false;
     return true;
@@ -151,4 +168,4 @@ function maybeGeneratePixel() {
     }
 }
 
-module.exports = { update, shedLevel, allows, shouldRun, thinsNothing,maybeGeneratePixel, RUN_SLOTS, FEATURES, DELUXE_PIXEL_COST, PIXEL_KEEP, PIXEL_AT };
+module.exports = { recovering, deferred, RECOVER_AT, RECOVER_TO, update, shedLevel, allows, shouldRun, thinsNothing,maybeGeneratePixel, RUN_SLOTS, FEATURES, DELUXE_PIXEL_COST, PIXEL_KEEP, PIXEL_AT };

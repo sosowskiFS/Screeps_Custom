@@ -34,7 +34,9 @@ function plan(creep, target, range) {
             const passable = PASSABLE();
             for (const s of runtimeCache.find(room, FIND_STRUCTURES)) {
                 const t = s.pos.x * 50 + s.pos.y;
-                if (barrier(s)) {
+                if (barrier(s) && !s.hits) {
+                    m.set(s.pos.x, s.pos.y, 255);   // a zone's border walls: nothing breaks them
+                } else if (barrier(s)) {
                     // Weaker barriers cheaper, on a log scale: 300 hits ~50, 2k ~66, 1M ~150, 300M ~199.
                     const cost = Math.min(250, 30 + Math.round(Math.log10((s.hits || 0) + 1) * 20));
                     if (m.get(s.pos.x, s.pos.y) < 255) m.set(s.pos.x, s.pos.y, Math.max(m.get(s.pos.x, s.pos.y), cost));

@@ -346,4 +346,4 @@ function run() {
     }
 }
 
-module.exports = { run, threat, attackedBy, lastResort, claimerApproaching, CLAIMER_RANGE, flood, reservedRoom, mayActivate, BREACH_LEAD, exposed, underFire, buildHeld };
+module.exports = { run, threat, attackedBy, lastResort, claimerApproaching, CLAIMER_RANGE, flood, reservedRoom, mayActivate, BREACH_LEAD, exposed, exposedTiles, armedPlayers, underFire, buildHeld };

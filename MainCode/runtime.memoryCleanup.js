@@ -53,7 +53,10 @@ const INTEL_RANGE = 3;              // remote mining looks 2 rooms out; keep a m
 
 function ownedRooms() {
     const homes = new Set();
-    for (const name in Game.spawns) homes.add(Game.spawns[name].room.name);
+    for (const name in Game.spawns) {
+        const room = Game.spawns[name].room;
+        if (!room.controller || room.controller.my) homes.add(room.name);   // not a spawn left standing in a room we unclaimed
+    }
     return homes;
 }
 

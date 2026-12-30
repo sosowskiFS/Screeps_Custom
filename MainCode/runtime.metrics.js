@@ -29,11 +29,12 @@ function cleanupTickMemory() {
 // No per-phase CPU reads unless requested. Keep bounded aggregates in Memory.
 function runPhases(phases) {
     if (!require('runtime.config').profilingEnabled()) {
-        for (const phase of phases) phase[1]();
+        for (const phase of phases) if (!governor.deferred(phase[0])) phase[1]();
         return;
     }
     if (!Memory.phaseCPU) Memory.phaseCPU = {};
     for (const [name, run] of phases) {
+        if (governor.deferred(name)) continue;
         const start = Game.cpu.getUsed();
         run();
         const used = Game.cpu.getUsed() - start;

@@ -242,11 +242,21 @@ function world(roomName, opts = {}) {
                 const nx = x + dx, ny = y + dy;
                 if (nx < 0 || ny < 0 || nx > 49 || ny > 49) continue;
                 let c = matrix ? matrix.get(nx, ny) : 0;
-                if (!c) c = terrain(nx, ny) & 1 ? 255 : terrain(nx, ny) & 2 ? 10 : 2;
+                if (!c) { const t = start.roomName === roomName ? terrain(nx, ny) : nextTerrain(start.roomName)(nx, ny); c = t & 1 ? 255 : t & 2 ? 10 : 2; }
                 if (c >= 255) continue;
                 const nk = nx * 50 + ny;
                 if (cost[k] + c < cost[nk]) { cost[nk] = cost[k] + c; prev[nk] = k; open.push(nk, cost[nk]); }
             }
+        }
+        // opts.partial: as the game's search, with no way there: the way to the tile nearest the goal it could reach (another
+        // than where it stands, though that be as near).
+        if (opts.partial && !o.flee) {
+            const gap = k => Math.min(...goals.map(v => new Pos(Math.floor(k / 50), k % 50, start.roomName).getRangeTo(v.pos) - v.range));
+            let best = -1;
+            for (let k = 0; k < 2500; k++) if (k !== sk && cost[k] < Infinity && (best < 0 || gap(k) < gap(best) || (gap(k) === gap(best) && cost[k] < cost[best]))) best = k;
+            const path = [];
+            for (let c = best < 0 ? sk : best; c !== sk; c = prev[c]) path.unshift(new Pos(Math.floor(c / 50), c % 50, start.roomName));
+            return { path, cost: best < 0 ? 0 : cost[best], incomplete: true };
         }
         return { path: [], incomplete: true };
     }
@@ -287,15 +297,19 @@ function world(roomName, opts = {}) {
     // Next door is open ground (exit tiles match across the border), or the terrain given (opts.next: name -> the
     // encoded terrain string).
     const nextTerrain = name => (opts.next && opts.next[name] ? (x, y) => +opts.next[name][y * 50 + x] : () => 0);
+    // Walls standing next door (opts.walls: name -> [[x, y, hits], ...]).
+    const outer = [];
+    for (const name in opts.walls || {}) for (const [x, y, hits] of opts.walls[name]) outer.push({ id: 'w' + x + ',' + y, structureType: 'constructedWall', pos: new Pos(x, y, name), hits, hitsMax: hits });
+    const wallsNext = name => outer.filter(s => s.hits !== 0 && !(s.hits < 0) && s.pos.roomName === name);
     const neighbours = {};
     function next(name) {
-        return neighbours[name] || (neighbours[name] = g.Game.rooms[name] = { name, find: type => (type === g.FIND_CREEPS || type === g.FIND_MY_CREEPS ? ours.filter(c => c.hits > 0 && c.room && c.room.name === name) : []), lookForAt: () => [], getTerrain: () => ({ get: nextTerrain(name) }) });
+        return neighbours[name] || (neighbours[name] = g.Game.rooms[name] = { name, find: type => (type === g.FIND_CREEPS || type === g.FIND_MY_CREEPS ? ours.filter(c => c.hits > 0 && c.room && c.room.name === name) : type === g.FIND_STRUCTURES ? wallsNext(name) : []), lookForAt: () => [], getTerrain: () => ({ get: nextTerrain(name) }) });
     }
     g.Game.map.describeExits = () => d.exits;
     g.Game.map.getRoomTerrain = name => ({ get: name === roomName ? terrain : nextTerrain(name) });
     g.Game.map.getRoomLinearDistance = () => 1;
     g.Game.map.findRoute = () => [{ room: 'X' }];
-    g.Game.getObjectById = id => structures.find(s => s.id === id) || null;
+    g.Game.getObjectById = id => structures.find(s => s.id === id) || outer.find(s => s.id === id && s.hits > 0) || null;
     const part = (type, boost) => ({ type, hits: 100, boost });
     const intents = [];
     function member(i, x, y, b) {
@@ -316,7 +330,7 @@ function world(roomName, opts = {}) {
             rangedAttack(t) { intents.push({ c: this, shoot: t }); return 0; },
             rangedMassAttack() { intents.push({ c: this, mass: true }); return 0; },
             heal(t) { intents.push({ c: this, heal: t, amount: 12 * 4 * this.getActiveBodyparts('heal') }); return 0; },
-            rangedHeal(t) { intents.push({ c: this, heal: t, amount: 4 * 4 * this.getActiveBodyparts('heal') }); return 0; },
+            rangedHeal(t) { intents.push({ c: this, heal: t, far: true, amount: 4 * 4 * this.getActiveBodyparts('heal') }); return 0; },
             dismantle(t) { intents.push({ c: this, dismantle: t }); return 0; },
             attack(t) { intents.push({ c: this, strike: t }); return 0; },
             suicide() { this.hits = 0; this.suicided = true; delete g.Game.creeps[this.name]; return 0; },
@@ -394,8 +408,10 @@ function world(roomName, opts = {}) {
     // lands, heals land.
     function tick(fireOpts = {}) {
         intents.length = 0;
-        const alive = ours.filter(c => c.hits > 0);
+        const alive = ours.filter(c => c.hits > 0), stoodAt = new Map(alive.map(c => [c, c.pos]));
         for (const c of alive) quad.run(c);
+        // As the game has it: a heal at range takes the place of the same creep's shot or mass attack.
+        for (const i of intents) if ((i.shoot || i.mass) && intents.some(j => j.c === i.c && j.far)) { delete i.shoot; delete i.mass; }
         const raiders = raid(alive);
         const from = new Map(hostiles.filter(c => c.raider).map(c => [c, c.pos]));
         const shotAt = new Map();    // raiders: what our fire does, from where everyone stood
@@ -405,7 +421,7 @@ function world(roomName, opts = {}) {
         }
         // Moves.
         // Each creep moves in the room it is in (next door: its terrain only).
-        const blocked = p => p.roomName !== roomName ? nextTerrain(p.roomName)(p.x, p.y) & 1 :
+        const blocked = p => p.roomName !== roomName ? nextTerrain(p.roomName)(p.x, p.y) & 1 || wallsNext(p.roomName).some(s => s.pos.x === p.x && s.pos.y === p.y) :
             terrain(p.x, p.y) & 1 || structures.some(s => s.hits > 0 && s.pos.x === p.x && s.pos.y === p.y && s.structureType !== 'road' && s.structureType !== 'container') ||
             hostiles.some(c => c.hits > 0 && c.pos.x === p.x && c.pos.y === p.y);
         const moving = new Map();
@@ -480,7 +496,12 @@ function world(roomName, opts = {}) {
         const defenders = hostiles.filter(d => d.hits > 0 && !d.raider && !d.spawning);
         const dmg = d => d.body.reduce((n, p) => n + (p.type === 'ranged_attack' ? 10 * (p.boost ? 4 : 1) : 0), 0);
         const live = alive.filter(c => c.hits > 0);
-        const inRoom = live.filter(c => c.room === room);
+        // fireOpts.real: as the game has it, his fire lands where everyone stood as the tick began, and a tower's shot takes 10
+        // of its energy. (Without, a harder room: fire on the tile just stepped onto, towers that never run dry.)
+        const now = new Map(live.map(c => [c, c.pos]));
+        if (fireOpts.real) for (const c of live) c.pos = stoodAt.get(c);
+        const inRoom = live.filter(c => (fireOpts.real ? c.pos.roomName === roomName : c.room === room));
+        if (fireOpts.real && inRoom.length) for (const t of towers) t.store[g.RESOURCE_ENERGY] -= 10;
         const loads = new Map(live.map(c => [c, 0]));
         // Each defender either shoots its target (single, full damage) or mass attacks (full damage on every
         // member beside it, 40% at range 2, 10% at range 3), whichever does more in all: beside the quad's
@@ -532,6 +553,7 @@ function world(roomName, opts = {}) {
             const beside = hits ? inRoom.filter(c => d.pos.getRangeTo(c) <= 1).sort((a, b) => a.hits - b.hits)[0] : null;
             if (beside) loads.set(beside, loads.get(beside) + hits);
         }
+        if (fireOpts.real) for (const c of live) c.pos = now.get(c);
         const healed = new Map();
         for (const i of intents) if (i.heal) healed.set(i.heal, (healed.get(i.heal) || 0) + i.amount);
         for (const c of live) {
@@ -1101,7 +1123,7 @@ test('towers drained (repairing through a safe mode) still count in full while h
     g.Game.time++;
     const v = w.siege.viewOf(w.room);
     const k = w.siege.KEY(25, 5);
-    assert.ok(w.siege.towerMap(v)[k] < 700, 'only the one with 20 left: ' + w.siege.towerMap(v)[k]);
+    assert.ok(w.siege.towerMap(v, true)[k] < 700 && w.siege.towerMap(v)[k] < 700, 'only the one with 20 left: ' + w.siege.towerMap(v)[k]);
 });
 
 test('a split squad forms up next door with its dismantlers on the border side, so they cross first; E17N43 falls back to its west line, not round the ridge', () => {
@@ -2022,7 +2044,9 @@ test('progress: walls going down is breaking; walls held while he spends T3 boos
     w.order();
     const o = g.Memory.attackQuads.orders.E17N43;
     const ramp = w.structures.find(s => s.structureType === 'rampart');
-    const step = (n, f) => { for (let i = 0; i < n; i++) { f && f(); o.progress = o.progress || { since: g.Game.time }; o.progress.inside = (o.progress.inside || 0) + 1; w.attack.watchProgress(o, w.room); g.Game.time++; } };
+    // (His ramparts decay all the while, as in the game: no progress.)
+    const decay = () => { if (g.Game.time % 100 === 0) for (const s of w.structures) if (s.structureType === 'rampart') s.hits -= 300; };
+    const step = (n, f) => { for (let i = 0; i < n; i++) { f && f(); decay(); o.progress = o.progress || { since: g.Game.time }; o.progress.inside = (o.progress.inside || 0) + 1; w.attack.watchProgress(o, w.room); g.Game.time++; } };
     step(1000, () => { ramp.hits -= 2000; });
     assert.equal(o.progress.verdict, 'breaking');
     assert.ok(Math.abs(w.attack.progressWindow(o.progress).net - 2000) < 50, JSON.stringify(w.attack.progressWindow(o.progress)));
@@ -2038,8 +2062,16 @@ test('progress: walls going down is breaking; walls held while he spends T3 boos
     step(3100);
     assert.equal(o.progress.verdict, 'nothing');
     assert.equal(w.attack.noProgress(o), true);
+    // They come down, but not within BREAK_WITHIN ticks of being through: slow, which starts two fronts but ends nothing by itself.
+    o.plan.left = 50e6;
+    step(3100, () => { ramp.hits -= 500; });
+    assert.equal(o.progress.verdict, 'slow');
+    assert.equal(w.attack.noProgress(o), false);
+    o.plan.left = 5e6;
+    step(100, () => { ramp.hits -= 500; });
+    assert.equal(o.progress.verdict, 'breaking');
     // Repairs outpacing us: nothing either.
-    step(10, () => { ramp.hits += 5000; });
+    step(200, () => { ramp.hits += 5000; });
     assert.ok(o.progress.repaired > 0);
 });
 
@@ -2333,8 +2365,8 @@ test('a split squad\'s reset ends though distant towers keep taking a little off
 // 30-31,0-1, and 31,2 behind it is a wall. In by pairs then one step straight in, two moved, two didn't, a member
 // left on the border went back over, and the squad went out and in every ten ticks.
 const E17N44 = () => JSON.parse(fs.readFileSync(path.join(__dirname, 'fixtures', 'terrain-E17N44.json'), 'utf8')).terrain;
-function northEntry(at) {
-    const w = world('E17N43', { next: { E17N44: E17N44() } });
+function northEntry(at, walls = []) {
+    const w = world('E17N43', { next: { E17N44: E17N44() }, walls: { E17N44: walls } });
     const v = w.siege.viewOf(w.room);
     v.defense = { cap: 0, plain: 0, boosted: 0, boostShare: 0 }; delete v._plan;
     const body = w.siege.prepare(v, { kind: 'dismantle' }).body;
@@ -2347,7 +2379,7 @@ function northEntry(at) {
     const stage = w.next('E17N44');
     w.siege.OFFSETS.forEach((_, i) => w.member(i, 0, 0, body));
     w.ours.forEach((c, i) => { c.room = stage; c.pos = new w.Pos(at[i][0], at[i][1], 'E17N44'); });
-    return { w, order, q: order.squads[0], stage, formation: w.h.load('combat.formation') };
+    return { w, order, body, q: order.squads[0], stage, formation: w.h.load('combat.formation') };
 }
 test('over the border as one: E17N43 north, a wall behind the straight landing: all four step every tick, round it diagonally, nobody carried back', () => {
     // Formed: dismantlers (m0, m1) on the row by the border.
@@ -2381,6 +2413,62 @@ test('forming up next door: members past each other change places or move on beh
     // The furthest walk is 8 tiles (30,40 to 31,48): formed and away within a tick or two of that.
     assert.ok(formedAt !== null && formedAt <= 10, 'formed up and crossing by tick ' + formedAt + ': ' + w.ours.map(c => c.pos.x + ',' + c.pos.y).join(' | '));
     assert.equal(w.log.bounces || 0, 0);
+});
+// shardX E19N26 (2026-12-22): Harabi walled off the way into his room from next door, the spot to form up on was
+// behind the walls, and the squad stood at them until it died.
+const E17N44_ROW = (y, hits) => { const t = E17N44(), out = []; for (let x = 0; x < 50; x++) if (!(+t[y * 50 + x] & 1)) out.push([x, y, hits]); return out; };
+test('walled off next door: the squad breaks one wall, breakers in front, and goes in through the gap', () => {
+    const walls = E17N44_ROW(46, 60000);
+    const { w, q } = northEntry([[30, 41], [30, 40], [30, 43], [30, 42]], walls);
+    const left = () => w.next('E17N44').find(w.g.FIND_STRUCTURES);
+    const all = left().length;
+    assert.ok(all === walls.length && all > 2, 'a whole row');
+    let phase = false, inAt = null;
+    for (let t = 0; t < 90 && inAt === null; t++) {
+        w.tick();
+        if (q.phase === 'breaking') phase = true;
+        if (w.ours.every(c => c.room === w.room)) inAt = t;
+    }
+    assert.ok(phase, 'it breaks its way');
+    assert.ok(inAt !== null, 'in: ' + q.phase + ' ' + w.ours.map(c => c.room.name + ' ' + c.pos.x + ',' + c.pos.y).join(' | '));
+    assert.equal(all - left().length, 1, 'one wall gone, no more');
+    assert.equal(q.seal, undefined);
+});
+test('walls next door with a way round are left alone; ones it cannot break in time, or ours, close the side', () => {
+    const at = [[30, 41], [30, 40], [30, 43], [30, 42]];
+    const run = (walls, change = () => {}) => {
+        const n = northEntry(at, walls);
+        change(n);
+        let closed = 0;
+        n.w.attack.closeSide = () => { closed++; };
+        let went = false;
+        for (let t = 0; t < 40 && !went && !closed; t++) { n.w.tick(); if (n.q.phase === 'breaking') return 'breaks'; went = n.w.ours.some(c => c.room === n.w.room); }
+        return closed ? 'closed' : went ? 'in' : 'waits';
+    };
+    const row = E17N44_ROW(45, 300000);
+    assert.equal(run(row), 'breaks');
+    const near = row.slice().sort((a, b) => Math.abs(a[0] - 30) - Math.abs(b[0] - 30));
+    assert.equal(run(row.filter(p => p !== near[0])), 'in', 'a gap: through it');
+    assert.equal(run(E17N44_ROW(45, 300000000)), 'closed', 'too much for it');
+    assert.equal(run(E17N44_ROW(45, undefined)), 'closed', 'a zone border: nothing breaks it');
+    // Its breakers dead, what is left does not close the side for the squads after it.
+    assert.equal(run(row, n => { n.q.body = n.body; for (const c of n.w.ours.slice(0, 2)) c.suicide(); }), 'waits');
+    assert.equal(run(row, n => { n.stage.controller = { my: true, owner: { username: 'me' }, pos: { x: 5, y: 5 } }; }), 'closed', 'our own walls');
+});
+test('every side closed: the plan is made again as if open after 100 ticks, not 1,500; with another side open it stays closed', () => {
+    const { w, order } = northEntry([[30, 41], [30, 40], [30, 43], [30, 42]]);
+    const { g, attack } = w;
+    g.Game.time += 1000;
+    const exits = Object.keys(g.Game.map.describeExits()).map(Number);
+    const plan = () => { g.Game.time++; order.replan = 1; order.plan.at = g.Game.time - 30; attack.look(order); return order.plan.none ? 'none' : 'planned'; };
+    order.closed = exits.map(side => ({ side, until: g.Game.time + 1500 }));
+    assert.equal(plan(), 'none', 'just closed');
+    g.Game.time += 101;
+    assert.equal(plan(), 'planned');
+    assert.equal(order.closed, undefined);
+    const side = order.plan.side;
+    order.closed = [{ side, until: g.Game.time + 1400 }];
+    if (plan() === 'planned' && order.plan.side !== side) assert.equal(order.closed.length, 1);
 });
 test('leaving as one: out over the north border from inside E17N43, a 2x2 every tick, nobody carried back', () => {
     const { w, q, formation } = northEntry([[30, 48], [31, 48], [30, 47], [31, 47]]);
@@ -3206,6 +3294,55 @@ test('raids: the next squad is spawned to arrive as his last defender expires; n
     attack.watchGuards(o, w.room);
     assert.equal(attack.guardsUntil(o), 0);
 });
+// shardX E27N36 (2026-12-23): drained, its terminal blocked, three unboosted defenders: the next squad waited 628 ticks.
+test('raids: his room drained and nobody boosted, the next squad goes at once; not with energy left, boosts, or more than it holds', () => {
+    const { w, o } = raidWorld();
+    const { g, attack } = w;
+    o.squads = [];
+    for (const c of w.ours) delete g.Game.creeps[c.name];
+    o.closed = undefined;
+    const see = () => { g.Game.time++; attack.watchGuards(o, w.room); attack.watchDrained(o, w.room, w.siege.viewOf(w.room)); o.intel.at = g.Game.time; return attack.due(o); };
+    const plain = w.defender(43, 24, false); plain.ticksToLive = 1400;
+    for (const s of w.structures) if (s.store) s.store = { [g.RESOURCE_ENERGY]: 100 };
+    assert.equal(see(), true, 'reserve ' + o.intel.reserve);
+    // The nuker's energy can't be had back; labs keep theirs for boosts.
+    const store = w.structures.find(s => s.structureType === 'storage').store;
+    w.structures.push({ id: 'nuker1', structureType: 'nuker', pos: new w.Pos(20, 20, 'E7N12'), hits: 1000, hitsMax: 1000, owner: { username: 'Kalgen' }, my: false, store: { [g.RESOURCE_ENERGY]: 300000 } });
+    assert.equal(see(), true, 'a full nuker is no reserve');
+    store[g.RESOURCE_ENERGY] = 60000;
+    assert.equal(see(), false, 'energy in store: timed');
+    assert.match(o.status, /raiding: next squad spawns in/);
+    store[g.RESOURCE_ENERGY] = 100; store[g.RESOURCE_BATTERY || 'battery'] = 5000;
+    assert.equal(see(), false, 'batteries are energy');
+    delete store[g.RESOURCE_BATTERY || 'battery'];
+    assert.equal(see(), true);
+    const boosted = w.defender(44, 24, true); boosted.ticksToLive = 1400;
+    assert.equal(see(), false, 'a boosted one: timed');
+    boosted.hits = 0;
+    const many = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19].map(i => { const d = w.defender(30 + i % 5, 24, false); d.ticksToLive = 1400; return d; });
+    assert.equal(see(), false, 'more of them than it holds');
+    for (const d of many) d.hits = 0;
+    assert.equal(see(), true);
+    // An old look says nothing of now; a squad sent so and beaten: timed again.
+    g.Game.time += 300;
+    assert.equal(attack.drained(o), false);
+    assert.equal(see(), true);
+    o.earlyOff = g.Game.time + 1500;
+    assert.equal(see(), false);
+});
+test('raids: a squad sent into a drained room and beaten puts the raids back on his defenders\' expiry', () => {
+    const { w, o, q } = raidWorld();
+    const { g, attack } = w;
+    q.spare = 1; q.early = 1;
+    g.Game.time++; attack.run();
+    w.ours[0].suicide();
+    g.Game.time++; attack.run();
+    assert.equal(o.earlyOff, undefined, 'one lost');
+    w.ours[1].suicide();
+    g.Game.time++; attack.run();
+    assert.ok(o.earlyOff > g.Game.time);
+    assert.equal(o.lost || 0, 0, 'the order itself goes on');
+});
 test('raids: on the wall until his defenders would force it off, then on as a spare squad, not waiting next door; its losses don\'t count', () => {
     const { w, o, q } = raidWorld();
     const { g } = w;
@@ -3733,12 +3870,648 @@ test('damageCurve is effectiveDamage (but for rounding a half); towerMap follows
         const curve = staffing.damageCurve({ body });
         for (let raw = 0; raw < 9000; raw += 113) assert.ok(Math.abs(curve(raw) - staffing.effectiveDamage({ body }, raw)) <= 1, tough + ' ' + hits + ' ' + raw);
     }
-    const at = (towers, refill = 0) => siege.towerMap({ name: 'R', towers, refill })[siege.KEY(20, 20)];
+    const at = (towers, refill = 0, plan = true) => siege.towerMap({ name: 'R', towers, refill }, plan)[siege.KEY(20, 20)];
     const one = [{ x: 20, y: 20, energy: 1000 }];
     assert.equal(at(one), 600);
     assert.equal(at(one.concat({ x: 21, y: 20, energy: 1000 })), 1200);
     assert.equal(at([{ x: 20, y: 20, energy: 0 }]), 0, 'empty, nothing to refill it');
     assert.equal(at([{ x: 20, y: 20, energy: 0 }], 5000), 600);
+    assert.equal(at([{ x: 20, y: 20, energy: 0 }], 5000, false), 0, 'in the fight: only one about to be filled');
     assert.equal(at([{ x: 20, y: 20, energy: 500, power: 1.5 }]), 900);
     assert.equal(at(one), 600);
+});
+
+// ---------------------------------------------------------------- E23N51, 2026-12-27 (9738660-9738930)
+// Its wall at 9,42 can be struck from one tile only, 10,43, with the way there two tiles wide. The old squad's two
+// ATTACK members aged out; its healers stayed where they were, and the next squad stood behind them for 270 ticks.
+const MELEE = { tough: 15, ranged: 0, work: 0, move: 10, heal: 0, kind: 'dismantle', attack: 25, tolerance: 3414, damage: 6080, feasible: true,
+    back: { tough: 15, ranged: 1, move: 10, heal: 24 } };
+function handover({ old = [10, 43], next = [9, 46], body = MELEE } = {}) {
+    const w = world('E23N51', { fixture: 'E23N51-pacing', body, diagonal: true });
+    w.hostiles.length = 0;
+    // The two ramparts already broken by then.
+    for (const x of w.structures) if (x.pos.y === 43 && (x.pos.x === 10 || x.pos.x === 11)) x.hits = 0;
+    // Nothing of his left outside the walls.
+    const open = w.siege.outside(w.siege.viewOf(w.room));
+    for (const x of w.structures) if (!['rampart', 'constructedWall', 'controller'].includes(x.structureType) && w.siege.neighbours(w.siege.KEY(x.pos.x, x.pos.y)).concat(w.siege.KEY(x.pos.x, x.pos.y)).some(k => open[k])) x.hits = 0;
+    w.order();
+    const { g } = w, o = g.Memory.attackQuads.orders.E23N51;
+    o.body = body;
+    o.plan = { at: g.Game.time, size: 2, side: 5, staging: 'E23N50', goal: 'tower', ticks: 8, tolerance: 3414, entry: [8, 47], barriers: [[9, 42, 0]] };
+    w.attack.look = x => { x.intel.at = g.Game.time; };
+    w.ours.length = 0;
+    for (const n in g.Game.creeps) delete g.Game.creeps[n];
+    o.squads = [];
+    const squads = [['q1', old, 100], ['q2', next, 850]].map(([id, [x, y], ttl]) => {
+        o.squads.push({ id, created: 1, spawned: 4, done: 1, departed: 1, arrived: 1, size: 4, body });
+        return w.siege.OFFSETS.map(([dx, dy], i) => {
+            const c = w.member(i, x + dx, y + dy, body);
+            delete g.Game.creeps[c.name];
+            c.name = c.id = id + 'm' + i; c.memory.attackSquad = id; c.ticksToLive = ttl;
+            return (g.Game.creeps[c.name] = c);
+        });
+    });
+    g.Game.time++;
+    const wall = w.structures.find(x => x.pos.x === 9 && x.pos.y === 42 && x.structureType === 'rampart');
+    return { w, o, squads, wall, old: o.squads[0], next: o.squads[1] };
+}
+test('E23N51: with its attackers aged out, the old squad\'s healers clear the one way to the wall and the next squad is on it at once; nobody suicides', () => {
+    const { w, squads, wall } = handover();
+    for (let t = 0; t < 5; t++) w.tick();
+    ageOut(w, squads[0][0]);
+    ageOut(w, squads[0][1]);
+    for (const c of squads[0].slice(2)) c.ticksToLive = 250;
+    const before = wall.hits;
+    let first = null;
+    for (let t = 0; t < 60; t++) { w.tick(); if (first === null && squads[1].slice(0, 2).some(c => c.pos.x === 10 && c.pos.y === 43)) first = t; }
+    assert.ok(first !== null && first <= 12, 'an attacker beside the wall after ' + first);
+    assert.ok(before - wall.hits > 40 * 3000, 'struck: ' + (before - wall.hits));
+    assert.ok(squads[0].slice(2).every(c => c.hits > 0 && !c.suicided));
+    assert.equal(w.log.deaths, 0);
+});
+test('E23N51: with one attacker left it makes way once the next squad has stood idle behind it; whole, or short of a healer only, it keeps the wall', () => {
+    const run = gone => {
+        const { w, squads, wall, old } = handover();
+        for (let t = 0; t < 5; t++) w.tick();
+        for (const i of gone) ageOut(w, squads[0][i]);
+        for (const c of squads[0]) if (c.hits > 0) c.ticksToLive = 250;
+        const before = wall.hits;
+        for (let t = 0; t < 60; t++) w.tick();
+        assert.equal(w.log.deaths, 0);
+        const on = squads.map(l => l.some(c => c.hits > 0 && c.pos.x === 10 && c.pos.y === 43));
+        return { on, yields: !!old.yield, struck: before - wall.hits, whole: squads[0].every((c, i) => gone.includes(i) || c.hits > 0) };
+    };
+    for (const i of [0, 1]) {
+        const r = run([i]);
+        assert.deepEqual([r.on, r.yields, r.whole], [[false, true], true, true], 'attacker ' + i + ' gone');
+        assert.ok(r.struck > 40 * 3000, 'struck ' + r.struck);
+    }
+    for (const gone of [[], [3]]) {
+        const r = run(gone);
+        assert.deepEqual([r.on, r.yields], [[true, false], false], 'gone: ' + gone);
+        assert.ok(r.struck > 55 * 3000, 'struck ' + r.struck);
+    }
+});
+test('making way: shut in by the wall with no way off it, the last healers end there once nearly over, not with life left; no squad to make way for, they hold', () => {
+    for (const [ttl, ends] of [[150, true], [600, false]]) {
+        const { w, squads, wall } = handover({ next: [10, 45] });
+        // The ways out of there past the next squad walled.
+        for (const [x, y] of [[12, 44], [12, 45], [12, 46], [12, 47], [9, 45], [9, 46]]) w.structures.push({ id: 'shut' + y, structureType: 'constructedWall', pos: new w.Pos(x, y, 'E23N51'), hits: 5e8, hitsMax: 5e8 });
+        ageOut(w, squads[0][0]);
+        ageOut(w, squads[0][1]);
+        for (const c of squads[0].slice(2)) c.ticksToLive = ttl;
+        const before = wall.hits;
+        for (let t = 0; t < 40; t++) w.tick();
+        assert.equal(squads[0].slice(2).every(c => c.suicided), ends, ttl + ' ticks left');
+        if (ends) assert.ok(before - wall.hits > 15 * 3000, 'and the next squad is on the wall: ' + (before - wall.hits));
+    }
+    const { w, squads, old } = handover();
+    for (const c of squads[1]) { c.hits = 0; delete w.g.Game.creeps[c.name]; }
+    ageOut(w, squads[0][0]);
+    ageOut(w, squads[0][1]);
+    for (let t = 0; t < 20; t++) w.tick();
+    assert.ok(squads[0].slice(2).every(c => c.hits > 0) && !old.yield);
+});
+test('two ranged squads side by side: one short of a member goes on firing beside the other, which has room', () => {
+    const s = abreast('E28N33', 2), { w, o } = s;
+    for (let t = 0; t < 200; t++) w.tick();
+    ageOut(w, s.squads[0][0]);
+    const fired = w.log.shots + w.log.mass;
+    for (let t = 0; t < 40; t++) w.tick();
+    assert.ok(!o.squads[0].yield && !o.squads[1].yield);
+    assert.ok(w.log.shots + w.log.mass - fired > 6 * 40, 'fired ' + (w.log.shots + w.log.mass - fired));
+});
+test('E23N51: the attacker that can\'t reach the tower\'s rampart breaks the one beside it, not one two tiles off, however far gone that is', () => {
+    for (const body of [MELEE, Object.assign({}, MELEE, { attack: 0, work: 25 })]) {
+        const { w, squads, wall } = handover({ body });
+        const at = (x, y) => w.structures.find(s => s.structureType === 'rampart' && s.pos.x === x && s.pos.y === y);
+        for (const c of squads[1]) { c.hits = 0; delete w.g.Game.creeps[c.name]; }
+        for (const c of squads[0]) c.ticksToLive = 900;
+        at(11, 42).hits = 27e6;
+        w.structures.push({ id: 'ext', structureType: 'extension', pos: new w.Pos(11, 42, 'E23N51'), hits: 1000, hitsMax: 1000, owner: { username: 'Kalgen' }, my: false });
+        const before = [wall, at(10, 42), at(11, 42), at(12, 42), at(12, 43)].map(s => s.hits);
+        for (let t = 0; t < 20; t++) w.tick();
+        const lost = [wall, at(10, 42), at(11, 42), at(12, 42), at(12, 43)].map((s, i) => before[i] - s.hits);
+        assert.ok(lost[0] > 50000 && lost[1] > 50000, 'the tower\'s and the one beside it: ' + lost);
+        assert.deepEqual(lost.slice(2), [0, 0, 0]);
+    }
+});
+test('a member out of reach of the squad\'s wall: the plan\'s barriers first, then the nearest to that wall, ranged ones too; without a wall as before', () => {
+    const { w, o, squads } = handover();
+    const { g } = w, [a] = squads[0], at = (x, y) => w.structures.find(s => s.structureType === 'rampart' && s.pos.x === x && s.pos.y === y);
+    let hit = null;
+    for (const f of ['attack', 'rangedAttack', 'rangedMassAttack']) a[f] = t => { hit = t && t.pos.x + ',' + t.pos.y; return 0; };
+    const strike = (wall, x = 11, y = 43) => { hit = null; a.pos = new w.Pos(x, y, 'E23N51'); g.Game.time++; w.quad.fire([a], w.room, wall); return hit; };
+    at(12, 42).hits = 1e6;
+    assert.equal(strike(at(9, 42)), '10,42');
+    o.plan.barriers = [[9, 42, 0], [11, 42, 0]];
+    assert.equal(strike(at(9, 42)), '11,42', 'the plan\'s');
+    o.plan.barriers = [[9, 42, 0]];
+    assert.equal(strike(at(9, 42), 10, 43), '9,42', 'in reach: the wall itself');
+    assert.equal(strike(null, 11, 43), '12,42', 'no wall: the weakest over his structures');
+    a.body = a.body.map(p => (p.type === 'attack' ? { type: 'ranged_attack', hits: 100, boost: 'XKHO2' } : p));
+    assert.equal(strike(at(9, 42), 13, 45), '10,42', 'from range: the nearest to it in reach');
+});
+// E23N51, 2026-12-27 (9742516): his towers, storage and terminal empty, 20,000 energy left in his labs only. One boosted
+// defender from another room (39 RANGED_ATTACK, on his ramparts at 12,43) and an unhurt squad left the wall, for 300 ticks.
+function drainedRoom(defenders = 1) {
+    const s = handover(), { w } = s, E = w.g.RESOURCE_ENERGY;
+    for (const c of s.squads[1]) { c.hits = 0; delete w.g.Game.creeps[c.name]; }
+    for (const c of s.squads[0]) c.ticksToLive = 900;
+    for (const x of w.structures) if (x.store) x.store[E] = 0;
+    const lab = { id: 'lab', structureType: 'lab', pos: new w.Pos(11, 38, 'E23N51'), hits: 500, hitsMax: 500, owner: { username: 'Kalgen' }, my: false, store: { [E]: 20000 } };
+    w.structures.push(lab);
+    s.posts = [[12, 43], [12, 42]].slice(0, defenders).map(([x, y]) => {
+        if (!w.structures.some(r => r.structureType === 'rampart' && r.hits > 0 && r.pos.x === x && r.pos.y === y)) throw new Error('no rampart at ' + x + ',' + y);
+        const d = w.defender(x, y, true);
+        d.body = [].concat(Array(39).fill('ranged_attack'), Array(10).fill('move'), ['heal']).map(type => ({ type, hits: 100, boost: { ranged_attack: 'XKHO2', move: 'XZHO2', heal: 'XLHO2' }[type] }));
+        return d;
+    });
+    s.towers = w.structures.filter(x => x.structureType === 'tower' && x.hits > 0);
+    s.filler = (x, y, energy) => { const c = { name: 'f', id: 'f', owner: { username: 'Kalgen' }, pos: new w.Pos(x, y, 'E23N51'), hits: 600, hitsMax: 600, store: { [E]: energy }, body: ['carry', 'move'].map(type => ({ type, hits: 100 })) }; w.hostiles.push(c); return c; };
+    s.E = E;
+    w.g.Game.time++;
+    return s;
+}
+test('E23N51: with his towers empty and nothing at hand to fill them, a boosted defender doesn\'t drive the squad off the wall; two that outdo its healing do, and nobody dies', () => {
+    for (const [n, fire] of [[1, {}], [1, { noMass: true }], [1, { uncovered: true }], [2, { noMass: true }], [2, {}]]) {
+        const { w, wall } = drainedRoom(n);
+        const before = wall.hits;
+        for (let t = 0; t < 100; t++) w.tick(fire);
+        const name = n + ' defenders ' + JSON.stringify(fire);
+        assert.equal(w.log.deaths, 0, name);
+        // Two mass attacking the lot: some 2,340 a tick gets through, on 2,304 healing.
+        if (n === 2 && !fire.noMass) continue;
+        assert.ok(before - wall.hits >= 95 * 3000, name + ': struck ' + (before - wall.hits));
+        assert.ok(Math.min(...w.log.worst) > 0.6, name + ': worst ' + Math.min(...w.log.worst));
+    }
+});
+test('an empty tower counts in the fight only when about to be filled: energy at hand (not his labs\'), or a carrier within 3 of it', () => {
+    const { w, towers, filler, E } = drainedRoom(0);
+    const { g } = w, k = w.siege.KEY(10, 43);
+    const now = () => { g.Game.time++; return w.siege.towerMap(w.siege.viewOf(w.room))[k]; };
+    const one = t => w.siege.towerMap({ name: 'one', towers: [{ x: t.pos.x, y: t.pos.y }] })[k];
+    assert.equal(now(), 0, 'labs only');
+    w.structures.push({ id: 'xe', structureType: 'extension', pos: new w.Pos(12, 36, 'E23N51'), hits: 1000, hitsMax: 1000, owner: { username: 'Kalgen' }, my: false, store: { [E]: 5000 } });
+    assert.equal(now(), 0, 'nor what his extensions hold');
+    assert.ok(w.siege.towerMap(w.siege.viewOf(w.room), true)[k] > 0, 'planning still counts them');
+    const t = towers[0], f = filler(t.pos.x, t.pos.y, 50);
+    const near = () => towers.filter(o => Math.max(Math.abs(o.pos.x - f.pos.x), Math.abs(o.pos.y - f.pos.y)) <= 3).reduce((n, o) => n + one(o), 0);
+    assert.ok(Math.abs(now() - near()) < 1 && near() > 0, 'a filler carrying energy beside it');
+    f.store[E] = 0;
+    assert.equal(now(), 0, 'an empty one');
+    f.store[E] = 50; f.pos = new w.Pos(45, 25, 'E23N51');
+    assert.equal(now(), 0, 'one far off');
+    t.store[E] = 10;
+    assert.ok(Math.abs(now() - one(t)) < 1, 'one with a shot in it');
+    t.store[E] = 0;
+    w.structures.push({ id: 'st', structureType: 'storage', pos: new w.Pos(8, 37, 'E23N51'), hits: 10000, hitsMax: 10000, owner: { username: 'Kalgen' }, my: false, store: { [E]: 5000 } });
+    assert.ok(Math.abs(now() - towers.reduce((n, o) => n + one(o), 0)) < 1, 'energy in his storage: all of them');
+});
+test('E23N51: his towers filled again in the middle of it (from his storage, or a load at a time): the squad lives through it', () => {
+    for (const n of [1, 2]) for (const fire of [{}, { noMass: true }, { uncovered: true }]) for (const bulk of [true, false]) {
+        const { w, wall, towers, filler, E } = drainedRoom(n), name = n + ' defenders ' + JSON.stringify(fire) + (bulk ? ' bulk' : ' loads');
+        const storage = { id: 'st', structureType: 'storage', pos: new w.Pos(8, 37, 'E23N51'), hits: 10000, hitsMax: 10000, owner: { username: 'Kalgen' }, my: false, store: { [E]: 0 } };
+        w.structures.push(storage);
+        for (let t = 0; t < 20; t++) w.tick(fire);
+        const before = wall.hits;
+        // 50,000 into his storage and a tower full every second tick; or one filler, 200 for one tower every 20.
+        const f = bulk ? null : filler(towers[0].pos.x, towers[0].pos.y, 200);
+        if (bulk) storage.store[E] = 50000;
+        for (let t = 1; t <= 80; t++) {
+            w.tick(fire);
+            if (bulk && t % 2 === 0 && towers[t / 2 - 1]) towers[t / 2 - 1].store[E] = 1000;
+            if (!bulk && t % 20 === 2) { towers[(t - 2) / 20 % towers.length].store[E] = 200; f.store[E] = 0; }
+            if (!bulk && t % 20 === 12) f.store[E] = 200;
+            for (const x of towers) if (x.store[E] >= 10) x.store[E] -= 10;
+        }
+        assert.equal(w.log.deaths, 0, name);
+        if (n === 1) assert.ok(bulk ? before - wall.hits < 10 * 3000 : before - wall.hits > 75 * 3000, name + ': struck ' + (before - wall.hits));
+    }
+});
+test('E23N51: driven to a wall that is none of the plan\'s, the squad goes back to the plan\'s once that has held for a while and is less work', () => {
+    const run = (hits, ticks) => {
+        const { w, o, wall, towers, E } = drainedRoom(1);
+        const other = w.structures.find(s => s.structureType === 'rampart' && s.pos.x === 14 && s.pos.y === 38);
+        wall.hits = hits; other.hits = 51.3e6;
+        o.squads[0].on = { x: 14, y: 38, kind: 'barrier', first: '9,42' };
+        const seen = [];
+        for (let t = 0; t < ticks; t++) { w.tick(); seen.push(o.squads[0].wall); }
+        assert.equal(w.log.deaths, 0);
+        return { seen, struck: hits - wall.hits };
+    };
+    const r = run(17.8e6, 120);
+    assert.equal(r.seen[10], '14,38', 'not at once');
+    assert.equal(r.seen[119], '9,42');
+    assert.ok(r.seen.filter((x, i) => i && x !== r.seen[i - 1]).length === 1, 'over once: ' + r.seen.join(' '));
+    assert.ok(r.struck > 50 * 3000, 'struck ' + r.struck);
+    assert.ok(run(90e6, 60).seen.every(x => x === '14,38'), 'more work than the one it is on: it stays');
+});
+// E23N51, 2026-12-27 (9743911): the room as it was, two towers with 290 and 97, the rest empty, 1,012 energy in his extensions
+// and spawns, nobody armed in it. A ranged squad, come to take over from the last two healers of the one before, stood at
+// 9,47 with the wall two tiles out of its reach.
+test('E23N51: a ranged squad works on the wall from range at once, whatever his extensions and spawns hold, alone or behind the squad before it', () => {
+    const RANGED = { tough: 15, ranged: 16, move: 10, heal: 9, tolerance: 5228, feasible: true };
+    for (const old of [false, true]) for (const spare of [0, 1012]) {
+        const w = world('E23N51', { fixture: 'E23N51-2026-12-27', body: RANGED, diagonal: true }), { g } = w, E = g.RESOURCE_ENERGY;
+        w.hostiles.length = 0;
+        for (const x of w.structures) if (['container', 'terminalNode'].includes(x.structureType)) x.hits = 0;   // nobody's (here all would be his)
+        const energy = { '10,41': 290, '9,42': 97, '9,34': 8 };
+        let left = spare;
+        for (const x of w.structures) if (x.store) {
+            if (x.structureType === 'tower') x.store[E] = energy[x.pos.x + ',' + x.pos.y] || 0;
+            else if (x.structureType === 'extension' || x.structureType === 'spawn') { x.store[E] = Math.min(left, x.structureType === 'spawn' ? 67 : 200); left -= x.store[E]; }
+        }
+        g.Game.time++;
+        w.order();
+        const o = g.Memory.attackQuads.orders.E23N51;
+        o.plan = { at: g.Game.time, size: 2, side: 5, staging: 'E23N50', goal: 'tower', ticks: 8, tolerance: 3414, entry: [8, 47], barriers: [[9, 42, 0]] };
+        w.attack.look = x => { x.intel.at = g.Game.time; };
+        w.ours.length = 0;
+        for (const n in g.Game.creeps) delete g.Game.creeps[n];
+        o.squads = [];
+        const squad = (id, x, y, body, ttl) => {
+            o.squads.push({ id, created: 1, spawned: 4, done: 1, departed: 1, arrived: 1, size: 4, body });
+            return w.siege.OFFSETS.map(([dx, dy], i) => {
+                const c = w.member(i, x + dx, y + dy, body);
+                delete g.Game.creeps[c.name];
+                c.name = c.id = id + 'm' + i; c.memory.attackSquad = id; c.ticksToLive = ttl;
+                return (g.Game.creeps[c.name] = c);
+            });
+        };
+        const before = old && squad('q1', 10, 43, MELEE, 150), next = squad('q2', 9, 47, RANGED, 900);
+        g.Game.time++;
+        if (before) for (const c of before.slice(0, 2)) ageOut(w, c);
+        const hits = () => w.structures.reduce((n, x) => n + (x.structureType === 'rampart' ? x.hits : 0), 0), was = hits();
+        for (let t = 0; t < 60; t++) w.tick();
+        const name = (old ? 'behind the old one' : 'alone') + ', ' + spare + ' energy';
+        assert.equal(w.siege.viewOf(w.room).reserve, spare, name);
+        assert.equal(w.log.deaths, 0, name);
+        assert.ok(next.every(c => c.room === w.room && c.pos.y <= 46), name + ': at ' + next.map(c => c.pos.x + ',' + c.pos.y).join(' '));
+        assert.ok(was - hits() > 40 * 4 * 640, name + ': took ' + (was - hits()) + ' off');
+    }
+});
+// E23N51, 2026-12-27 (9749900): his miners at 9,9 and 13,6, north in the open, and a hauler, bringing 1,600 energy in every
+// 100 ticks; his towers full again. at: squads' anchors; guards: his boosted 39-RANGED ones posted on ramparts.
+function minersOut({ body, at = [[7, 46]], towers = 1000, guards = [], workers = [['miner', 9, 9], ['miner', 13, 6]], ttl = 1000 }) {
+    const w = world('E23N51', { fixture: 'E23N51-2026-12-27', body, diagonal: true }), { g } = w;
+    w.hostiles.length = 0;
+    for (const x of w.structures) {
+        if (['container', 'terminalNode'].includes(x.structureType)) x.hits = 0;   // nobody's (here all would be his)
+        if (x.structureType === 'tower') x.store[g.RESOURCE_ENERGY] = towers;
+    }
+    g.Game.time++;
+    w.order();
+    const o = g.Memory.attackQuads.orders.E23N51;
+    o.plan = { at: g.Game.time, size: 2, side: 5, staging: 'E23N50', goal: 'tower', ticks: 8, tolerance: 3414, entry: [7, 47], barriers: [[9, 42, 0]] };
+    w.attack.look = x => { x.intel.at = g.Game.time; };
+    w.ours.length = 0;
+    for (const n in g.Game.creeps) delete g.Game.creeps[n];
+    o.squads = [];
+    const squads = at.map(([x, y], n) => {
+        const id = 'q' + (n + 1);
+        o.squads.push({ id, created: 1, spawned: 4, done: 1, departed: 1, arrived: 1, size: 4, body });
+        return w.siege.OFFSETS.map(([dx, dy], i) => {
+            const c = w.member(i, x + dx, y + dy, body);
+            delete g.Game.creeps[c.name];
+            c.name = c.id = id + 'm' + i; c.memory.attackSquad = id; c.ticksToLive = ttl;
+            return (g.Game.creeps[c.name] = c);
+        });
+    });
+    const kinds = { miner: [['work', 10], ['carry', 1], ['move', 5]], hauler: [['carry', 32], ['move', 16]] };
+    const his = workers.map(([kind, x, y], i) => {
+        const parts = [].concat(...kinds[kind].map(([type, n]) => Array.from({ length: n }, () => ({ type, hits: 100 }))));
+        const c = { id: 'w' + i, name: 'w' + i, owner: { username: 'Kalgen' }, pos: new w.Pos(x, y, 'E23N51'), hits: parts.length * 100, hitsMax: parts.length * 100, body: parts, store: {} };
+        w.hostiles.push(c);
+        return c;
+    });
+    for (const [x, y] of guards) w.defender(x, y, true).body = [].concat(Array(39).fill('ranged_attack'), Array(10).fill('move')).map(type => ({ type, hits: 100, boost: type === 'move' ? 'XZHO2' : 'XKHO2' }));
+    g.Game.time++;
+    const wall = w.structures.find(x => x.pos.x === 9 && x.pos.y === 42 && x.structureType === 'rampart');
+    return { w, o, squads, his, wall };
+}
+const RAIDERS_RANGED = { tough: 16, ranged: 14, move: 10, heal: 10, tolerance: 5653, feasible: true };
+test('his miners in the open with nobody to guard them: the squad kills them first, his towers full or not, and then works on the wall', () => {
+    for (const body of [RAIDERS_RANGED, MELEE]) for (const [towers, fire] of [[1000, {}], [1000, { uncovered: true }], [0, {}]]) {
+        const { w, o, his, wall } = minersOut({ body, towers }), name = (body.attack ? 'melee' : 'ranged') + ', towers ' + towers + ' ' + JSON.stringify(fire);
+        for (let t = 0; t < 70; t++) w.tick(fire);
+        assert.ok(his.every(c => c.hits <= 0), name + ': both dead, not ' + his.map(c => c.hits));
+        assert.equal(w.log.deaths, 0, name);
+        assert.ok(!o.squads[0].hunt && o.squads[0].hunted, name);
+        const before = wall.hits;
+        for (let t = 0; t < 130; t++) w.tick(fire);
+        assert.equal(w.log.deaths, 0, name);
+        assert.ok(wall.hits < before, name + ': back at the wall');
+        assert.ok(!o.squads[0].push, name);
+    }
+});
+test('the hunt: not past defenders it does not hold against, nor for a hauler far off, nor with too little life left; one near is taken', () => {
+    const run = (opts, ticks = 60) => { const s = minersOut(Object.assign({ body: RAIDERS_RANGED }, opts)); for (let t = 0; t < ticks; t++) s.w.tick(); assert.equal(s.w.log.deaths, 0); return s; };
+    const held = run({ guards: [[10, 42], [14, 43]] });
+    assert.ok(held.his.every(c => c.hits > 0) && !held.o.squads[0].hunt, 'two boosted defenders by the way out');
+    const hauler = run({ workers: [['hauler', 13, 8]] });
+    assert.ok(hauler.his[0].hits > 0 && hauler.squads[0].every(c => c.pos.y > 40), 'a hauler alone at the far end');
+    assert.ok(run({ workers: [['hauler', 18, 41]] }, 25).his[0].hits <= 0, 'one a few steps off');
+    assert.ok(run({ ttl: 70 }).his.every(c => c.hits > 0), 'no life left for the way');
+});
+test('his next miners are left for 300 ticks once a squad is back at the wall; of two squads one hunts and one stays', () => {
+    const s = minersOut({ body: RAIDERS_RANGED, towers: 0 }), q = s.o.squads[0];
+    for (let t = 0; t < 70; t++) s.w.tick();
+    const ended = q.hunted;
+    assert.ok(ended);
+    for (const c of s.his) { c.hits = c.hitsMax; for (const p of c.body) p.hits = 100; }
+    while (s.w.g.Game.time < ended + 300) { s.w.tick(); if (s.w.g.Game.time < ended + 299) assert.equal(q.hunt, undefined); }
+    for (let t = 0; t < 70; t++) s.w.tick();
+    assert.ok(s.his.every(c => c.hits <= 0), 'and then killed again');
+    const two = minersOut({ body: RAIDERS_RANGED, towers: 0, at: [[10, 43], [7, 46]] });
+    let most = 0;
+    for (let t = 0; t < 80; t++) { two.w.tick(); most = Math.max(most, two.o.squads.filter(x => x.hunt && two.w.g.Game.time - x.hunt.t <= 2).length); }
+    assert.equal(most, 1);
+    assert.ok(two.his.every(c => c.hits <= 0));
+    assert.ok(two.squads.some(l => l.some(c => c.pos.y >= 43)), 'one by the wall');
+});
+test('pinned by the south border by two boosted defenders, his miners in the north: out, round by the west, in there and at them', () => {
+    const { w, o, his, squads: [squad] } = minersOut({ body: RAIDERS_RANGED, guards: [[12, 43], [13, 43]] }), q = o.squads[0], { g } = w;
+    q.staging = 'E23N50';
+    let t = 0;
+    while (!q.flank && t++ < 60) w.tick();
+    assert.ok(q.flank, 'round after ' + t);
+    assert.deepEqual([q.flank.side, q.flank.staging], [7, 'E22N51']);
+    assert.ok(q.flank.entry[0] === 1 && q.flank.entry[1] < 32, 'lands at ' + q.flank.entry);
+    assert.ok(squad.every(c => c.room.name === 'E23N50'));
+    // The walk round (the test engine's paths are one room's).
+    squad.forEach((c, i) => { c.room = w.next('E22N51'); c.pos = new w.Pos(40 + i % 2, q.flank.entry[1] + (i >> 1), 'E22N51'); });
+    for (t = 0; t < 110 && his.some(c => c.hits > 0); t++) w.tick();
+    assert.ok(his.every(c => c.hits <= 0), 'both dead, not ' + his.map(c => c.hits) + '; at ' + squad.map(c => c.room.name + ' ' + c.pos.x + ',' + c.pos.y).join(' '));
+    assert.equal(w.log.deaths, 0);
+    for (t = 0; t < 40; t++) w.tick();
+    assert.ok(!q.flank && w.log.deaths === 0 && squad.every(c => c.room.name === 'E23N51'), 'and on with the usual plan');
+});
+test('at work on a wall it does not go round, nor with nowhere to come in from', () => {
+    const { w, o, wall } = minersOut({ body: RAIDERS_RANGED, guards: [[12, 43], [13, 43]] });
+    o.squads[0].staging = 'E23N50';
+    w.g.Memory.badRooms = { E22N51: { o: 'Somebody', t: w.g.Game.time }, E24N51: { o: 'Somebody', t: w.g.Game.time } };
+    for (let t = 0; t < 50; t++) w.tick();
+    assert.ok(!o.squads[0].flank && !o.squads[0].pendingFlank);
+    const s = minersOut({ body: RAIDERS_RANGED, towers: 0, at: [[10, 43]] });
+    s.o.squads[0].hunted = s.w.g.Game.time;
+    for (let t = 0; t < 50; t++) s.w.tick();
+    assert.ok(!s.o.squads[0].pendingFlank && !s.o.squads[0].flank && s.wall.hits < 15.4e6);
+});
+
+// ---------------------------------------------------------------- two fronts (system.attackQuads.startPincer, 2026-12-28)
+// tests/fixtures/siege-E23N51-paces.json: E23N51 at 9784550. Storage and terminal empty, 230 and 243 in two of six towers, 2,410 in
+// his miners' containers out in the open. Two squads had paced by the south border for 800 ticks.
+const PACERS = { tough: 24, ranged: 0, work: 0, move: 10, heal: 0, kind: 'dismantle', attack: 16, tolerance: 4141, damage: 3920, feasible: true, back: { tough: 24, ranged: 1, move: 10, heal: 15 } };
+// Two squads just in over the south border; `n` boosted defenders (39 RANGED_ATTACK), each keeping to the rampart nearest the nearest
+// of ours, a step a tick. fronts: 2 for two of them.
+function twoSquads(n, fronts) {
+    const w = world('E23N51', { fixture: 'E23N51-paces', body: PACERS, diagonal: true, partial: true }), { g, attack } = w;
+    w.hostiles.length = 0;
+    for (const s of w.structures) if (s.structureType === 'container' || s.structureType === 'road') delete s.owner;
+    const his = Array.from({ length: n }, (_, i) => { const d = w.defender(10 + i, 43, true); d.ticksToLive = 1400;
+        d.body = [['ranged_attack', 39, 'XKHO2'], ['move', 10, 'XZHO2'], ['heal', 1, 'XLHO2']].flatMap(([type, k, boost]) => Array(k).fill(0).map(() => ({ type, boost, hits: 100 }))); return d; });
+    w.order();
+    const o = g.Memory.attackQuads.orders.E23N51;
+    Object.assign(o, { body: PACERS, raid: { since: 1 }, guards: {} });
+    o.intel.owner = 'Kalgen';
+    g.Memory.badRooms = { E22N51: { o: 'Kalgen', t: 1e9 } };
+    w.ours.length = 0;
+    for (const c in g.Game.creeps) delete g.Game.creeps[c];
+    o.squads = [];
+    const squads = [[7, 46], [11, 46]].map(([x, y], k) => {
+        const id = 'q' + (k + 1);
+        o.squads.push({ id, created: 1, spawned: 4, done: 1, departed: 1, arrived: 1, size: 4, body: PACERS, spare: 1, staging: 'E23N50' });
+        return w.siege.OFFSETS.map(([dx, dy], i) => { const c = w.member(i, x + dx, y + dy, PACERS); delete g.Game.creeps[c.name]; c.name = c.id = id + 'm' + i; c.memory.attackSquad = id; c.ticksToLive = 1400; return (g.Game.creeps[c.name] = c); });
+    });
+    g.Game.time += 1000;
+    const v = w.siege.viewOf(w.room), posts = [...v.ramparted.keys()].map(k => w.siege.XY(k));
+    attack.makePlan(o, v);
+    if (fronts === 2) { o.progress = { since: 1 }; g.Memory.guardBoosts = { rooms: {} }; w.h.load('system.guardBoosts').stock = () => 1e6; assert.equal(attack.startPincer(o, v), true); attack.makePlan(o, v); }
+    const walls = () => w.structures.filter(s => s.structureType === 'rampart').reduce((a, s) => a + Math.max(0, s.hits), 0), before = walls();
+    const far = (a, x, y) => Math.max(Math.abs(a[0] - x), Math.abs(a[1] - y));
+    const step = () => {
+        const live = w.ours.filter(c => c.hits > 0 && c.pos.roomName === 'E23N51'), taken = new Set();
+        if (live.length) for (const d of his) {
+            const near = live.slice().sort((a, b) => d.pos.getRangeTo(a) - d.pos.getRangeTo(b))[0].pos;
+            const goal = posts.filter(p => !taken.has(p.join())).sort((a, b) => far(a, near.x, near.y) - far(b, near.x, near.y) || Math.hypot(a[0] - d.pos.x, a[1] - d.pos.y) - Math.hypot(b[0] - d.pos.x, b[1] - d.pos.y))[0];
+            taken.add(goal.join());
+            d.pos = new w.Pos(d.pos.x + Math.sign(goal[0] - d.pos.x), d.pos.y + Math.sign(goal[1] - d.pos.y), 'E23N51');
+        }
+        attack.look(o);
+        w.tick({ uncovered: true, real: true });
+    };
+    return { w, o, squads, his, step, off: () => before - walls() };
+}
+test('E23N51: what his miners\' containers hold in the open doesn\'t fill his towers; the squads work on his walls with a defender there instead of pacing by the border', () => {
+    const s = twoSquads(1);
+    for (let t = 0; t < 120; t++) s.step();
+    assert.ok(s.off() > 500000, 'off his walls: ' + s.off());
+    assert.equal(s.w.log.deaths, 0);
+    // The same energy inside his walls does.
+    const v = s.w.siege.viewOf(s.w.room), at = (type, x, y) => s.w.structures.find(z => z.structureType === type && z.pos.x === x && z.pos.y === y);
+    const empty = () => s.w.siege.towerMap(s.w.siege.viewOf(s.w.room))[s.w.siege.KEY(10, 45)];
+    for (const z of s.w.structures) if (z.structureType === 'tower') z.store[s.w.g.RESOURCE_ENERGY] = 0;
+    s.w.g.Game.time++;
+    assert.equal(empty(), 0);
+    at('storage', v.structures.find(z => z.type === 'storage').x, v.structures.find(z => z.type === 'storage').y).store[s.w.g.RESOURCE_ENERGY] = 2410;
+    s.w.g.Game.time++;
+    assert.ok(empty() > 1500, 'six towers about to be filled');
+});
+test('E23N51 on two fronts: far apart, each squad on its own side; against three defenders that shut both out of the south, one of them gets to work on the other side', () => {
+    const one = twoSquads(3, 1), two = twoSquads(3, 2);
+    const [a, b] = two.o.pincer.at;
+    assert.ok(Math.max(Math.abs(a[0] - b[0]), Math.abs(a[1] - b[1])) >= two.w.siege.FRONT_APART, a + ' and ' + b);
+    assert.equal(two.o.squads.map(q => q.front).join(), '0,1');
+    const side = p => two.w.siege.frontOf(two.o.pincer.at, p[0], p[1]);
+    assert.equal(side(two.o.plan.barriers[0]), 0);
+    assert.equal(side(two.o.plan.second.barriers[0]), 1);
+    for (let t = 0; t < 250; t++) { one.step(); two.step(); }
+    assert.equal(one.off(), 0, 'one front: shut out');
+    assert.ok(two.off() > 500000, 'two: ' + two.off());
+    assert.equal(two.w.log.deaths, 0);
+    const c = two.squads[1][0].pos;
+    assert.equal(side([c.x, c.y]), 1, 'the second squad is at ' + c.x + ',' + c.y);
+});
+test('two fronts start once his walls have held for a whole window with squads in, spare ones too, and the shard has the boosts for two', () => {
+    const { w, o } = twoSquads(0), { g, attack } = w;
+    const T = g.Game.time, samples = (net, any) => Array.from({ length: 31 }, (_, i) => [T - 3000 + i * 100, 4e9 - i * 100 * net, 0, any ? i * 100 : 0, 0]);
+    const at = (net, any = true) => { o.progress = { since: 1, at: T, left: 23e6, samples: samples(net, any) }; return attack.stuck(o); };
+    assert.equal(at(0), true);
+    assert.equal(at(500), true, '46,000 ticks to go at that rate');
+    assert.equal(at(3000), false, 'breaking');
+    assert.equal(at(0, false), false, 'nobody was in');
+    at(0);
+    const boosts = w.h.load('system.guardBoosts'), need = Object.values(boosts.requirements(w.siege.parts(PACERS)));
+    // Both squads there with life enough left are paid for; otherwise those to come must be.
+    boosts.stock = () => 100;
+    for (const c of w.ours) c.ticksToLive = 50;
+    assert.equal(attack.startPincer(o, w.siege.viewOf(w.room)), false);
+    assert.equal(o.pincer, undefined);
+    assert.equal(attack.stuck(o), false, 'not asked again for a while');
+    for (const c of w.ours) c.ticksToLive = 1400;
+    boosts.stock = () => 1e6;
+    g.Game.time += 1000; o.progress.at = g.Game.time;
+    assert.equal(attack.stuck(o), true);
+    assert.equal(attack.startPincer(o, w.siege.viewOf(w.room)), true);
+    assert.equal(attack.abreast(o), 2);
+    // A squad for the front that has none (outliving the next one's coming), one at a time.
+    attack.makePlan(o, w.siege.viewOf(w.room));
+    assert.equal(attack.openFront(o), null);
+    for (const c of w.ours.slice(0, 4)) c.ticksToLive = 50;
+    assert.equal(attack.openFront(o), 0);
+    for (const c of w.ours) c.ticksToLive = c.memory.attackSquad === 'q2' ? 50 : 1400;
+    assert.equal(attack.openFront(o), 1);
+    assert.equal(attack.due(o), true, 'whatever his defenders have left to live');
+    o.squads.push({ id: 'q3', created: g.Game.time, spawned: 0, front: 1 });
+    assert.equal(attack.openFront(o), null);
+});
+test('two fronts that don\'t pay end the order: walls holding after a fair trial, and less than half as much spent by him; it is not attacked again by itself for long', () => {
+    const { w, o } = twoSquads(0, 2), { g, attack } = w, p = o.pincer;
+    // What we spawn for the order, boosts and all.
+    g.BODYPART_COST = { tough: 10, move: 50, attack: 80, ranged_attack: 150, heal: 250, work: 100 };
+    const quad = w.siege.parts(PACERS);
+    attack.spawned({ order: o, body: quad, memory: {}, squad: o.squads[0] });
+    const cost = quad.reduce((n, t) => n + g.BODYPART_COST[t], 0) + 50 * 20 + 50 * 30 * 35;
+    assert.equal(p.ours, cost);
+    const T = p.since, sampled = net => { o.progress = { since: 1, at: T + 2000, left: 23e6, samples: Array.from({ length: 21 }, (_, i) => [T + i * 100, 4e9 - i * 100 * net, 0, i * 100, 0]) }; };
+    g.Game.time = T + 2000;
+    sampled(0);
+    p.in = attack.FAIR_TRIAL - 1; p.his = 0;
+    assert.equal(attack.tooDear(o), null, 'not a fair trial yet');
+    p.in = attack.FAIR_TRIAL;
+    assert.match(attack.tooDear(o), /two fronts don't pay/);
+    p.his = cost * 0.51;
+    assert.equal(attack.tooDear(o), null, 'it costs him too');
+    p.his = 0;
+    sampled(3000);
+    assert.equal(attack.tooDear(o), null, 'his walls are breaking');
+    sampled(0);
+    attack.run();
+    assert.equal(attack.order('E23N51'), undefined);
+    assert.match(attack.state().done[0].result, /two fronts/);
+    assert.equal(attack.state().done[0].held, 1);
+});
+test('with no way to its spot that holds, a squad doesn\'t step to and fro on the search\'s way to somewhere near it: out, and round by a side it can get there from', () => {
+    const { w, o, squads, his } = twoSquads(3);
+    for (const c of squads[1]) { c.hits = 0; delete w.g.Game.creeps[c.name]; }
+    o.squads.length = 1;
+    // Its spot on the east side, the way there in reach of all three.
+    squads[0].forEach((c, i) => { c.pos = new w.Pos(8 + (i % 2), 47 + (i > 1 ? 1 : 0), 'E23N51'); });
+    his.forEach((d, i) => { d.pos = new w.Pos(10 + i, 43, 'E23N51'); });
+    w.attack.look = x => { x.intel.at = w.g.Game.time; };
+    let moves = 0, was = squads[0][0].pos, out = null;
+    for (let t = 0; t < 45 && out === null; t++) {
+        w.tick({ uncovered: true, real: true });
+        const c = squads[0][0];
+        if (c.room.name !== 'E23N51') out = t; else if (o.squads[0].phase === 'siege' && (c.pos.x !== was.x || c.pos.y !== was.y)) moves++;
+        was = c.pos;
+    }
+    assert.ok(moves <= 2, moves + ' steps to and fro');
+    assert.ok(out !== null && out >= 15 && out <= 25, 'out after ' + out);
+    const q = o.squads[0], by = q.flank || q.pendingFlank;
+    assert.equal(by && by.staging, 'E24N51', 'by the east, not the same corner again');
+    // In over that border: at his east wall, with all three still in the south.
+    delete q.flank; delete q.pendingFlank; delete q.out; delete q.cross;
+    squads[0].forEach((c, i) => { c.room = w.room; c.pos = new w.Pos(by.entry[0] + (i % 2), by.entry[1] + (i > 1 ? 1 : 0), 'E23N51'); });
+    const walls = () => w.structures.filter(s => s.structureType === 'rampart').reduce((a, s) => a + Math.max(0, s.hits), 0), before = walls();
+    for (let t = 0; t < 90; t++) w.tick({ uncovered: true, real: true });
+    assert.ok(before - walls() > 100000, 'off his walls: ' + (before - walls()));
+    assert.equal(w.log.deaths, 0);
+});
+
+// ---------------------------------------------------------------- a line over the border (creep.attackQuad.lineTick, 2026-12-30)
+// tests/fixtures/siege-E14N47.json: Totalschaden's E14N47, walls three rows deep on the second row in from the south border, 300M
+// each, one free row before them. The border hop had two of a ranged squad's four firing every other tick, and nobody of a melee one.
+const BOWS = { tough: 15, ranged: 17, move: 10, heal: 8, tolerance: 5036, feasible: true };
+const AXES = { tough: 19, ranged: 0, work: 0, move: 10, heal: 0, kind: 'dismantle', attack: 21, tolerance: 3737, damage: 5120, feasible: true, back: { tough: 19, ranged: 1, move: 10, heal: 20 } };
+function atBorder({ body = BOWS, his = [], squads = 1, towers = 800, hits = 0 } = {}) {
+    const w = world('E14N47', { fixture: 'E14N47', body, partial: true }), { g } = w, isWall = s => s.structureType === 'rampart' || s.structureType === 'constructedWall';
+    w.hostiles.length = 0;
+    for (const s of w.structures) { if (s.structureType === 'container' || s.structureType === 'road') delete s.owner; if (hits && isWall(s)) s.hits = s.hitsMax = hits; }
+    for (const [x, y] of his) { const d = w.defender(x, y, true); d.body = [['ranged_attack', 44, 'XKHO2'], ['move', 6, 'XZHO2']].flatMap(([type, n, boost]) => Array(n).fill(0).map(() => ({ type, boost, hits: 100 }))); d.ticksToLive = 1400; }
+    w.order();
+    const o = g.Memory.attackQuads.orders.E14N47, plan = w.attack.makePlan;
+    o.body = body;
+    o.plan = { at: g.Game.time, size: 2, side: 5, staging: 'E14N46', goal: 'tower', ticks: 8, tolerance: 5036, entry: [20, 47], barriers: [[20, 47, 0], [21, 47, 0]] };
+    w.attack.look = x => {
+        x.intel.at = g.Game.time;
+        const v = w.siege.viewOf(w.room), b = x.plan.barriers && x.plan.barriers[0];
+        if (x.replan || (b && !v.barriers.has(w.siege.KEY(b[0], b[1])))) plan(x, v);
+    };
+    const stage = w.next('E14N46');
+    w.ours.length = 0;
+    for (const n in g.Game.creeps) delete g.Game.creeps[n];
+    o.squads = [];
+    const list = Array.from({ length: squads }, (_, k) => {
+        const id = 'q' + (k + 1);
+        o.squads.push({ id, created: 1, spawned: 4, done: 1, departed: 1, arrived: 1, size: 4, body, staging: 'E14N46' });
+        return w.siege.OFFSETS.map(([dx, dy], i) => { const c = w.member(i, 0, 0, body); delete g.Game.creeps[c.name]; c.name = c.id = id + 'm' + i; c.memory.attackSquad = id; c.ticksToLive = 1400; c.room = stage; c.pos = new w.Pos(21 + k * 5 + dx, 8 + dy, stage.name); return (g.Game.creeps[c.name] = c); });
+    });
+    g.Game.time++;
+    const walls = () => w.structures.filter(isWall).reduce((n, s) => n + Math.max(0, s.hits), 0), before = walls();
+    const step = () => { w.attack.look(o); w.tick({ uncovered: true, real: true }); for (const s of w.structures) if (s.structureType === 'tower') s.store[g.RESOURCE_ENERGY] = towers; };
+    if (!towers) for (const s of w.structures) if (s.structureType === 'tower') s.store[g.RESOURCE_ENERGY] = 0;
+    return { w, o, list, step, off: () => before - walls() };
+}
+test('walls up against the border: seen where no 2x2 has room along it, and only there', () => {
+    const { w } = atBorder(), { siege } = w, v = siege.viewOf(w.room);
+    assert.equal(siege.cramped(v, 5), true);
+    const x = world('E17N43'), xv = x.siege.viewOf(x.room);
+    for (const side of [1, 7]) if (xv.exits[side]) assert.equal(x.siege.cramped(xv, side), false, 'E17N43 ' + side);
+});
+test('E14N47: the whole squad in a line up to the wall while only his towers fire, ranged or melee; nobody dies', () => {
+    for (const [body, least] of [[BOWS, 7000], [AXES, 4500]]) {
+        const s = atBorder({ body });
+        for (let t = 0; t < 200; t++) s.step();
+        assert.ok(s.off() / 200 > least, s.off() / 200 + ' a tick');
+        assert.equal(s.w.log.deaths, 0);
+        assert.ok(s.list[0].every(c => c.room.name === 'E14N47' && c.pos.y === 48), 'all four beside the wall');
+    }
+});
+test('E14N47 with two boosted defenders there: in together, one volley, out together, healed, and in again', () => {
+    const s = atBorder({ his: [[20, 46], [23, 46]] });
+    let ins = 0, split = 0;
+    for (let t = 0; t < 200; t++) {
+        s.step();
+        const n = s.list[0].filter(c => c.room.name === 'E14N47').length;
+        if (n === 4) ins++; else if (n) split++;
+        assert.ok(s.list[0].every(c => c.room.name !== 'E14N47' || c.pos.y === 49), 'no further than the exit tiles');
+    }
+    assert.ok(ins >= 30 && !split, ins + ' ticks in, ' + split + ' split over the border');
+    assert.ok(s.off() > 100000, 'off his walls: ' + s.off());
+    assert.equal(s.w.log.deaths, 0);
+});
+test('two squads take lanes of their own', () => {
+    const s = atBorder({ squads: 2 });
+    for (let t = 0; t < 60; t++) s.step();
+    const lanes = s.o.squads.map(q => Object.values(q.line.lanes));
+    assert.equal(new Set([].concat(...lanes)).size, 8, JSON.stringify(lanes));
+    assert.ok(s.off() / 60 > 9000, s.off() / 60 + ' a tick');
+});
+test('once the line has made room it goes out and in again as the 2x2, and works on inward', () => {
+    for (const body of [BOWS, AXES]) {
+        const s = atBorder({ body, hits: 6e5 });
+        let siegeAt = null;
+        for (let t = 0; t < 1300 && !(siegeAt !== null && t > siegeAt + 60); t++) { s.step(); if (siegeAt === null && s.o.squads[0].phase === 'siege') siegeAt = t; }
+        assert.ok(siegeAt !== null, 'the usual siege again');
+        assert.equal(s.o.squads[0].line, undefined);
+        const y = s.list[0].map(c => c.pos.y);
+        assert.ok(s.list[0].every(c => c.room.name === 'E14N47') && Math.min(...y) <= 47, 'further in: ' + y);
+        assert.equal(s.w.log.deaths, 0);
+    }
+});
+test('planning for a line: walls it gets through in LINE_WORTH ticks are planned on; 300M ones in reach of what no body holds are not', () => {
+    const plan = hits => { const { w } = atBorder({ hits }), v = w.siege.viewOf(w.room); v.defense = { cap: 3, plain: 440, boosted: 1760, boostShare: 1 }; delete v._plan; return w.siege.prepare(v, { passable: (n, side) => side === 5 }); };
+    const thin = plan(5e6), thick = plan(300e6);
+    assert.equal(thin.body.feasible, true);
+    assert.equal(thin.plan.barriers[0].mode, 'hop');
+    assert.equal(thick.body.feasible, false);
+});
+test('in a line every one of them fires each time in, the ends too: no heal at range for one hardly hurt', () => {
+    const s = atBorder({ his: [[20, 46], [23, 46]] });
+    let ins = 0;
+    const shots = () => s.w.log.shots + s.w.log.mass, before = shots();
+    for (let t = 0; t < 120; t++) { const n = s.list[0].filter(c => c.room.name === 'E14N47').length; if (n === 4) ins++; s.step(); }
+    assert.ok(ins > 15 && shots() - before >= 3.7 * ins, (shots() - before) + ' shots in ' + ins + ' ticks');
 });

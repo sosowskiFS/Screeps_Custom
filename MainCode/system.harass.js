@@ -278,6 +278,12 @@ const ORDERS = {
 // harassers still out go home and are recycled (creep.harasser). shardSeason (2026-12-09): E15S21 was
 // wiped by Shylo132 and given up; E18S22 is left alone.
 const STOPPED = ['shardSeason'];
+// Shards that send no new harassers, contest reservers or decoy guards for now; those out live out their lives.
+// Memory.settings.harassers = true there resumes them without a deploy. shardX (2026-12-30): over its CPU for new rooms.
+const PAUSED = ['shardX'];
+function paused() {
+    return PAUSED.includes(Game.shard && Game.shard.name) && !(Memory.settings && Memory.settings.harassers === true);
+}
 function stopped() {
     return STOPPED.includes(Game.shard && Game.shard.name);
 }
@@ -293,7 +299,7 @@ function ordered(room) {
 // Spawning hook (system.spawning): { kind, body, room, name, memory } for this home, or null.
 function spawnOrder(homeName) {
     if (Game.time % 100 === 0) expire();
-    if (stopped()) return null;
+    if (stopped() || paused()) return null;
     const governor = require('runtime.cpuGovernor');
     if (!governor.allows('harasser')) return null;
     const home = Game.rooms[homeName];
@@ -369,4 +375,4 @@ function spawned(room, kind) {
 }
 
 module.exports = { observeDecoy, decoyHome, decoyGuards, DECOY_RANGE, spawned, observe, contest, white, spawnOrder, body, reserverBody, reserverOrder, minerHome, expire,
-    STRONG, ORDERS, orderedRooms, stopped, STOPPED, harassGap, LOST_TTL, HARASS_GAP, MAX_GAP_FACTOR, CONTEST_TTL, RESERVER_GAP };
+    STRONG, ORDERS, orderedRooms, stopped, STOPPED, paused, harassGap, LOST_TTL, HARASS_GAP, MAX_GAP_FACTOR, CONTEST_TTL, RESERVER_GAP };

@@ -8,14 +8,11 @@
 //                    shardX('cancel') stop everything;  shardX() status (on any shard)
 //                    shardX('reset')  forget the attempt (works while switched off)
 //                    shardX('focus', ['W1N9'])  all in: only these targets stay; the others become
-//                                     bait centres (system.bait) supplied by their old sponsors
-// Promotions (promoteBait): while no target is under attack, a held 2-source bait room whose base
-// fits becomes a full target (claimed already: helpers, then guards, from the home that runs it),
-// one per home at a time and only from a home not still building up another target (helpers go
-// until a target's RCL5 structures stand). Never within 2 rooms of another target.
+//                                     centres: no longer supplied from here, they run on as normal rooms
+// New rooms on shardX come from its own auto-expansion (system.expansion), not from promoted decoys (until 2026-12-30).
 // Focus shifts (shiftFocus): when the one target's controller is attacked (upgrade block) or lost,
 // the held bait room furthest along (level, then progress) becomes the target, built fortified by
-// the home that runs it; the old target becomes a bait centre. It shifts again on every attack:
+// the home that runs it; the old target is no longer supplied from here. It shifts again on every attack:
 // rooms keep being tested, and the attacker can't tell which one is the real one.
 //
 // Scouting
@@ -53,9 +50,10 @@
 // That one helper is a camp helper (memory.camp): the decoy's cheap body (system.bait.body), and it
 // doesn't wait outside: it goes in round the enemy's reach and kites them as a decoy does
 // (creep.helper), wasting their time until it finds a way in.
-// Bait rooms (system.bait, creep.xBait): decoys claimed around the targets while claiming or done.
+// Bait rooms (system.bait, creep.xBait): decoys claimed right beside our real rooms while claiming or done, by the
+// room next door when it can (shardX orders those itself, runX), else through the portal.
 // Pests (system.nuisance, creep.xNuisance): a CARRY+MOVE creep in each room Harabi reserves (nz).
-// Boosts (system.xBoost, creep.xBoostHauler): XGH2O below RCL8 and XKHO2, to GOAL each, carried from the
+// Boosts (system.xBoost, creep.xBoostHauler): XGH2O below RCL8 and the quads' boosts at any level, to GOAL each, carried from the
 // sponsor to each quiet target with a lab built, one hauler at a time (progress bn: short of, bh: haulers).
 const expansion = require('system.expansion');
 const badRooms = require('system.badRooms');
@@ -151,7 +149,7 @@ function mode() {
     return c ? c.mode : undefined;
 }
 
-// shardX('focus'): the rooms dropped from the targets, now bait centres ([{r,h,e,t}]).
+// shardX('focus'): the rooms dropped from the targets, now centres ([{r,h,e,t}]).
 function baitCenters() {
     if (Game.shard.name === COORD_SHARD) return state().baitCenters || [];
     const c = coord();
@@ -227,7 +225,7 @@ function portalStep(creep) {
         recall(creep);   // switched off: home, unboost, recycle
         return true;
     }
-    // Bound for a room that is no longer a target (shardX('focus') made it a bait centre): home.
+    // Bound for a room that is no longer a target (shardX('focus') dropped it): home.
     const m = mode();
     if (creep.memory.xTarget && (m === 'claim' || m === 'done') && !targets().some(t => t.r === creep.memory.destination)) {
         recall(creep);
@@ -405,6 +403,11 @@ function noteBlock(roomName, info) {
     else delete s.block[roomName];
 }
 
+// Rooms owned on each home shard, as they report it (undefined: unknown).
+function homeCounts() {
+    return HOME_SHARDS.map(sh => (readISM(sh) || {}).rc);
+}
+
 function myRooms() {
     return Object.keys(Game.rooms).filter(n => Game.rooms[n].controller && Game.rooms[n].controller.my);
 }
@@ -412,7 +415,7 @@ function myRooms() {
 // Candidates on shardX: auto-expansion rules, base planner, controller within CLAIM_TICKS.
 function candidates(checks = PLAN_CHECKS) {
     const s = xState();
-    const ctx = { mine: myRooms(), me: undefined, bad: {} };
+    const ctx = { mine: expansion.settledRooms(), me: undefined, bad: {} };
     const out = [];
     for (const name in s.tag) {
         const tag = s.tag[name];
@@ -451,6 +454,7 @@ function refreshSeen() {
 
 function runX() {
     adopt();
+    require('system.bait').leave();
     if (Game.time % 100 !== 0) return;
     refreshSeen();
     const progress = {};
@@ -458,7 +462,7 @@ function runX() {
     for (const t of (readISM(COORD_SHARD) || {}).targets || []) {
         const room = Game.rooms[t.r];
         // A bait room made the target (a focus shift): no longer a decoy, built fortified.
-        // A promoted one (promoteBait, t.up) is built as a normal room: nothing is attacking it.
+        // A promoted one (t.up) is built as a normal room: nothing is attacking it.
         if (bait.isBait(t.r)) {
             delete bait.state().rooms[t.r];
             if (!t.up) (xState().fortify || (xState().fortify = {}))[t.r] = Game.time;
@@ -528,13 +532,10 @@ function runX() {
     const scouts = Object.keys(Game.creeps).filter(n => Game.creeps[n].memory.priority === 'xScout').length;
     const coordEntry = readISM(COORD_SHARD) || {};
     const list = coordEntry.mode === 'claim' || coordEntry.mode === 'done' ? coordEntry.targets || [] : [];
-    const centers = list.length ? coordEntry.baitCenters || [] : [];
-    for (const c of centers) {
-        const r = Game.rooms[c.r];
-        if (r && r.controller && r.controller.my && !bait.isBait(c.r)) bait.claimed(c.r, c.r);
-    }
-    const bt = bait.report(list, centers);
-    const bf = bait.freeSlots(HOME_SHARDS.map(sh => (readISM(sh) || {}).rc), list, progress);
+    bait.release(list);
+    const bt = bait.report(list);
+    const bf = bait.freeSlots(homeCounts(), list, progress);
+    scheduleLocalBait(bt, bf);
     const nz = require('system.nuisance').report();
     writeISM({ t: Date.now(), cands: candidates(), progress, seen: Object.keys(xState().seen).length, sc: scouts, bt, bf, nz });
 }
@@ -733,6 +734,23 @@ function scheduleBoostHaul(list, progress) {
     }
 }
 
+// shardX: decoy creeps ordered from the real rooms beside them (system.bait localSponsor), one per room at a time.
+// Orders no longer asked for go: the decoy given up or staffed meanwhile, or its sponsor no longer able.
+function scheduleLocalBait(bt, bf) {
+    const s = state();
+    if (!s.last) s.last = {};
+    if (!s.queue) s.queue = {};
+    for (const home of Object.keys(s.queue)) {
+        const o = s.queue[home];
+        if (o.kind === 'xBait' && !bt.some(b => b.r === o.memory.destination && b.h === X_SHARD + ':' + home && !b.n)) delete s.queue[home];
+    }
+    const queued = Object.values(s.queue).filter(o => o.kind === 'xBait').map(o => ({ r: o.memory.destination, claim: o.memory.claim }));
+    // Every creep of ours for a room is counted in the report (b.n): none in flight to add.
+    for (const o of require('system.bait').due(bt, bf, X_SHARD, homes(), [], queued, s.last, Object.keys(s.queue))) {
+        queue(o.home, { kind: 'xBait', memory: o.memory });
+    }
+}
+
 // Bait rooms (system.bait): a creep for each that has none, after the targets' own orders.
 function scheduleBait(x) {
     const s = state();
@@ -747,7 +765,7 @@ function scheduleBait(x) {
 
 // Coordinator: the one target attacked at its controller (upgrade block) or lost: the held 2-source
 // bait room furthest along (level, then progress) that is not blocked itself becomes the target, sponsored
-// by the home that runs it; the old target becomes a bait centre. Its quads move along (followed
+// by the home that runs it; the old target becomes a centre. Its quads move along (followed
 // over the portal by their manifests) when the new sponsor is on this shard. Returns the shift.
 function shiftFocus(x) {
     const s = state();
@@ -756,7 +774,7 @@ function shiftFocus(x) {
     const t = list[0], p = (x.progress || {})[t.r];
     if (!p || !(p.ub > 0 || p.lost)) return null;
     // Only 2-source rooms: a 1-source room can't carry a fortified build-up (bait rooms include them).
-    const cands = (x.bt || []).filter(b => b.cl && b.ns >= 2 && !(b.ub > 0) && b.r !== t.r)
+    const cands = (x.bt || []).filter(b => b.cl && b.ns >= 2 && !(b.ub > 0) && b.r !== t.r && (b.sp || !String(b.h).startsWith(X_SHARD + ':')))
         .sort((a, b) => (b.lv || 0) - (a.lv || 0) || (b.pg || 0) - (a.pg || 0) || a.k - b.k);
     if (!cands.length) {
         if (Game.time - (s.noShift || 0) >= 1000) {
@@ -766,57 +784,25 @@ function shiftFocus(x) {
         return null;
     }
     const n = cands[0];
-    const next = { r: n.r, h: n.h, e: n.e, t: n.k, held: 1 };
+    // Run by the room next door so far: its sponsor over the portal takes it on (sp: [home, trip]).
+    const [from, trip] = n.sp || [n.h, n.k];
+    const next = { r: n.r, h: from, e: n.e, t: trip, held: 1 };
     s.targets = [next];
     s.baitCenters = (s.baitCenters || []).filter(c => c.r !== n.r && c.r !== t.r).concat([t]);
     s.manual = 1;
     s.mode = 'claim';
     s.queue = {};
     s.dirty = 1;
-    const shift = { t: Game.time, from: t.r, to: n.r, h: n.h, lv: n.lv };
+    const shift = { t: Game.time, from: t.r, to: n.r, h: from, lv: n.lv };
     s.shifts = (s.shifts || []).concat([shift]).slice(-10);
-    const [shard, home] = n.h.split(':');
+    const [shard, home] = from.split(':');
     let moved = 0;
-    if (shard === Game.shard.name) moved = require('system.guardSquads').retarget(X_SHARD, [t.r], n.r, home, n.e, n.k, true);
+    if (shard === Game.shard.name) moved = require('system.guardSquads').retarget(X_SHARD, [t.r], n.r, home, n.e, trip, true);
     const text = '[shardX] ' + t.r + ' attacked (' + (p.lost ? 'lost' : 'upgrade blocked ' + p.ub) + '): focus shifts to ' + n.r +
-        ' (RCL' + (n.lv || '?') + ', from ' + n.h + '); ' + t.r + ' is a decoy now' + (moved ? '; ' + moved + ' quad member(s) moved here' : '');
+        ' (RCL' + (n.lv || '?') + ', from ' + from + '); ' + t.r + ' is no target now' + (moved ? '; ' + moved + ' quad member(s) moved here' : '');
     console.log(text);
     Game.notify(text);
     return shift;
-}
-
-// Coordinator: bait rooms made full rooms while shardX is quiet (see the header). Returns the
-// promoted targets.
-const PROMOTE_SPACING = 2;
-function promoteBait(x) {
-    const s = state();
-    const list = s.targets || [];
-    const prog = x.progress || {};
-    // Quiet: no target attacked at its controller, lost, or with armed players in it.
-    if (list.some(t => { const p = prog[t.r] || {}; return p.ub > 0 || p.lost || p.hz > 0; })) return [];
-    // Homes still building up a target (its helpers run until its RCL5 structures stand).
-    const busy = new Set(list.filter(t => !(prog[t.r] || {}).r5).map(t => t.h));
-    const cands = (x.bt || []).filter(b => b.cl && b.ns >= 2 && b.pf === 1 && !(b.ub > 0) && b.h && !busy.has(b.h))
-        .sort((a, b) => (b.lv || 0) - (a.lv || 0) || (b.pg || 0) - (a.pg || 0) || a.k - b.k);
-    const promoted = [];
-    for (const b of cands) {
-        if (busy.has(b.h)) continue;
-        if (list.concat(promoted).some(t => t.r === b.r || linear(t.r, b.r) <= PROMOTE_SPACING)) continue;
-        const next = { r: b.r, h: b.h, e: b.e, t: b.k, held: 1, up: 1 };
-        promoted.push(next);
-        busy.add(b.h);
-    }
-    if (!promoted.length) return [];
-    s.targets = list.concat(promoted);
-    s.baitCenters = (s.baitCenters || []).filter(c => !promoted.some(p => p.r === c.r));
-    s.manual = 1;       // no fresh automatic claims on top
-    s.mode = 'claim';   // support runs again until they have their terminals
-    s.dirty = 1;
-    const text = '[shardX] bait room' + (promoted.length > 1 ? 's ' : ' ') + promoted.map(p => p.r + ' (from ' + p.h + ')').join(', ') +
-        ' promoted to full room' + (promoted.length > 1 ? 's' : '');
-    console.log(text);
-    Game.notify(text);
-    return promoted;
 }
 
 // Pests (system.nuisance): one per Harabi-reserved room, from the home that scouted it.
@@ -853,7 +839,6 @@ function runHome() {
         }
     }
     if ((m === 'claim' || m === 'done') && here === COORD_SHARD && Game.time % 25 === 0) shiftFocus(readISM(X_SHARD) || {});
-    if ((m === 'claim' || m === 'done') && here === COORD_SHARD && Game.time % 500 === 0) promoteBait(readISM(X_SHARD) || {});
     if (mode() === 'claim' && Game.time % 25 === 0) {
         const x = readISM(X_SHARD) || {};
         if (here === COORD_SHARD) {
@@ -1068,9 +1053,8 @@ function command(cmd, picks) {
         return cands.length + ' candidates';
     }
     if (cmd === 'focus') {
-        // All in on these targets: the others become bait centres (their own room and the rooms
-        // within 3 of it keep a bait creep each, from their old sponsor). Their quads still on this
-        // shard go to the first focused room; their claimers and helpers not yet over the portal
+        // All in on these targets: the others (kept as centres) get nothing more from here and run on as
+        // normal rooms, those still ours. Their quads still on this shard go to the first focused room; their claimers and helpers not yet over the portal
         // go home (portalStep).
         if (Game.shard.name !== COORD_SHARD) return 'run this on ' + COORD_SHARD + ' (the other shards follow it)';
         const keep = Array.isArray(picks) ? picks : picks ? [picks] : [];
@@ -1088,7 +1072,7 @@ function command(cmd, picks) {
         s.dirty = 1;
         const main = kept[0];
         const moved = require('system.guardSquads').retarget(X_SHARD, dropped.map(t => t.r), main.r, main.h.split(':')[1], main.e, main.t);
-        return 'focused on ' + kept.map(t => t.r).join(', ') + '; bait centres: ' + (centers.map(c => c.r + ' (from ' + c.h + ')').join(', ') || 'none') +
+        return 'focused on ' + kept.map(t => t.r).join(', ') + '; dropped: ' + (centers.map(c => c.r + ' (from ' + c.h + ')').join(', ') || 'none') +
             '; ' + moved + ' quad member(s) on this shard sent to ' + main.r + ' instead';
     }
     if (cmd === 'claim' && picks !== undefined) {
@@ -1124,7 +1108,7 @@ function command(cmd, picks) {
         lines.push('mode: ' + (mode() || 'off') + '; ' + X_SHARD + ' reports ' + (x.seen || 0) + ' rooms seen, ' + (x.cands || []).length +
             ' candidates, ' + (x.sc || 0) + ' scouts');
         lines.push('corners here: ' + nearCorners().map(c => c.corner + (s.noPortal && s.noPortal[c.corner] ? ' (no portal)' : '') + ' from ' + c.home).join(', '));
-        if (focused()) lines.push('focused; bait centres: ' + baitCenters().map(c => c.r + ' (from ' + c.h + ')').join(', '));
+        if (focused()) lines.push('focused; dropped: ' + baitCenters().map(c => c.r + ' (from ' + c.h + ')').join(', '));
         for (const sh of (state().shifts || []).slice(-3)) lines.push('  focus shift at ' + sh.t + ': ' + sh.from + ' -> ' + sh.to + ' (from ' + sh.h + ')');
         for (const t of targets()) {
             const p = (x.progress || {})[t.r] || {};
@@ -1139,6 +1123,6 @@ function command(cmd, picks) {
 
 module.exports = {
     enabled,
-    run, reset, scheduleBoostHaul, campCheck, campFull, CAMP_HELPERS, CAMP_TICKS, fortified, hardened, refreshSeen, scheduleNuisance, shiftFocus, promoteBait, baitCenters, focused, FOCUS_HELPERS, scheduleBait, scheduleFortifyHelpers, FORTIFY_HELPERS, manualTargets, noteBlock,breakerBody, portalStep, runScout, adopt, inferMemory, recordRoom, nextRoom, candidates, pick, nearCorners, scheduleScout, spawnOrder,
+    run, reset, scheduleBoostHaul, campCheck, campFull, CAMP_HELPERS, CAMP_TICKS, fortified, hardened, refreshSeen, scheduleNuisance, shiftFocus, baitCenters, targets, homeCounts, scheduleLocalBait, focused, FOCUS_HELPERS, scheduleBait, scheduleFortifyHelpers, FORTIFY_HELPERS, manualTargets, noteBlock,breakerBody, portalStep, runScout, adopt, inferMemory, recordRoom, nextRoom, candidates, pick, nearCorners, scheduleScout, spawnOrder,
     spawned, command, isCorner, isSourceKeeper, X_SHARD, COORD_SHARD, BODIES, CLAIM_TICKS,
 };

@@ -180,6 +180,13 @@ register(['attackNode'], (creep, isRoomAt5) => {
     require('creep.nodeStriker').run(creep);
     return;
 });
+// ...and their escorts where he posts guards.
+register(['attackNodeGuard'], (creep, isRoomAt5) => {
+    require('creep.nodeGuard').run(creep);
+    return;
+});
+// Guards of a terminal node beside a room of ours under attack (system.nodeDefense).
+register(['nodeDefender'], creep => require('creep.nodeDefender').run(creep));
 // ...and its looters, carrying his storage and terminal home (creep.attackLooter).
 register(['attackLooter'], (creep, isRoomAt5) => {
     require('creep.attackLooter').run(creep);

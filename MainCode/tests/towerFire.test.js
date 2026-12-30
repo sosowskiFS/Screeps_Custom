@@ -73,23 +73,40 @@ test('mid-burst the towers keep firing over a scratched defender; one in real tr
     assert.ok(s.heals.length > 0, '25% hits: healed');
 });
 
-test('joint fire short of a kill is a test: a quad that soaks it and stays put stops being shot after 5 ticks', () => {
+test('joint fire short of a kill is a test: a quad that soaks it stops being shot after 3 ticks, whoever else moves about', () => {
     const s = setup({ defenderAt: [22, 12], heal: 20 });   // 1,920 healing: towers + defender ~1,790
-    for (let t = 100; t <= 105; t++) { s.g.Game.time = t; s.run(); }
-    assert.equal(s.attacks.length, 18, 'six ticks of joint fire: the test');
+    for (let t = 100; t <= 105; t++) { s.g.Game.time = t; s.hostiles[3].pos.y = 14 + t % 2; s.run(); }   // (one of them steps to and fro)
+    assert.equal(s.attacks.length, 12, 'the test: three ticks and the one that ends it');
     s.attacks.length = 0;
     for (let t = 106; t < 116; t++) { s.g.Game.time = t; s.run(); }
     assert.deepEqual(s.attacks, [], 'nothing moved, nothing worn down: suspended');
 });
 
-test('joint fire that moves the quad keeps going', () => {
+test('joint fire goes on while the one shot at backs off, or falls to a new low; healed back up to where it was, it stops', () => {
     const s = setup({ defenderAt: [22, 12], heal: 20 });
-    for (let t = 100; t < 105; t++) { s.g.Game.time = t; s.run(); }
-    for (const h of s.hostiles) h.pos.x += 0;      // same tiles, but one member steps back
-    s.hostiles[2].pos = Object.assign({}, s.hostiles[2].pos, { x: 24, y: 15 });
-    s.attacks.length = 0;
-    for (let t = 105; t < 108; t++) { s.g.Game.time = t; s.run(); }
-    assert.ok(s.attacks.length > 0, 'it pulled back: still shot at');
+    const fire = n => { s.attacks.length = 0; for (let i = 0; i < n; i++) { s.g.Game.time++; s.run(); } return s.attacks.length; };
+    s.g.Game.time = 100;
+    fire(3);
+    const shot = s.hostiles.find(h => h.id === s.attacks[0][1]);
+    shot.hits = 4500;
+    assert.equal(fire(3), 9, 'a new low: the test starts again');
+    shot.hits = 5000; fire(1);
+    shot.hits = 4500;                      // no lower than before
+    assert.ok(fire(6) <= 6, 'back up and down again is no effect');
+    assert.equal(fire(20), 0, 'held');
+});
+
+test('fire that was to kill but does not is held too, and each time for longer; a kill within three ticks always goes', () => {
+    const s = setup({ heal: 6 });           // 1,152 healing on a member against ~1,590: dead in ten ticks or so, were it all
+    s.g.Game.time = 100;
+    const shots = [];
+    for (let i = 0; i < 400; i++) { s.g.Game.time++; const n = s.attacks.length; s.run(); if (s.attacks.length > n) shots.push(s.g.Game.time); }
+    assert.ok(shots.length < 30, shots.length + ' ticks of fire in 400 on creeps healed to full every tick');
+    const gaps = shots.map((t, i) => (i ? t - shots[i - 1] : 0)).filter(g => g > 5);
+    assert.ok(gaps[1] > gaps[0], 'held longer the second time: ' + gaps);
+    s.hostiles[2].hits = 900;
+    s.g.Game.time++; s.attacks.length = 0; s.run();
+    assert.equal(s.attacks.length, 3);
 });
 
 test('a hopper one volley kills is shot, border tile or not under attack; one it cannot kill is left alone', () => {

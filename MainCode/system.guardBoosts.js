@@ -87,7 +87,8 @@ function prepare() {
     // Attack quads (system.attackQuads) boost at the same leased labs, with the same four compounds. What
     // the guard quads need here is kept apart (guardNeed): attack squads only spawn on the stock above it.
     for (const name in next) next[name].guardNeed = Object.assign({}, next[name].need);
-    for (const a of require('system.attackQuads').boostNeeds()) {
+    // ...and the guards of terminal nodes (system.nodeDefense) that need T3.
+    for (const a of require('system.attackQuads').boostNeeds().concat(require('system.nodeDefense').boostNeeds())) {
         if (!Game.rooms[a.home]) continue;
         add(at(a.home).need, a.need);
         if (a.lease) { at(a.home).lease = true; prioritizeEnergy(a.home); }

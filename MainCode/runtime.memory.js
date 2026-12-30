@@ -38,7 +38,7 @@ function memCheck() {
     if (!Memory.ordersFilled) {
         Memory.ordersFilled = [];
     }
-    Memory.whiteList = ['DomNomNom', 'Kotarou', 'ICED_COFFEE', 'demawi', 'o4kapuk', 'ben2', 'Jibol', 'szumi', 'Xist', 'Xolym', 'SirFrump', 'ART999', 'ThyReaper', 'Aundine', 'Fritee', 'Jumpp', 'mute', 'shadow_bird', 'szumi', 'TiffanyTrump', 'iceburg', 'Robalian', 'Digital', 'Zifnab', 'Bezoka'];
+    Memory.whiteList = ['DomNomNom', 'Kotarou', 'ICED_COFFEE', 'demawi', 'o4kapuk', 'ben2', 'Jibol', 'szumi', 'Xist', 'Xolym', 'SirFrump', 'ART999', 'ThyReaper', 'Aundine', 'Fritee', 'Jumpp', 'mute', 'shadow_bird', 'szumi', 'TiffanyTrump', 'iceburg', 'Robalian', 'Digital', 'Zifnab', 'Bezoka', '0xDEADFEED'];
     // Players whose creeps carry in what our dismantlers drop (combat.scavenge: seen to from then on). Harabi: from
     // E27N36's room history, 2026-12-21.
     if (!Memory.scavengers) {

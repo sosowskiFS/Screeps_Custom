@@ -2,7 +2,7 @@ const test = require('node:test');
 const assert = require('node:assert/strict');
 const { harness } = require('./harness');
 
-// Repairers boost (XLH2O) only under a player attack, with 750+ ticks to live.
+// Repairers boost (XLH2O) only under a player attack, with 1,000+ ticks to live.
 function setup({ attacked = true, hostiles = ['Harabi'], ttl = 1400 } = {}) {
     const h = harness(), g = h.context;
     h.load('runtime.memory').ensureInitialized();
@@ -21,16 +21,29 @@ function setup({ attacked = true, hostiles = ['Harabi'], ttl = 1400 } = {}) {
     return { run: () => h.load('creep.repair').run(creep), calls, creep };
 }
 
-test('a repairer boosts only under a player attack, with 750+ ticks to live', () => {
+test('a repairer boosts only under a player attack, with 1,000+ ticks to live', () => {
     let s = setup();
     s.run();
     assert.deepEqual(s.calls, ['boost']);
     assert.equal(s.creep.memory.hasBoosted, true);
     for (const [why, opts] of [['not attacked', { attacked: false }], ['NPC invaders only', { hostiles: ['Invader', 'Source Keeper'] }],
-        ['a whitelisted player', { hostiles: ['Friend'] }], ['under 750 ticks left', { ttl: 600 }]]) {
+        ['a whitelisted player', { hostiles: ['Friend'] }], ['under 1,000 ticks left', { ttl: 999 }]]) {
         s = setup(opts);
         s.run();
         assert.ok(!s.calls.includes('boost'), why + ': no boost');
         assert.ok(!s.creep.memory.hasBoosted, why + ': may still boost later');
+    }
+});
+
+test('the lab is loaded for a repairer by the same limit, one still spawning included', () => {
+    for (const [ttl, wanted] of [[1000, true], [999, false], [undefined, true]]) {
+        const h = harness(), g = h.context;
+        h.load('runtime.memory').ensureInitialized();
+        g.Memory.roomsUnderAttack = ['R'];
+        const res = g.RESOURCE_CATALYZED_LEMERGIUM_ACID;
+        const room = { name: 'R', controller: { level: 8 }, storage: { store: { [res]: 5000 } },
+            find: t => (t === g.FIND_HOSTILE_CREEPS ? [{ owner: { username: 'Harabi' } }] : t === g.FIND_MY_CREEPS ? [{ memory: { priority: 'repair' }, ticksToLive: ttl, spawning: ttl === undefined }] : []) };
+        g.Game.rooms.R = room;
+        assert.equal(h.load('system.labLayout').boostWanted(room, res), wanted, 'life ' + ttl);
     }
 });

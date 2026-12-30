@@ -1,5 +1,6 @@
 const runtimeCache = require('runtime.cache');
-const BOOST_MIN_LIFE = 750;
+const shelter = require('defense.shelter');
+const BOOST_MIN_LIFE = 1000;     // two thirds of a life: what is left of it once the attack is over goes into the walls all the same
 const NPC = new Set(['Invader', 'Source Keeper']);
 // Hostile creeps of another player (not NPCs, not whitelisted) in the room.
 function playerAttack(room) {
@@ -8,6 +9,7 @@ function playerAttack(room) {
 }
 var creep_repair = {
 
+    BOOST_MIN_LIFE,
     /** @param {Creep} creep **/
     run: function(creep) {
         if (creep.ticksToLive <= creep.memory.deathWarn && creep.memory.priority != 'repairNearDeath') {
@@ -44,6 +46,11 @@ var creep_repair = {
                 repairRange = 3;
             }
 
+            // The room nearly dry with batteries to crack: one of them hauls for the factory (system.batteries).
+            if (attacked && require('system.batteries').helpHaul(creep)) return;
+            // Out of energy: what lies in front of the walls before the storage's (defense.loot).
+            if (attacked && playerAttack(creep.room) && require('defense.loot').fetch(creep)) return;
+
             if (creep.carryCapacity > 0) {
                 findNewTarget(creep, getUsedCarry(creep), repairRange);
             } else {
@@ -53,35 +60,67 @@ var creep_repair = {
     }
 };
 
-// Under attack: the barrier under fire that falls soonest (combat.intel.barriersUnderFire), once it is
-// within FIRE_HORIZON ticks of breaking. The room's repair target is its least-hit structure, re-picked
+// Under attack: the barrier under fire that falls soonest (combat.intel.barriersUnderFire), if it is
+// within FIRE_HORIZON ticks of breaking: any real fire, not a stray hit or one long over. (It was 3,000:
+// W1N6's 9M rampart taking 2,300 a tick was 3,900 off, and an untouched one a little lower came first.) The room's repair target is its least-hit structure, re-picked
 // every 50 ticks: the rampart a quad was wearing down at 2,800 a tick became it only once it was the
 // weakest, and up to 50 ticks late. A repairer already on a barrier under fire keeps it while that falls
 // within FIRE_KEEP of the soonest, so they don't swing between two alike. Returns an id to switch to, or null.
-const FIRE_HORIZON = 3000;
+const FIRE_HORIZON = 25000;
+const FIRE_URGENT = 3000;       // ahead of the ramparts against a nuke too
 const FIRE_KEEP = 1.5;
 function fireTarget(creep) {
     if (!creep.room || (Memory.roomsUnderAttack || []).indexOf(creep.room.name) === -1) return null;
-    const list = require('combat.intel').barriersUnderFire(creep.room);
+    // (Only those it gets to without going out among them: defense.shelter.)
+    const list = require('combat.intel').barriersUnderFire(creep.room).filter(b => shelter.reaches(creep, b.structure));
     if (!list.length || list[0].ttb > FIRE_HORIZON || list[0].id === creep.memory.structureTarget) return null;
     const mine = list.find(b => b.id === creep.memory.structureTarget);
     if (mine && mine.ttb <= list[0].ttb * FIRE_KEEP) return null;
     return list[0].id;
 }
 
-// Already on a barrier that attackers are about to break (fireTarget answers null for the one it is on).
-function underFire(creep) {
-    if (!creep.memory.structureTarget || (Memory.roomsUnderAttack || []).indexOf(creep.room.name) === -1) return false;
-    const mine = require('combat.intel').barriersUnderFire(creep.room).find(b => b.id === creep.memory.structureTarget);
-    return !!mine && mine.ttb <= FIRE_HORIZON;
+// Is this barrier one attackers are about to break? (fireTarget answers null for the one the creep is on.)
+function urgent(creep, id) {
+    if (!id || (Memory.roomsUnderAttack || []).indexOf(creep.room.name) === -1) return false;
+    const mine = require('combat.intel').barriersUnderFire(creep.room).find(b => b.id === id);
+    return !!mine && mine.ttb <= FIRE_URGENT;
+}
+
+// A room under attack by a player and short of energy: only the walls it is about are kept up, those being hit (fireTarget) and
+// any under SAVE_HITS. shardX W1N9 (2026-12-30): 41,000 energy of the last 100,000 went into ramparts of 6-7M hits nobody was
+// near, 40,000 into those under fire. Repairers with nothing to do keep out of the way, their energy with them.
+const SAVE_BELOW = 150000;
+const SAVE_HITS = 3e6;
+function saving(room) {
+    if (!room || !room.storage || (Memory.roomsUnderAttack || []).indexOf(room.name) === -1 || !playerAttack(room)) return false;
+    const stored = s => (s && s.store && s.store[RESOURCE_ENERGY]) || 0;
+    return stored(room.storage) + stored(room.terminal) < SAVE_BELOW;
+}
+// Is there anything here to repair now, while saving?
+function dueNow(room, structure) {
+    if (!structure || !saving(room)) return true;
+    return structure.hits < SAVE_HITS || require('combat.intel').barriersUnderFire(room).some(b => b.id === structure.id && b.ttb <= FIRE_HORIZON);
+}
+function anyDue(room) {
+    if (!saving(room) || require('defense.nukes').behind(room)) return true;
+    if (require('combat.intel').barriersUnderFire(room).some(b => b.ttb <= FIRE_HORIZON)) return true;
+    const pick = Memory.repairTarget && Memory.repairTarget[room.name] && Game.getObjectById(Memory.repairTarget[room.name]);
+    return !!pick && pick.hits < SAVE_HITS;
 }
 
 function findNewTarget(creep, creepEnergy, repairRange) {
+    if (!anyDue(creep.room) && creep.memory.previousPriority !== 'mule') {
+        creep.memory.structureTarget = undefined;
+        require('combat.tactics').parkAtHome(creep);
+        return;
+    }
+    const held = creep.memory.structureTarget && Game.getObjectById(creep.memory.structureTarget);
+    if (held && held.hits !== undefined && !dueNow(creep.room, held)) creep.memory.structureTarget = undefined;
     if (creepEnergy > 0) {
         const fire = fireTarget(creep);
-        if (fire) creep.memory.structureTarget = fire;
         // A nuke coming: the ramparts against it before any other repair (defense.nukes), but for a barrier about to fall.
-        else if (!underFire(creep) && require('defense.nukes').work(creep)) { creep.memory.structureTarget = undefined; return; }
+        if (!urgent(creep, fire || creep.memory.structureTarget) && require('defense.nukes').work(creep)) { creep.memory.structureTarget = undefined; return; }
+        if (fire) creep.memory.structureTarget = fire;
     }
     if (creepEnergy <= 0) {
         creep.memory.structureTarget = undefined;
@@ -133,7 +172,9 @@ function findNewTarget(creep, creepEnergy, repairRange) {
         }
         if (doRepair) {
             let thisStructure = Game.getObjectById(creep.memory.structureTarget);
-            if (thisStructure) {
+            if (thisStructure && !shelter.reaches(creep, thisStructure)) {
+                creep.memory.structureTarget = undefined;       // cut off from it since: another, below
+            } else if (thisStructure) {
                 if (thisStructure.hits == thisStructure.hitsMax) {
                     //No repair needed, clear for reassignment
                     Memory.repairTarget[creep.room.name] = undefined;
@@ -192,6 +233,21 @@ function assignRepairTargetAndAct(creep, repairRange) {
         if (creep.repair(fireStructure) == ERR_NOT_IN_RANGE) creep.travelTo(fireStructure, { maxRooms: 1, range: repairRange || 1 });
         return;
     }
+    // The room's pick out of its reach while the room is attacked (outside the walls, or in another walled pocket): the weakest
+    // wall within it.
+    const pick = Memory.repairTarget[creep.room.name] && Game.getObjectById(Memory.repairTarget[creep.room.name]);
+    if (pick && getEnergyCarry(creep) > 0 && !shelter.reaches(creep, pick)) {
+        const wall = shelter.wallFor(creep);
+        if (wall) {
+            creep.memory.structureTarget = wall.id;
+            if (creep.repair(wall) == ERR_NOT_IN_RANGE) creep.travelTo(wall, { maxRooms: 1, range: repairRange || 1 });
+        } else require('traveler').Traveler.giveWay(creep);
+        return;
+    }
+    if (pick && !dueNow(creep.room, pick)) {
+        require('traveler').Traveler.giveWay(creep);
+        return;
+    }
     if (Memory.repairTarget[creep.room.name]) {
         let closestDamagedStructure = Game.getObjectById(Memory.repairTarget[creep.room.name]);
         if (closestDamagedStructure && closestDamagedStructure.hits < closestDamagedStructure.hitsMax && getEnergyCarry(creep) > 0) {
@@ -248,6 +304,8 @@ function getEnergyCarry(creep) {
 }
 
 creep_repair.playerAttack = playerAttack;
+creep_repair.saving = saving;
+creep_repair.anyDue = anyDue;
 creep_repair.BOOST_MIN_LIFE = BOOST_MIN_LIFE;
 creep_repair.fireTarget = fireTarget;
 creep_repair.upgradeIdle = upgradeIdle;

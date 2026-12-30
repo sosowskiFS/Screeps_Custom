@@ -43,6 +43,25 @@ test('salvagers spawn only when there is something to salvage', () => {
     assert.equal(prepping.spawns.hasSalvage(prepping.room), true, 'weak attack: drops are coming');
 });
 
+test('a salvager is due through a player attack, from the first defender on, one at a time', () => {
+    const { g, room, finds, spawns, h } = setup();
+    room.storage = room.storage || { store: { energy: 1000 } };
+    room.controller = Object.assign({}, room.controller, { safeMode: undefined });
+    h.load('spawn.essentials').missing = () => [];
+    g.Memory.roomsUnderAttack = ['A'];
+    g.Memory.creepInQue = [];
+    finds[g.FIND_HOSTILE_CREEPS] = [{ owner: { username: 'Atanner' }, body: [] }];
+    g.Game.time++;
+    const counts = (o = {}) => Object.assign({ salvagers: [], defenders: [{}], suppliers: [{}] }, o);
+    assert.equal(spawns.siegeSalvagerDue(room, counts()), true);
+    assert.equal(spawns.siegeSalvagerDue(room, counts({ salvagers: [{}] })), false);
+    assert.equal(spawns.siegeSalvagerDue(room, counts({ defenders: [] })), false, 'the first defender goes first');
+    g.Memory.creepInQue = ['A', 'salvager', '', 'S'];
+    assert.equal(spawns.siegeSalvagerDue(room, counts()), false, 'one is spawning');
+    g.Memory.creepInQue = []; g.Memory.roomsUnderAttack = [];
+    assert.equal(spawns.siegeSalvagerDue(room, counts()), false);
+});
+
 test('supplier and distributor bodies scale with room energy at 2 CARRY per MOVE', () => {
     const { g, spawns } = setup();
     const count = (body, part) => body.filter(p => p === part).length;

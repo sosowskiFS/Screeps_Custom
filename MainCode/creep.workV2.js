@@ -581,6 +581,9 @@ function findNewRepairTarget(creep, creepEnergy) {
         walls.sort((a, b) => a.hits - b.hits);
         if (walls.length) creep.memory.structureTarget = walls[0].id;
     }
+    // Under attack: the wall being hit that falls soonest, of those it can get to.
+    const fire = creepEnergy > 0 && require('creep.repair').fireTarget(creep);
+    if (fire) creep.memory.structureTarget = fire;
     if (creepEnergy <= 0) {
 
         creep.memory.structureTarget = undefined;

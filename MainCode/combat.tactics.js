@@ -158,8 +158,9 @@ function unsafeToEnter(roomName) {
     return intel.isDangerous(roomName);
 }
 
-// Another player's room with towers (by the remote intel): never a way out.
+// Another player's room with towers (by the remote intel), or one we are attacking: never a way out.
 function towerRoom(roomName) {
+    if (Memory.attackQuads && Memory.attackQuads.orders && Memory.attackQuads.orders[roomName]) return true;
     const intel = Memory.remoteIntel && Memory.remoteIntel[roomName];
     if (!intel || !intel.o || !intel.tw || intel.o === 'Montblanc') return false;
     return !(Memory.whiteList || []).includes(intel.o);
@@ -202,7 +203,7 @@ function kiteRoom(room) {
         if (s.structureType === STRUCTURE_TOWER && s.my && (!s.store || (s.store[RESOURCE_ENERGY] || 0) >= 10)) haven(s.pos, 2);
     }
     for (const g of runtimeCache.find(room, FIND_MY_CREEPS)) {
-        if (g.memory && (g.memory.guardSquad || g.memory.priority === 'roomGuard' || g.memory.priority === 'defender')) haven(g.pos, 1);
+        if (g.memory && (g.memory.guardSquad || g.memory.priority === 'roomGuard' || g.memory.priority === 'defender' || g.memory.priority === 'attackNodeGuard' || g.memory.priority === 'nodeDefender')) haven(g.pos, 1);
     }
     const firstBlocked = new Set(runtimeCache.find(room, FIND_CREEPS).map(o => o.pos.x * 50 + o.pos.y));
     // Exits into rooms with nothing dangerous: no armed hostile seen there, and not another player's room with
@@ -1083,19 +1084,48 @@ function unstandable(room) {
     return tiles;
 }
 
-// Nearest tile to the creep within range of target that no hostile can hit and a creep can stand
-// on (its own tile included), or null.
+// Tiles (x * 50 + y) the creep can walk to from where it stands without crossing danger, or the open ground near the
+// attackers (defense.shelter.barred). Creeps in the way are no walls. A safe tile next to the wall is no use behind rock or
+// beyond the attackers: W1N6's repairer paced by the base's south wall for 300 ticks with a full load, bound for a tile in the
+// controller's walled pocket. Per creep per tick.
+const walkCache = Object.create(null);
+function walkable(creep, danger) {
+    const room = creep.room, c = walkCache[creep.name];
+    if (c && c.t === Game.time && c.room === room.name) return c.tiles;
+    const terrain = room.getTerrain(), obstacles = OBSTACLES(), closed = new Uint8Array(2500), tiles = new Uint8Array(2500);
+    for (const s of runtimeCache.find(room, FIND_STRUCTURES)) {
+        if (obstacles.has(s.structureType) || (s.structureType === STRUCTURE_RAMPART && !s.my && !s.isPublic)) closed[s.pos.x * 50 + s.pos.y] = 1;
+    }
+    const barred = require('defense.shelter').barred(room);
+    const start = creep.pos.x * 50 + creep.pos.y, queue = [start];
+    tiles[start] = 1;
+    for (let h = 0; h < queue.length; h++) {
+        const x = Math.floor(queue[h] / 50), y = queue[h] % 50;
+        for (let nx = Math.max(1, x - 1); nx <= Math.min(48, x + 1); nx++) for (let ny = Math.max(1, y - 1); ny <= Math.min(48, y + 1); ny++) {
+            const n = nx * 50 + ny;
+            if (tiles[n] || closed[n] || danger.has(n) || terrain.get(nx, ny) & TERRAIN_MASK_WALL || barred(nx, ny)) continue;
+            tiles[n] = 1;
+            queue.push(n);
+        }
+    }
+    walkCache[creep.name] = { t: Game.time, room: room.name, tiles };
+    return tiles;
+}
+
+// Nearest tile to the creep within range of target that no hostile can hit, a creep can stand on (its
+// own tile included) and it can walk to (walkable), or null.
 function safeWorkTile(creep, target, range, danger) {
     const room = creep.room;
     const terrain = room.getTerrain();
     const blocked = unstandable(room);
+    const walk = walkable(creep, danger);
     const own = creep.pos.x * 50 + creep.pos.y;
     const p = target.pos || target;
     let best = null, bestRange = Infinity;
     for (let x = Math.max(1, p.x - range); x <= Math.min(48, p.x + range); x++) {
         for (let y = Math.max(1, p.y - range); y <= Math.min(48, p.y + range); y++) {
             const k = x * 50 + y;
-            if (danger.has(k) || (blocked.has(k) && k !== own) || (terrain.get(x, y) & TERRAIN_MASK_WALL)) continue;
+            if (danger.has(k) || !walk[k] || (blocked.has(k) && k !== own) || (terrain.get(x, y) & TERRAIN_MASK_WALL)) continue;
             const r = Math.max(Math.abs(x - creep.pos.x), Math.abs(y - creep.pos.y));
             if (r < bestRange) { best = { x, y }; bestRange = r; }
         }
@@ -1103,22 +1133,27 @@ function safeWorkTile(creep, target, range, danger) {
     return best;
 }
 
-// Barriers worth repairing that can be worked from a safe tile, weakest first: what a repairer turns
+// Barriers worth repairing that can be worked from a safe tile it can walk to, those under fire first
+// (soonest to fall), then the weakest: what a repairer turns
 // to when its target cannot be (W1N9: repairers kept heading for a ring rampart inside a quad's
-// reach, fled, and came back, never picking another). Unworkable ones are skipped BLOCKED_TICKS.
+// reach, fled, and came back, never picking another). Unworkable ones are skipped BLOCKED_TICKS, by that
+// creep: one shut in elsewhere may well reach them.
 const ALT_SCAN = 20;
 const BLOCKED_TICKS = 25;
+const FIRE_HORIZON = 25000;     // as creep.repair
 const blockedRepairs = Object.create(null);
 function reachableRepair(creep, danger, exclude) {
     const room = creep.room;
-    const b = blockedRepairs[room.name] || (blockedRepairs[room.name] = Object.create(null));
+    if (Object.keys(blockedRepairs).length > 200) for (const name in blockedRepairs) if (!Game.creeps[name]) delete blockedRepairs[name];
+    const b = blockedRepairs[creep.name] || (blockedRepairs[creep.name] = Object.create(null));
     if (exclude) b[exclude] = Game.time + BLOCKED_TICKS;
     for (const id in b) if (b[id] <= Game.time) delete b[id];
+    const fire = intel.barriersUnderFire(room).filter(f => f.ttb <= FIRE_HORIZON && !b[f.id]).map(f => f.structure);
     const barriers = runtimeCache.find(room, FIND_STRUCTURES)
         .filter(s => ((s.structureType === STRUCTURE_RAMPART && s.my) || s.structureType === STRUCTURE_WALL) && s.hits < s.hitsMax && !b[s.id])
         .sort((x, y) => x.hits - y.hits)
         .slice(0, ALT_SCAN);
-    for (const s of barriers) {
+    for (const s of fire.concat(barriers)) {
         const tile = safeWorkTile(creep, s, REPAIR_RANGE, danger);
         if (tile) return { structure: s, tile };
         b[s.id] = Game.time + BLOCKED_TICKS;

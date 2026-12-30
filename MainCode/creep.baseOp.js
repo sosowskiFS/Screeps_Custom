@@ -11,6 +11,14 @@ const { findEnergySink, returnIfEmptied } = require('creep.logistics');
 //   3. generate ops only if no other power was used this tick (only one usePower per tick)
 //   4. step aside for other creeps, keep the room power-enabled
 //   5. take cover from armed hostiles last, so it overrides the job's movement
+//
+// With armed hostiles in the room (or seen within the last ticks) and the ring closed, it stays behind the walls
+// (keepIn): no path and no step onto a tile outside, or onto one they can hit unless one of our ramparts is on it;
+// what it can't get to that way is left alone. Caught outside, it runs in. It works on, and goes to renew
+// (RENEW_SIEGE ticks before its end), and with nothing to do steps back off the walls. shardX W1N9 (2026-12-30): boxed in by
+// our own creeps, HatinU's path round them led out over the wall and through the open to the controller's walls
+// (9833920); there, with hostiles 3 tiles off, 'hold the rampart' cancelled every move for 1,340 ticks, the one to the
+// power spawn too, and it died of old age at full hits (9835273).
 const RESERVED_FOR_OPS = 600;  // carry space kept for ops
 // Ops: the operator carries OPS_CARRY. It generates past that while the room's storage holds under
 // OPS_STORE (the room's ops bank), deposits what it carries above OPS_CARRY whenever it is at the
@@ -19,6 +27,9 @@ const RESERVED_FOR_OPS = 600;  // carry space kept for ops
 // every ops unit that reached a storage or terminal (system.mineralBudget, system.market).
 const OPS_CARRY = 600;
 const OPS_STORE = 10000;
+const RENEW_AT = 250;
+const RENEW_SIEGE = 1000;
+const RENEW_LAST = 150;        // ...whatever is in the way
 const IDLE_RECHECK = 5;        // ticks between job searches when there is nothing to do
 const BUSY_IDLE = 5;           // ticks between maintenance scans when nothing needs energy
 const POWER_JOBS = new Set(['OPERATE_EXTENSION', 'OPERATE_SPAWN', 'OPERATE_TOWER', 'REGEN_SOURCE', 'OPERATE_LAB', 'OPERATE_POWER']);
@@ -43,14 +54,17 @@ var creep_baseOp = {
         const measure = require('runtime.profile').measure;
         const threats = measure('op.threats', () => reachingThreats(creep));
 
+        const ring = measure('op.ring', () => keepIn(creep));
+
         // Renewal first, unless that means walking into a fight (still renew when nearly dead).
-        if (creep.ticksToLive <= 250 && Memory.powerSpawnList[creep.room.name] && (!threats.length || creep.ticksToLive < 60)) {
+        const last = creep.ticksToLive <= RENEW_LAST;
+        if (creep.ticksToLive <= (ring ? RENEW_SIEGE : RENEW_AT) && Memory.powerSpawnList[creep.room.name] && (ring || !threats.length || last)) {
             const powerSpawn = Game.getObjectById(Memory.powerSpawnList[creep.room.name][0]);
-            if (powerSpawn && handleRenewal(creep, powerSpawn)) {
-                handleHostileAvoidance(creep, threats);
-                return;
-            }
+            if (powerSpawn && ring && last && !ring.reaches(powerSpawn.pos, 1)) ring.release();   // it dies in here otherwise
+            // (Never held back by the cover below: that is how HatinU died.)
+            if (powerSpawn && handleRenewal(creep, powerSpawn)) return;
         }
+        if (ring && ring.comeIn()) return;
 
         const underAttack = Memory.roomsUnderAttack.indexOf(creep.room.name) !== -1;
         if (!creep.memory.jobFocus && (underAttack || Game.time >= (creep.memory.nextJobCheck || 0))) {
@@ -125,10 +139,116 @@ var creep_baseOp = {
         measure('op.after', () => {
             handleMovementCoordination(creep);
             handleRoomPowerEnable(creep);
-            handleHostileAvoidance(creep, threats);
+            if (ring) ring.stepBack(threats);
+            else handleHostileAvoidance(creep, threats);
         });
     }
 };
+
+// ---------------------------------------------------------------- behind the walls
+const cheb = (ax, ay, bx, by) => Math.max(Math.abs(ax - bx), Math.abs(ay - by));
+const STEPS = [null, [0, -1], [1, -1], [1, 0], [1, 1], [0, 1], [-1, 1], [-1, 0], [-1, -1]];
+// Null with nobody armed about, in safe mode, or without a closed ring. Else its travelTo and move are held to the inside
+// for this tick, and: reaches(pos, range), can it get that near from in here; release(), let it go anywhere;
+// comeIn(), outside or cut off from the base: true while it is on its way in; stepBack(threats), out of their reach.
+function keepIn(creep) {
+    const room = creep.room;
+    if (!room.controller || !room.controller.my || room.controller.safeMode > 0) return null;
+    const shelter = require('defense.shelter'), held = shelter.state(room);   // held: those seen a moment ago too (border hoppers)
+    const armed = combatIntel.roomIntel(room).threats;
+    if (!armed.length && !held) return null;
+    const outside = defender.insideRing(room);
+    if (!outside) return null;
+    const KEY = (x, y) => x * 50 + y, here = KEY(creep.pos.x, creep.pos.y);
+    const reach = armed.map(t => ({ x: t.pos.x, y: t.pos.y, r: threatReach(t) })).filter(t => t.r > 0);
+    const ramparts = new Set(runtimeCache.find(room, FIND_MY_STRUCTURES, { filter: { structureType: STRUCTURE_RAMPART } }).map(r => KEY(r.pos.x, r.pos.y)));
+    const exposed = k => !ramparts.has(k) && reach.some(t => cheb(t.x, t.y, Math.floor(k / 50), k % 50) <= t.r);
+    const barred = k => !!outside[k] || exposed(k);
+    // (Through the defenders and repairers, who change places with it: traveler.mayDisplace.)
+    const matrix = require('traveler').Traveler.passMatrix(creep, room), terrain = room.getTerrain();
+    const s = { outside, danger: held ? held.danger : armed.map(t => ({ x: t.pos.x, y: t.pos.y })), matrix, pockets: null };
+    let from = null;                    // tile -> the one before it, over the tiles it may use
+    const flood = () => {
+        if (from) return from;
+        from = new Map([[here, -1]]);
+        for (const k of from.keys()) {
+            const x = Math.floor(k / 50), y = k % 50;
+            for (const [dx, dy] of STEPS.slice(1)) {
+                const nx = x + dx, ny = y + dy, n = KEY(nx, ny);
+                if (nx < 0 || ny < 0 || nx > 49 || ny > 49 || from.has(n) || barred(n) || matrix.get(nx, ny) >= 255 || terrain.get(nx, ny) & TERRAIN_MASK_WALL) continue;
+                from.set(n, k);
+            }
+        }
+        return from;
+    };
+    const reaches = (pos, range) => {
+        for (let x = Math.max(0, pos.x - range); x <= Math.min(49, pos.x + range); x++) for (let y = Math.max(0, pos.y - range); y <= Math.min(49, pos.y + range); y++) if (flood().has(KEY(x, y))) return true;
+        return false;
+    };
+    const move = creep.move, travelTo = creep.travelTo;
+    let stepped = false, free = false;
+    creep.move = function (direction) {
+        const d = STEPS[direction];
+        if (d && !free) {
+            const x = creep.pos.x + d[0], y = creep.pos.y + d[1], k = KEY(x, y);
+            if (x < 0 || y < 0 || x > 49 || y > 49 || outside[k] || (exposed(k) && !exposed(here))) {
+                if (creep.memory._trav) delete creep.memory._trav.path;   // planned before they came: afresh
+                return ERR_NO_PATH;
+            }
+        }
+        const result = move.apply(this, arguments);
+        if (result === OK) stepped = true;
+        return result;
+    };
+    creep.travelTo = function (target, options = {}) {
+        if (free) return travelTo.call(this, target, options);
+        const pos = target.pos || target;
+        if (!reaches(pos, Math.max(1, options.range || 0))) {
+            creep.memory.jobFocus = undefined;
+            creep.memory.structureTarget = undefined;
+            return ERR_NO_PATH;
+        }
+        return travelTo.call(this, target, Object.assign({}, options, { maxRooms: 1, roomCallback: (name, m) => {
+            const out = (options.roomCallback && options.roomCallback(name, m)) || m;
+            if (name === room.name && out) for (let k = 0; k < 2500; k++) if (k !== here && barred(k)) out.set(Math.floor(k / 50), k % 50, 255);
+            return out;
+        } }));
+    };
+    creep._reaches = reaches;           // the job search leaves out what it can't get to
+    const release = () => { free = true; };
+    return {
+        reaches, release,
+        comeIn() {
+            const base = room.storage || room.terminal;
+            if (!base) return false;
+            const pockets = shelter.pocketsOf(room, s), b = base.pos;
+            let core = 0;
+            for (const [dx, dy] of STEPS.slice(1)) core = core || pockets[KEY(b.x + dx, b.y + dy)];
+            if (!core || (!outside[here] && pockets[here] === core)) return false;
+            // In another walled pocket: only once the open ground between is clear.
+            if (!outside[here] && !shelter.routeSafe(room, s, creep.pos, b, 1)) return false;
+            release();
+            const going = shelter.runIn(creep, room, s, core) || (!!outside[here] && shelter.runIn(creep, room, s));
+            delete creep.memory.pent;
+            if (!going) free = false;
+            return going;
+        },
+        stepBack(threats) {
+            if (!threats.length || stepped) return;
+            const way = flood();
+            for (const k of way.keys()) {
+                if (k === here || ramparts.has(k)) continue;      // (none of them exposed: flood leaves those out)
+                let next = k;
+                while (way.get(next) !== here) next = way.get(next);
+                creep.move(STEPS.findIndex(d => d && KEY(creep.pos.x + d[0], creep.pos.y + d[1]) === next));
+                return;
+            }
+            if (!ramparts.has(here)) handleHostileAvoidance(creep, threats);
+        },
+    };
+}
+// Can the operator use a power on it (range 3) from where it may go?
+function inReach(creep, target) { return !creep._reaches || !target.pos || creep._reaches(target.pos, 3); }
 
 // Generate ops: below OPS_CARRY carried, or the storage short of OPS_STORE (and room to carry them).
 function generateOps(creep, totalOps) {
@@ -269,7 +389,7 @@ function getNeededSource(creep) {
         }
 
         const thisSource = Game.getObjectById(Memory.sourceList[creep.room.name][sourceID]);
-        if (thisSource && !hasEffectActive(thisSource, PWR_REGEN_SOURCE, 25)) {
+        if (thisSource && !hasEffectActive(thisSource, PWR_REGEN_SOURCE, 25) && inReach(creep, thisSource)) {
             return thisSource;
         }
         sourceNum += 1;
@@ -284,7 +404,7 @@ function regenWanted(room) {
 
 function getNeededTower(creep) {
     for (const thisTower of runtimeCache.find(creep.room, FIND_MY_STRUCTURES, { filter: { structureType: STRUCTURE_TOWER } })) {
-        if (thisTower && !hasEffectActive(thisTower, PWR_OPERATE_TOWER)) {
+        if (thisTower && !hasEffectActive(thisTower, PWR_OPERATE_TOWER) && inReach(creep, thisTower)) {
             return thisTower;
         }
     }
@@ -293,12 +413,12 @@ function getNeededTower(creep) {
 
 function getNeededLab(creep) {
     // Labs the room's reaction is running in (system.labLayout), never the reagent labs.
-    return require('system.labLayout').operateTargets(creep.room.name).find(lab => !hasEffectActive(lab, PWR_OPERATE_LAB));
+    return require('system.labLayout').operateTargets(creep.room.name).find(lab => !hasEffectActive(lab, PWR_OPERATE_LAB) && inReach(creep, lab));
 }
 
 function getNeededSpawn(creep) {
     for (const thisSpawn of runtimeCache.find(creep.room, FIND_MY_STRUCTURES, { filter: { structureType: STRUCTURE_SPAWN } })) {
-        if (thisSpawn && !hasEffectActive(thisSpawn, PWR_OPERATE_SPAWN)) {
+        if (thisSpawn && !hasEffectActive(thisSpawn, PWR_OPERATE_SPAWN) && inReach(creep, thisSpawn)) {
             return thisSpawn;
         }
     }
@@ -343,11 +463,8 @@ function handlePowerUsage(creep, powerType, target, range = 3) {
 function handleRenewal(creep, powerSpawn) {
     const renewResult = creep.renew(powerSpawn);
     if (renewResult == ERR_NOT_IN_RANGE) {
-        creep.travelTo(powerSpawn, {
-            ignoreRoads: true,
-            maxRooms: 1
-        });
-        return true; // Still handling renewal
+        // Still handling renewal (unless it can't get there: then it works on)
+        return creep.travelTo(powerSpawn, { ignoreRoads: true, maxRooms: 1 }) !== ERR_NO_PATH;
     }
     return renewResult == OK;
 }
@@ -653,13 +770,16 @@ function reachingThreats(creep) {
     if (creep.room.controller && creep.room.controller.safeMode) return [];
     const intel = combatIntel.roomIntel(creep.room);
     return intel.threats.filter(threat => {
-        const stats = combatIntel.assess(threat);
-        const reach = stats.ranged > 0 ? 4 : (stats.melee > 0 ? 2 : 0);
+        const reach = threatReach(threat);
         return reach > 0 && creep.pos.inRangeTo(threat, reach);
     });
 }
+function threatReach(threat) {
+    const stats = combatIntel.assess(threat);
+    return stats.ranged > 0 ? 4 : (stats.melee > 0 ? 2 : 0);
+}
 
-// Runs last so its movement overrides the job's. Powers still work from cover (range 3).
+// No closed ring (keepIn otherwise). Runs last so its movement overrides the job's. Powers still work from cover (range 3).
 //  * on one of our ramparts: stay put (hits land on the rampart)
 //  * otherwise: nearest rampart reachable without crossing hostile reach
 //  * no rampart nearby: flee from every threat at once

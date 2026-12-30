@@ -514,10 +514,22 @@ test('a home with the strong body keeps a harasser on each contested room, and a
     assert.equal(g.Memory.remoteLost.R3.n - g.Game.time, 3 * harass.HARASS_GAP);
 });
 
+test('shardX sends no harassers for now, whatever the record; a setting resumes them, and those out carry on', () => {
+    const { g, harass } = setup();
+    harass.contest('R2', 'H', 'rival', g.Game.time);
+    assert.equal(harass.spawnOrder('H').kind, 'harasser');
+    g.Game.shard = { name: 'shardX' };
+    assert.equal(harass.spawnOrder('H'), null);
+    assert.equal(harass.stopped(), false, 'nobody is sent home');
+    g.Memory.settings = { harassers: true };
+    assert.equal(harass.spawnOrder('H').kind, 'harasser');
+});
+
 test('a decoy of ours held by their armed guard gets guards sized to beat it, gap or not, until it is clear', () => {
     const { h, g, harass } = setup();
     g.FIND_HOSTILE_CREEPS = 'hostiles';
     g.Game.shard.name = 'shardX';
+    g.Memory.settings = { harassers: true };       // paused there otherwise (PAUSED)
     g.Memory.bait = { rooms: { D: { t: 'E19N44' } } };
     g.Memory.remotePlan = {};
     g.Game.map.getRoomLinearDistance = (a, b) => (a === 'E19N44' && b === 'D' ? 1 : 5);

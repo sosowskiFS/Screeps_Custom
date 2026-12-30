@@ -34,7 +34,10 @@ const RANGE = 10;                 // rooms: what MAX_TRAVEL ticks can cross, and
 const FRESH = 5000;
 const REFRESH = 2000;
 const RETRY_AFTER = 5000;
+const RETRY_HELD = 50000;         // ...this long if two squads at once got nowhere (system.attackQuads.tooDear)
 const STUCK = 1500;
+const CALM = 1400;                // ticks since a player was last in the home (defense.watch keeps it 1,500)
+const ENERGY_MIN = 150000;
 const TRAVEL_TTL = 5000;
 const SEARCHES = 2;               // path searches a check
 const OPS_PER_ROOM = 2500;
@@ -75,6 +78,12 @@ function homes() { return Object.keys(Game.rooms).filter(name => rcl8(Game.rooms
 function busy(name) {
     if (attack.homes().has(name)) return 'running an attack';
     if ((Memory.roomsUnderAttack || []).includes(name)) return 'under attack';
+    // Attacked a while ago, they come back, and it needs what it has: W1N9 opened one 460 ticks after Atanner's first wave, with
+    // 115,000 energy, sent four T3 creeps off and had 33,000 left halfway through the second (2026-12-30).
+    const watch = Memory.defenseWatch && Memory.defenseWatch[name];
+    if (watch && watch.deep && Game.time - watch.last < CALM) return 'attacked ' + (Game.time - watch.last) + ' ticks ago';
+    const room = Game.rooms[name], stored = s => (s && s.store && s.store[RESOURCE_ENERGY]) || 0;
+    if (room && room.storage && stored(room.storage) + stored(room.terminal) < ENERGY_MIN) return 'short of energy';
     return null;
 }
 // The first compound the home is short of against this player: { res, have, want }, or null.
@@ -96,7 +105,7 @@ function targets() {
     for (const name in Memory.badRooms || {}) {
         const { o: owner, t } = Memory.badRooms[name];
         if (!listed(owner) || Game.time - t > FRESH || attack.order(name) || held[name] !== undefined) continue;
-        if (state.done.some(d => d.target === name && Game.time - d.at < RETRY_AFTER)) continue;
+        if (state.done.some(d => d.target === name && Game.time - d.at < (d.held ? RETRY_HELD : RETRY_AFTER))) continue;
         if (!require('room.status').open(name)) continue;
         out.push({ name, owner });
     }

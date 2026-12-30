@@ -180,13 +180,15 @@ test('shard1/shard2 never expand; a room an expansion there already claimed is h
 
 // shardX W1N9 adopted the bait room E2N11 as a young room and sent it helpers and guards for days,
 // instead of rushing its own controller to RCL8.
-test('shardX: no room sponsors, a bait room is never adopted, and a support under way is dropped', () => {
+test('shardX: normal rooms sponsor and scout, a decoy never does; it is never adopted, and a support under way is dropped', () => {
     const { g, expansion } = setup();
     g.Game.shard = { name: 'shardX' };
-    g.Game.rooms.E10N10.terminal = undefined;
-    assert.deepEqual(plain(expansion.sponsors()), [], 'the sponsor-fit room sponsors nothing on shardX');
     g.Memory.bait = { rooms: { E11N10: { t: 'E11N10' } } };
+    g.Game.rooms.E11N10 = Object.assign({}, g.Game.rooms.E10N10, { name: 'E11N10' });
+    assert.deepEqual(plain(expansion.sponsors()), ['E10N10'], 'a decoy with a full base sponsors nothing');
+    assert.deepEqual(plain(expansion.scoutHomes()), ['E10N10']);
     g.Game.rooms.E11N10 = { name: 'E11N10', controller: { my: true, level: 3 }, find: () => [] };
+    g.Game.rooms.E10N10.terminal = { my: true };
     g.Memory.expansion = { next: 0, bad: {}, t: 'E11N10', sp: 'E10N10', st: 'develop', since: 1 };
     g.Game.creeps.h1 = { memory: { priority: 'helper', destination: 'E11N10', homeRoom: 'E10N10', path: ['E11N10'] } };
     g.Game.creeps.other = { memory: { priority: 'helper', destination: 'E11N10', homeRoom: 'E9N10' } };
@@ -197,9 +199,212 @@ test('shardX: no room sponsors, a bait room is never adopted, and a support unde
     assert.equal(g.Game.creeps.h1.memory.destination, 'E10N10', "the sponsor's helper goes home");
     assert.equal(g.Game.creeps.other.memory.destination, 'E11N10');
     assert.equal(expansion.spawnOrder('E10N10'), null, 'no more helpers or guards');
+    g.Memory.expansion.next = Infinity;
     g.Game.time = 100100;
     expansion.run();
     assert.equal(g.Memory.expansion.t, undefined, 'and it is not adopted again');
+    // Made a normal room: adopted.
+    delete g.Memory.bait.rooms.E11N10;
+    g.Game.time = 100200;
+    expansion.run();
+    assert.equal(g.Memory.expansion.t, 'E11N10');
+    assert.equal(g.Memory.expansion.sp, 'E10N10');
+});
+
+test('shardX: a room 2 away (room, decoy, new room) and next to a whitelisted player will do; next door to ours or to anyone else will not', () => {
+    const { g, expansion, candidate } = setup();
+    const ctx = { mine: ['E10N10'], me: 'me', bad: {} };
+    g.Memory.whiteList = ['Bezoka'];
+    g.Memory.expandIntel.E12N11 = { t: g.Game.time, o: 'Bezoka' };
+    assert.match(expansion.invalidReason('E12N10', candidate, ctx), /within 2 of our room/, 'elsewhere: as before');
+    g.Game.shard = { name: 'shardX' };
+    assert.equal(expansion.invalidReason('E12N10', candidate, ctx), null);
+    assert.match(expansion.invalidReason('E11N11', candidate, ctx), /within 1 of our room/, 'diagonal too');
+    assert.match(expansion.invalidReason('E12N10', { t: g.Game.time, n: 1 }, ctx), /fewer than 2 sources/);
+    g.Memory.expandIntel.E12N11.o = 'enemy';
+    assert.match(expansion.invalidReason('E12N10', candidate, ctx), /next to claimed E12N11/);
+});
+
+test('shardX: decoys are no rooms of ours to keep a distance from; the nearer our normal rooms and the more of them, the higher', () => {
+    const { g, expansion, candidate } = setup();
+    g.Game.shard = { name: 'shardX' };
+    delete g.Memory.expandIntel.E14N10;
+    g.Memory.expandIntel.E13N12 = Object.assign({}, candidate);
+    g.Memory.expandIntel.E12N8 = Object.assign({}, candidate);
+    g.Memory.bait = { rooms: { E11N8: { t: 'E10N10' } } };
+    g.Game.rooms.E11N8 = { name: 'E11N8', controller: { my: true, level: 3, owner: { username: 'me' } }, find: () => [] };
+    let list = expansion.candidates().filter(c => !c.reason);
+    assert.equal(list.map(c => c.room + ' ' + c.near).join(), 'E12N8 4,E13N12 3', 'beside a decoy: fine, and the nearer first');
+    // A second normal room near the farther one: two that can help beat one.
+    g.Game.rooms.E15N12 = { name: 'E15N12', controller: { my: true, level: 7, owner: { username: 'me' } }, find: () => [] };
+    list = expansion.candidates().filter(c => !c.reason);
+    assert.equal(list.map(c => c.room + ' ' + c.near).join(), 'E13N12 7,E12N8 6');
+});
+
+test('shardX: E26N31 and E29N33 go first, before the area is known; GCL counts every shard\'s rooms', () => {
+    const { g, h, expansion, candidate } = setup();
+    g.Game.shard = { name: 'shardX' };
+    const home = g.Game.rooms.E10N10;
+    g.Game.rooms = { E28N31: Object.assign(home, { name: 'E28N31', terminal: { my: true } }) };
+    g.Memory.roomCPU.E28N31 = g.Memory.roomCPU.E10N10;
+    g.Memory.expandIntel = {};
+    for (const name of expansion.around('E29N33', 1).concat(expansion.around('E31N31', 1))) g.Memory.expandIntel[name] = { t: g.Game.time };
+    g.Memory.expandIntel.E31N31 = Object.assign({}, candidate);
+    g.Memory.expandIntel.E29N33 = Object.assign({}, candidate);
+    h.load('system.shardX').homeCounts = () => [30, 9, undefined];
+    assert.equal(expansion.roomsOwned(), 40);
+    g.Game.time = 100001;
+    expansion.run();
+    assert.equal(g.Memory.expansion && g.Memory.expansion.t, undefined, 'GCL 40, all taken');
+    assert.ok(!g.Memory.expansion.scan, 'and no decoy to give one up: not even scanning');
+    // A decoy next door gives its slot up.
+    const gone = [];
+    g.Memory.bait = { rooms: { E29N34: { t: 'E29N36' } } };
+    g.Game.rooms.E29N34 = { name: 'E29N34', controller: { my: true, level: 4, owner: { username: 'me' }, unclaim: () => { gone.push('E29N34'); return g.OK; } }, find: () => [] };
+    g.Memory.expansion.next = 0;
+    expansion.run();
+    h.load('system.bait').leave();
+    assert.equal(gone.join(), 'E29N34');
+    assert.equal(g.Memory.expansion.t, 'E29N33');
+    // With a slot free, no decoy goes.
+    delete g.Memory.expansion.t;
+    g.Memory.bait.rooms.E29N34 = { t: 'E29N36' };
+    g.Game.gcl.level = 42;
+    g.Memory.expansion.next = 0;
+    expansion.run();
+    h.load('system.bait').leave();
+    assert.equal(gone.length, 1);
+    assert.equal(g.Memory.expansion.t, 'E29N33');
+    assert.equal(g.Memory.expansion.sp, 'E28N31');
+    assert.ok(g.Memory.expansion.cov < 50);
+});
+
+// shardX with three normal rooms able to sponsor, and candidates near them.
+function several(shard = 'shardX', { ema = 100, gcl = 40 } = {}) {
+    const s = setup({ ema, harasser: 0 }), { g, h, expansion, candidate } = s;
+    g.Game.shard = { name: shard };
+    h.load('system.shardX').homeCounts = () => [];
+    g.Game.gcl.level = gcl;
+    const fit = Object.assign(g.Game.rooms.E10N10, { terminal: { my: true } });
+    g.Game.rooms = {};
+    for (const name of ['E11N12', 'E16N12', 'E13N16']) {
+        g.Game.rooms[name] = Object.assign({}, fit, { name, controller: { my: true, level: 7, owner: { username: 'me' } } });
+        g.Memory.roomCPU[name] = { a: 5, n: 500, l: 1 };
+    }
+    delete g.Memory.roomCPU.E10N10;
+    g.Memory.expandIntel = {};
+    for (const name of expansion.around('E13N13', 9)) g.Memory.expandIntel[name] = { t: g.Game.time };
+    for (const name of ['E13N12', 'E18N12', 'E13N18', 'E11N17']) g.Memory.expandIntel[name] = Object.assign({}, candidate);
+    g.Game.creeps = {};
+    // Ticks until nothing more is started.
+    s.go = (n = 60) => { for (let i = 0; i < n; i++) { g.Game.time += 10; expansion.run(); } return plain(expansion.jobs()); };
+    return s;
+}
+
+test('shardX: several rooms are claimed and built at once, each from a sponsor of its own', () => {
+    const s = several(), { g, expansion } = s;
+    const under = s.go();
+    assert.equal(under.length, 3, 'as many as there are sponsors');
+    assert.equal(new Set(under.map(j => j.sp)).size, 3);
+    assert.equal(new Set(under.map(j => j.t)).size, 3);
+    for (const a of under) for (const b of under) if (a !== b) assert.ok(expansion.linear(a.t, b.t) > 1, 'never next door to each other');
+    for (const j of under) assert.deepEqual(plain(expansion.spawnOrder(j.sp)), { type: 'claim', target: j.t }, 'each sponsor its own');
+    // The second is claimed, the others go on; the first is lost to someone else.
+    const [first, second, third] = under;
+    expansion.claimed(second.t);
+    assert.equal(expansion.job(second.t).st, 'develop');
+    assert.equal(expansion.job(first.t).st, 'claim');
+    g.Game.rooms[second.t] = { name: second.t, controller: { my: true, level: 1, owner: { username: 'me' } }, find: () => [] };
+    g.Game.rooms[first.t] = { name: first.t, controller: { owner: { username: 'rival' } }, find: () => [] };
+    g.Memory.expansion.next = Infinity;
+    g.Game.time++;
+    expansion.run();
+    assert.deepEqual(plain(expansion.jobs()).map(j => [j.t, j.sp, j.st]), [[second.t, second.sp, 'develop'], [third.t, third.sp, 'claim']]);
+    assert.ok(g.Memory.expansion.bad[first.t]);
+    // The second stands on its own: only the third is left.
+    g.Game.rooms[second.t].terminal = { my: true };
+    g.Game.time++;
+    expansion.run();
+    assert.deepEqual(plain(expansion.jobs()).map(j => j.t), [third.t]);
+    assert.equal(g.Memory.expansion.more, undefined);
+});
+
+test('several rooms at once: only as many as GCL and the CPU of all of them grown up allow; elsewhere one at a time', () => {
+    // 3 rooms owned: rooms being claimed take their slots too.
+    assert.equal(several('shardX', { gcl: 5 }).go().length, 2);
+    // Cap 195.5: 183 + 5 for the next + 5 for each under way.
+    assert.equal(several('shardX', { ema: 183 }).go().length, 2);
+    const other = several('shard3');
+    for (const name of ['E21N12', 'E13N21']) other.g.Memory.expandIntel[name] = Object.assign({}, other.candidate);
+    assert.equal(other.expansion.candidates().filter(c => !c.reason).length, 2);
+    assert.equal(other.go().length, 1);
+});
+
+test('shardX: the scan goes on while rooms are built up; not without CPU to spare', () => {
+    const s = several(), { g, expansion } = s;
+    s.go();
+    assert.ok(g.Memory.expansion.scan > g.Game.time);
+    g.Memory.cpuGov.ema = 229;
+    s.go();
+    assert.equal(g.Memory.expansion.scan, undefined);
+    assert.equal(expansion.jobs().length, 3, 'those under way go on');
+});
+
+test('shardX: a scout goes to an unseen first pick from the nearest home, observer or not, while another room is built up', () => {
+    const { g, h, expansion } = setup();
+    g.Game.shard = { name: 'shardX' };
+    h.load('system.reachability').reachable = () => true;
+    const fit = g.Game.rooms.E10N10;
+    g.Game.rooms = {};
+    for (const name of ['E28N31', 'E19N44']) g.Game.rooms[name] = Object.assign({}, fit, { name });
+    g.Memory.observerList = { E28N31: ['o'] };
+    g.Memory.expandIntel = {};
+    for (const name of expansion.around('E29N33', 1).concat('E29N33')) if (name !== 'E28N33' && name !== 'E29N33') g.Memory.expandIntel[name] = { t: g.Game.time };
+    g.Memory.expansion = { next: Infinity, bad: {}, t: 'E26N31', sp: 'E28N31', st: 'develop', since: 1, scan: g.Game.time + 500 };
+    assert.deepEqual(plain(expansion.burstScoutTargets('E19N44')), [], 'not the nearest home');
+    assert.deepEqual(plain(expansion.burstScoutTargets('E28N31')).sort(), ['E28N33', 'E29N33']);
+    g.Game.time += 20;
+    g.Game.creeps = { s: { memory: { priority: 'farScout', homeRoom: 'E28N31', targets: ['E29N33'] } } };
+    assert.deepEqual(plain(expansion.burstScoutTargets('E28N31')), [], 'one at a time');
+    g.Game.creeps = {};
+    g.Memory.expandIntel.E29N33 = g.Memory.expandIntel.E28N33 = { t: g.Game.time };
+    g.Game.time += 20;
+    assert.deepEqual(plain(expansion.burstScoutTargets('E28N31')), [], 'seen');
+});
+
+test('expansion() between ticks: the CPU line uses the averages kept in heap; valid and ruled-out rooms apart', () => {
+    const { g, h, expansion, candidate } = setup();
+    g.Game.shard = { name: 'shardX' };
+    let text = '';
+    g.console = { log: t => { text += t; } };
+    g.Memory.expandIntel.E13N10 = Object.assign({}, candidate, { r: 'KyberPrizrak' });
+    h.load('runtime.heapMemory').detach();
+    assert.equal(g.Memory.roomCPU, undefined);
+    assert.equal(expansion.report(), '1 valid candidates');
+    assert.match(text, /\(1 rooms, .*: room to expand/);
+    assert.match(text, /Valid candidates \(1\), best first:\n {2}E14N10: score/);
+    assert.match(text, /ruled out for now \(1;[^\n]*\n {2}E13N10: reserved by KyberPrizrak/);
+    assert.match(text, /First picks not scouted yet: E26N31, E29N33/);
+    assert.equal(g.Memory.roomCPU, undefined, 'and off Memory again');
+});
+
+test('shardX: a far decoy on the FIRST list stays as a normal room when the rules allow it, no other does', () => {
+    const { g, expansion } = setup();
+    g.Game.shard = { name: 'shardX' };
+    g.Memory.whiteList = ['Bezoka'];
+    g.Memory.expandIntel = { E26N32: { t: g.Game.time, o: 'Bezoka' } };      // the rest unscouted: no matter, it is ours
+    const at = (x, y) => ({ pos: { x, y } });
+    const held = name => { g.Game.rooms[name] = { name, controller: { my: true, level: 3, owner: { username: 'me' }, pos: { x: 25, y: 10 } },
+        find: t => (t === g.FIND_SOURCES ? [at(10, 30), at(40, 30)] : t === g.FIND_MINERALS ? [at(20, 40)] : []) }; };
+    held('E26N31'); held('E17N44');
+    assert.equal(expansion.takeOver('E26N31', ['E28N31']), true);
+    assert.equal(expansion.takeOver('E17N44', ['E19N44']), false);
+    assert.equal(expansion.takeOver('E26N31', ['E27N31']), false, 'next door to a real room');
+    g.Memory.expandIntel.E26N32.o = 'enemy';
+    assert.equal(expansion.takeOver('E26N31', ['E28N31']), false, 'next door to an enemy');
+    g.Memory.expandIntel.E26N32.o = 'Bezoka';
+    g.Memory.settings = { autoExpand: false };
+    assert.equal(expansion.takeOver('E26N31', ['E28N31']), false, 'expansion switched off');
 });
 
 test('scouting starts at RCL6 whatever is stored; a claim waits for a fit sponsor', () => {

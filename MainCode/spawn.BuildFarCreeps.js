@@ -361,7 +361,23 @@ function nodeJob(thisRoom, controlledCreeps, Flag25, Flag50) {
 // A remote whose controller a reserver found walled off (creep.farMining notes remoteIntel cw):
 // the next reserver comes with an ATTACK part to break through (creep.breach). Kept WALLED_TTL.
 const WALLED_TTL = 20000;
+// Or seen to be now: walls or someone's ramparts on every open tile round it (shardX decoys we unclaimed keep the walls
+// their creeps put up), so the first reserver comes with the ATTACK part already.
+function walledNow(roomName) {
+    const room = Game.rooms[roomName], c = room && room.controller;
+    if (!c || !c.pos || !room.getTerrain) return false;
+    const near = runtimeCache.find(room, FIND_STRUCTURES).filter(s => s.pos && Math.abs(s.pos.x - c.pos.x) <= 1 && Math.abs(s.pos.y - c.pos.y) <= 1);
+    const barrier = require('creep.breach').barrier;
+    if (!near.some(barrier)) return false;
+    const terrain = room.getTerrain();
+    for (let x = c.pos.x - 1; x <= c.pos.x + 1; x++) for (let y = c.pos.y - 1; y <= c.pos.y + 1; y++) {
+        if ((x === c.pos.x && y === c.pos.y) || terrain.get(x, y) & TERRAIN_MASK_WALL) continue;
+        if (!near.some(s => s.pos.x === x && s.pos.y === y && (barrier(s) || OBSTACLE_TYPES.includes(s.structureType)))) return false;
+    }
+    return true;
+}
 function controllerWalled(roomName) {
+    if (walledNow(roomName)) return true;
     const intel = Memory.remoteIntel && Memory.remoteIntel[roomName];
     return !!(intel && intel.cw && Game.time - intel.cw < WALLED_TTL);
 }
@@ -619,6 +635,7 @@ spawn_BuildFarCreeps.getMuleBuild = getMuleBuild;   // exposed for tests
 spawn_BuildFarCreeps.guardBodyFor = guardBodyFor;
 spawn_BuildFarCreeps.guardPlanFor = guardPlanFor;
 spawn_BuildFarCreeps.getClaimerBuild = getClaimerBuild;
+spawn_BuildFarCreeps.controllerWalled = controllerWalled;
 spawn_BuildFarCreeps.depositMinerBody = depositMinerBody;
 spawn_BuildFarCreeps.nodeJob = nodeJob;
 module.exports = spawn_BuildFarCreeps;

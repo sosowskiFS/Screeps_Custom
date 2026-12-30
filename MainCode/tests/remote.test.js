@@ -271,6 +271,79 @@ test('nodes are staffed without flags: a miner, the mules its trip needs, the re
     assert.equal(far.nodeJob(room, creeps, false, true) && far.nodeJob(room, creeps, false, true).role, 'farGuard', 'the first two nodes survive a 50mCap');
 });
 
+test('a remote a whitelisted player reserves, owns or works is left to them: out of the plan, creeps recalled, nothing sent', () => {
+    for (const how of ['reserves', 'owns', 'works']) {
+        const { h, g, home, intel, remote } = world();
+        g.Game.time = 5000;
+        g.Memory.whiteList = ['Bezoka'];
+        g.Memory.FarRoomsUnderAttack = ['E6N5']; g.Memory.FarClaimerNeeded = { E6N5: true };
+        g.Memory.remoteLost = { E6N5: { h: 'E5N5', by: 'rival', t: 4990 } };
+        intel('E6N5', [['a', 10, 10]]); intel('E5N6', [['c', 20, 20]]);
+        remote.planHome(home);
+        const rooms = () => plain(g.Memory.remotePlan.E5N5.list).map(e => e.r).sort().join();
+        assert.equal(rooms(), 'E5N6,E6N5');
+        const c = { pos: { x: 40, y: 40 } };
+        if (how === 'reserves') c.reservation = { username: 'Bezoka', ticksToEnd: 3000 };
+        if (how === 'owns') c.owner = { username: 'Bezoka' };
+        const miner = { owner: { username: 'Bezoka' }, pos: { x: 11, y: 10 }, body: [{ type: g.WORK, hits: 100 }] };
+        const room = g.Game.rooms.E6N5 = { name: 'E6N5', controller: c,
+            find: t => (t === g.FIND_HOSTILE_CREEPS && how === 'works' ? [miner] : t === g.FIND_SOURCES ? [{ id: 'a', pos: { x: 10, y: 10 } }] : []) };
+        const reserver = { name: 'r', memory: { priority: 'farClaimer', destination: 'E6N5', homeRoom: 'E5N5', node: { id: 'a', r: 'E6N5', x: 10, y: 10 } }, room,
+            ticksToLive: 500, attackController: () => assert.fail('never worn down'), reserveController: () => assert.fail('never reserved'), suicide() {}, travelTo() {} };
+        let recalled = 0;
+        h.load('creep.recall').recall = () => { recalled++; };
+        remote.inspectRoom(room);
+        assert.equal(rooms(), 'E5N6', how);
+        assert.equal(g.Memory.FarRoomsUnderAttack.length, 0, 'no guards');
+        assert.equal(g.Memory.FarClaimerNeeded.E6N5, undefined, 'no reserver');
+        assert.equal(g.Memory.remoteLost.E6N5, undefined, 'no harasser');
+        assert.equal(remote.isDisabled('E6N5'), false);
+        remote.planHome(home);
+        assert.equal(rooms(), 'E5N6', 'nor planned again');
+        assert.equal(remote.cutOff(reserver), true, 'its miners and haulers go home');
+        h.load('creep.farMining').run(reserver);
+        assert.equal(recalled, 2);
+    }
+    // One of theirs passing through a room we reserved, or an enemy's reservation: as before.
+    const { g, remote } = world();
+    g.Memory.whiteList = ['Bezoka'];
+    g.Game.rooms.E6N5 = { name: 'E6N5', controller: { pos: { x: 40, y: 40 }, reservation: { username: 'Montblanc' } },
+        find: () => [{ owner: { username: 'Bezoka' }, pos: { x: 11, y: 10 }, body: [{ type: g.WORK, hits: 100 }] }] };
+    assert.equal(remote.ceded('E6N5'), false);
+    g.Game.time++;
+    g.Game.rooms.E6N5 = { name: 'E6N5', controller: { pos: { x: 40, y: 40 }, reservation: { username: 'rival' } }, find: () => [] };
+    assert.equal(remote.ceded('E6N5'), false);
+});
+
+test('a controller walled in all round: the reserver comes with an ATTACK part, and one without goes at once', () => {
+    const { h, g } = world();
+    g.OBSTACLE_TYPES = ['constructedWall', 'spawn', 'extension'];
+    g.TERRAIN_MASK_WALL = 1;
+    const far = h.load('spawn.BuildFarCreeps');
+    const at = (x, y, type) => ({ structureType: type, pos: { x, y }, hits: 2100 });
+    // Terrain walls but for 21,20 and 21,21.
+    const structures = [at(21, 20, g.STRUCTURE_WALL)];
+    const c = { pos: { x: 20, y: 20 } };
+    const room = g.Game.rooms.E6N5 = { name: 'E6N5', controller: c, getTerrain: () => ({ get: (x, y) => (x === 21 && y >= 20 ? 0 : 1) }),
+        find: t => (t === g.FIND_STRUCTURES ? structures.slice() : []) };
+    assert.equal(far.controllerWalled('E6N5'), false, 'a way in at 21,21');
+    g.Game.time++;
+    structures.push(at(21, 21, g.STRUCTURE_WALL));
+    assert.equal(far.controllerWalled('E6N5'), true);
+    assert.equal(far.controllerWalled('E9N9'), false, 'not in sight, nothing noted');
+    // One already there with nothing to break it.
+    g.Memory.whiteList = [];
+    h.load('combat.tactics').avoidDanger = () => false;
+    h.load('creep.breach').breach = creep => { creep.memory.breachId = 'w'; return false; };
+    const calls = [];
+    const creep = { name: 'r', room, memory: { priority: 'farClaimer', destination: 'E6N5', homeRoom: 'E5N5' }, ticksToLive: 400, pos: { x: 30, y: 30 }, saying: undefined,
+        reserveController: () => g.ERR_NOT_IN_RANGE, suicide: () => calls.push('suicide'), travelTo: () => calls.push('travel') };
+    h.load('traveler').Traveler.talkers = () => [];
+    h.load('creep.farMining').run(creep);
+    assert.equal(calls.join(), 'suicide');
+    assert.equal(g.Memory.remoteIntel.E6N5.cw, g.Game.time);
+});
+
 test('alerts are forgotten 3,000 quiet ticks on, seen or not; old long back-offs are cut to MAX_HOLD', () => {
     const h = harness(), g = h.context;
     h.load('runtime.memory').ensureInitialized();

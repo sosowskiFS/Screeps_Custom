@@ -36,6 +36,19 @@
 // candidates are not ranked below farther ones past 3 rooms, while rooms with an exit onto a highway and
 // rooms near a crossroads (trader terminal) rank higher; and support for a new room ends once it
 // stands on its own (RCL3, a spawn and a tower), not at its terminal, so the next claim follows.
+//
+// shardX (SHARDX below, from 2026-12-30): its own normal rooms sponsor and scout; its decoys (system.bait) never do,
+// and count as no rooms of ours in the rules. A candidate may stand 2 rooms from a normal room of ours (room, decoy,
+// new room: SPACING 1 rules out only the 8 rooms round one), and a whitelisted player's room next door is fine. Nearer
+// is better there, not farther: every normal room of ours within NEAR_RANGE counts, the more the nearer it is, so
+// neighbours can help defend the new one (proximity). FIRST rooms go first while the rules allow them, without waiting
+// for the area to be known. GCL is counted over every shard; with none left, a decoy beside the chosen room (else the
+// lowest) is unclaimed for it (system.bait dropFor). Rooms supplied from the other shards (system.shardX
+// targets) are left to them. Several rooms are claimed and built at once (JOBS), each from a sponsor of its own, while
+// GCL, a free sponsor and the CPU for all of them grown up allow; the scan goes on meanwhile.
+//
+// A room under way is a job { t, sp, st, since, guardTrip }: the first is Memory.expansion itself, the others are in
+// Memory.expansion.more (jobs()).
 const roomCpu = require('runtime.roomCpu');
 const reachability = require('system.reachability');
 const badRooms = require('system.badRooms');
@@ -78,12 +91,24 @@ const SEASON = {
     HIGHWAY_BONUS: 3, CORNER_RANGE: 2, CORNER_WEIGHT: 3,
 };
 
+const SHARDX = { SPACING: 1, COVERAGE: 0.5, SCAN_PATIENCE: 5000, NEAR_RANGE: 5, NEAR_WEIGHT: 1, JOBS: Infinity };
+// Rooms to take before any other candidate, per shard, as long as every rule holds for them. One held as a decoy
+// no decoy may stand in any more is taken over as it is (takeOver).
+const FIRST = { shardX: ['E26N31', 'E29N33'] };
+
 function season() {
     return require('runtime.world').isSeason();
 }
-// The setting in force: the season's where it has one.
+function onShardX() {
+    return !!Game.shard && Game.shard.name === 'shardX';
+}
+function firstPicks() {
+    return FIRST[Game.shard && Game.shard.name] || [];
+}
+// The setting in force: the season's or shardX's where it has one.
 function setting(name, normal) {
-    return season() && SEASON[name] !== undefined ? SEASON[name] : normal;
+    const own = season() ? SEASON : onShardX() ? SHARDX : {};
+    return own[name] !== undefined ? own[name] : normal;
 }
 
 // ---------------------------------------------------------------- rooms and coordinates
@@ -118,6 +143,38 @@ function around(name, range) {
 
 function state() {
     return Memory.expansion || (Memory.expansion = { next: 0, bad: {} });
+}
+
+// The rooms under way (see the header), and one of them by its room.
+const JOB_KEYS = ['t', 'sp', 'st', 'since', 'guardTrip'];
+function jobs() {
+    const s = Memory.expansion;
+    return !s ? [] : (s.t ? [s] : []).concat(s.more || []);
+}
+function job(roomName) {
+    return jobs().find(j => j.t === roomName);
+}
+function addJob(entry) {
+    const s = state();
+    if (!s.t) {
+        delete s.guardTrip;
+        return Object.assign(s, entry);
+    }
+    (s.more || (s.more = [])).push(entry);
+    return entry;
+}
+function dropJob(j) {
+    const s = state();
+    if (j !== s) s.more = s.more.filter(o => o !== j);
+    else {
+        for (const key of JOB_KEYS) delete s[key];
+        if (s.more && s.more.length) Object.assign(s, s.more.shift());
+    }
+    if (s.more && !s.more.length) delete s.more;
+}
+// Jobs whose room is not ours yet: each needs a GCL slot of its own.
+function pendingClaims() {
+    return jobs().filter(j => { const r = Game.rooms[j.t]; return !(r && r.controller && r.controller.my); }).length;
 }
 
 function intelTable() {
@@ -167,6 +224,35 @@ function myRooms() {
     return out;
 }
 
+// Our rooms run as normal ones: all but the shardX decoys (system.bait).
+function normalRooms() {
+    const bait = require('system.bait');
+    return myRooms().filter(name => !bait.isBait(name));
+}
+// ...and the shardX targets, held or being reclaimed: what a new room keeps its distance from.
+function settledRooms() {
+    const out = new Set(normalRooms());
+    if (onShardX()) for (const t of require('system.shardX').targets()) out.add(t.r);
+    return Array.from(out);
+}
+
+// Rooms owned against the GCL. shardX adds the other shards' (their InterShardMemory reports) and its targets lost
+// for now, which are reclaimed.
+function roomsOwned() {
+    const own = myRooms();
+    if (!onShardX()) return own.length;
+    const shardX = require('system.shardX');
+    return shardX.homeCounts().reduce((n, c) => n + (c || 0), own.length + shardX.targets().filter(t => !own.includes(t.r)).length);
+}
+// Those being claimed count too.
+function gclFull() {
+    return roomsOwned() + pendingClaims() >= ((Game.gcl && Game.gcl.level) || 0);
+}
+// No slot for another room, not even a decoy's (shardX: dropFor).
+function noSlot() {
+    return gclFull() && !(onShardX() && require('system.bait').held().length > 0);
+}
+
 // ---------------------------------------------------------------- CPU budget
 
 const HARASSER_KEY = '~harasser';
@@ -176,22 +262,23 @@ function budget() {
     const gov = Memory.cpuGov;
     const shard = gov && gov.ema > 0 ? gov.ema : (Memory.CPUAverages && Memory.CPUAverages.TotalCPU ? Memory.CPUAverages.TotalCPU.CPU : 0);
     const harasser = roomCpu.average(HARASSER_KEY);
-    const target = state().t;
+    const under = new Set(jobs().map(j => j.t));
     let sum = 0, count = 0, samples = Infinity;
     const table = Memory.roomCPU || {};
-    for (const name of myRooms()) {
+    for (const name of normalRooms()) {
         const entry = table[name];
-        if (!entry || name === target) continue;
+        if (!entry || under.has(name)) continue;
         sum += entry.a;
         count++;
         samples = Math.min(samples, entry.n);
     }
     const avgRoom = count ? sum / count : 0;
     const overhead = Math.max(0, shard - harasser - sum);
-    const projected = shard - harasser + avgRoom;
+    // The next room, and those under way, which will cost as much as the others once grown.
+    const projected = shard - harasser + avgRoom * (1 + under.size);
     const ready = count > 0 && samples >= MIN_SAMPLES && shard > 0;
     return {
-        limit, shard: round(shard), harasser: round(harasser), rooms: count, avgRoom: round(avgRoom),
+        limit, shard: round(shard), harasser: round(harasser), rooms: count, building: under.size, avgRoom: round(avgRoom),
         overhead: round(overhead), projected: round(projected), cap: round(limit * CPU_MARGIN),
         allowed: ready && projected <= limit * CPU_MARGIN,
     };
@@ -210,12 +297,9 @@ function sponsorFit(room) {
         room.find(FIND_MY_SPAWNS).length > 0);
 }
 
-// shardX rooms sponsor nobody: every spare unit goes into the target's own controller (rushing it
-// to RCL8), and the shard's other rooms are decoys run by system.bait. W1N9 adopted the bait room
-// E2N11 as a young room (no terminal) and sent it helpers and guards for days.
+// Never a decoy (system.bait), whatever it has built.
 function sponsors() {
-    if (Game.shard.name === 'shardX') return [];
-    return myRooms().filter(name => sponsorFit(Game.rooms[name]));
+    return normalRooms().filter(name => sponsorFit(Game.rooms[name]));
 }
 
 // Homes that scout for expansion candidates: RCL6+ with a storage, whatever it holds (Seasonal
@@ -227,8 +311,7 @@ function scoutFit(room) {
 }
 
 function scoutHomes() {
-    if (Game.shard.name === 'shardX') return [];   // shardX grows from its bait rooms (system.shardX promoteBait)
-    return myRooms().filter(name => scoutFit(Game.rooms[name]));
+    return normalRooms().filter(name => scoutFit(Game.rooms[name]));
 }
 
 // Share of the rooms within SEARCH_RANGE of these homes that are known (scouted, or unclaimable by
@@ -246,10 +329,12 @@ function coverage(homes) {
     return { known: n, total: seen.size, share: seen.size ? n / seen.size : 1 };
 }
 
-// A support already under way on shardX (or for a bait room) is dropped, and its helpers go home
-// to work there.
+// Not ours to support: a decoy (W1N9 adopted the bait room E2N11 as a young room and sent it helpers and guards for
+// days), or a shardX target, supported from the other shards (system.shardX). One under way is dropped, and its
+// helpers go home to work there.
 function unsupported(roomName) {
-    return Game.shard.name === 'shardX' || require('system.bait').isBait(roomName);
+    return require('system.bait').isBait(roomName) ||
+        (onShardX() && require('system.shardX').targets().some(t => t.r === roomName));
 }
 
 function recallHelpers(target, home) {
@@ -286,27 +371,32 @@ function pickSponsor(target, list = sponsors()) {
 
 // ---------------------------------------------------------------- intel
 
-function record(room) {
-    if (room.controller && room.controller.my) return;
+// What the rules and the planner check go by. Positions only where a base could go (nobody else's, 2+ sources).
+function describe(room) {
     const c = room.controller;
     const sources = room.find(FIND_SOURCES);
     const entry = { t: Game.time };
     if (sources.length) entry.n = sources.length;
     if (room.find(FIND_STRUCTURES, { filter: { structureType: STRUCTURE_KEEPER_LAIR } }).length) entry.k = 1;
     if (c) {
-        if (c.owner) entry.o = c.owner.username;
+        if (c.owner && !c.my) entry.o = c.owner.username;
         if (c.reservation) entry.r = c.reservation.username;
-        if (!c.owner && sources.length >= 2) {
+        if (!entry.o && sources.length >= 2) {
             entry.c = [c.pos.x, c.pos.y];
             entry.s = sources.map(s => [s.pos.x, s.pos.y]);
             const mineral = room.find(FIND_MINERALS)[0];
             if (mineral) entry.m = [mineral.pos.x, mineral.pos.y];
-            const old = intelTable()[room.name];
+            const old = Memory.expandIntel && Memory.expandIntel[room.name];
             // Layout depends on terrain and these positions only: keep a finished plan check.
             if (old && old.p !== undefined && old.c && old.c[0] === entry.c[0] && old.c[1] === entry.c[1]) entry.p = old.p;
         }
     }
-    intelTable()[room.name] = entry;
+    return entry;
+}
+
+function record(room) {
+    if (room.controller && room.controller.my) return;
+    intelTable()[room.name] = describe(room);
 }
 
 function fresh(entry, age = INTEL_REFRESH) {
@@ -369,15 +459,17 @@ function invalidReason(name, entry, ctx) {
     if (entry.k) return 'source keepers';
     if (entry.r && entry.r !== ctx.me) return 'reserved by ' + entry.r;
     if (ctx.bad[name] !== undefined && Game.time - ctx.bad[name] < FAIL_COOLDOWN) return 'failed recently';
+    const spacing = setting('SPACING', SPACING);
     for (const own of ctx.mine) {
-        if (linear(own, name) <= SPACING) return 'within ' + SPACING + ' of our room ' + own;
+        if (linear(own, name) <= spacing) return 'within ' + spacing + ' of our room ' + own;
     }
-    for (const near of around(name, SPACING)) {
+    // On shardX a whitelisted neighbour is as good as none.
+    if (!onShardX()) for (const near of around(name, SPACING)) {
         const owner = ownerOf(near);
         if (owner && owner !== ctx.me && friendly(owner)) return 'within ' + SPACING + ' of whitelisted ' + near;
     }
     for (const next of around(name, 1)) {
-        if (!known(next)) return 'neighbour ' + next + ' not scouted';
+        if (!known(next) && !ctx.unseen) return 'neighbour ' + next + ' not scouted';
         const owner = ownerOf(next);
         if (badRooms.isBad(next) || (owner && owner !== ctx.me && !friendly(owner))) return 'next to claimed ' + next;
     }
@@ -431,12 +523,21 @@ function seasonBonus(name) {
     return { highway: onHighway, corner, bonus: (onHighway ? SEASON.HIGHWAY_BONUS : 0) + near };
 }
 
+// Our normal rooms near enough to help defend this one: 4 for one 2 rooms away, 3 for 3 away... 1 for 5, added up.
+function proximity(name, mine) {
+    return mine.reduce((sum, own) => sum + Math.max(0, SHARDX.NEAR_RANGE + 1 - linear(own, name)), 0);
+}
+
 function score(name, mine) {
     let distance = Infinity;
     for (const own of mine) distance = Math.min(distance, linear(own, name));
     if (!isFinite(distance)) distance = 0;
     const remote = remotePotential(name);
     const out = { distance, remote, score: DISTANCE_WEIGHT * Math.min(distance, setting('DISTANCE_CAP', SEARCH_RANGE)) + REMOTE_WEIGHT * remote };
+    if (onShardX()) {
+        out.near = proximity(name, mine);
+        out.score = SHARDX.NEAR_WEIGHT * out.near + REMOTE_WEIGHT * remote;
+    }
     if (season()) {
         const extra = seasonBonus(name);
         out.highway = extra.highway;
@@ -476,8 +577,10 @@ function planCheck(name, entry) {
 
 // All rooms with intel, valid or not, ranked (valid first, by score).
 function candidates() {
-    const ctx = { mine: myRooms(), me: myName(), bad: state().bad || {} };
-    if (state().t) ctx.mine.push(state().t);
+    const ctx = { mine: settledRooms(), me: myName(), bad: state().bad || {} };
+    const first = firstPicks();
+    const rank = c => (c.reason ? 2 : first.includes(c.room) ? 0 : 1);
+    for (const j of jobs()) if (!ctx.mine.includes(j.t)) ctx.mine.push(j.t);
     const out = [];
     const table = Memory.expandIntel || {};
     for (const name in table) {
@@ -486,8 +589,19 @@ function candidates() {
         const reason = invalidReason(name, entry, ctx);
         out.push(Object.assign({ room: name, reason }, reason ? { score: -1 } : score(name, ctx.mine)));
     }
-    out.sort((a, b) => (a.reason ? 1 : 0) - (b.reason ? 1 : 0) || b.score - a.score);
+    out.sort((a, b) => rank(a) - rank(b) || b.score - a.score);
     return out;
+}
+
+// A decoy of ours that may be none any more (system.bait release; real: our real rooms): may it stay as a normal
+// room? Only one of the FIRST rooms, by the same rules as a claim, but for neighbours nobody has scouted yet (it is
+// ours already). adoptYoungRoom then finds it a sponsor. Unclaimed and claimed again, it would lose its levels.
+function takeOver(name, real) {
+    const room = Game.rooms[name];
+    if (!enabled() || !firstPicks().includes(name) || !room || !room.controller || !room.controller.my) return false;
+    const entry = describe(room);
+    if (invalidReason(name, entry, { mine: real, me: myName(), bad: {}, unseen: true })) return false;
+    return entry.p === undefined ? planCheck(name, entry) : entry.p === 1;
 }
 
 // ---------------------------------------------------------------- scanning requests
@@ -555,10 +669,30 @@ const BURST_SCOUTS = 4;
 const BURST_ROOMS = 5;
 const BURST_EVERY = 20;
 const burstTick = Object.create(null);   // heap: home -> tick a burst scout was last ordered
+// The FIRST rooms and their neighbours nobody has seen: one scout from the nearest home, observer or not, a room
+// under way or not. An observer's looks go to its remotes on alert and its sweep before expansion's: shardX E28N31's
+// never got to E29N33, 2 rooms away.
+function firstScoutTargets(home) {
+    for (const pick of firstPicks()) {
+        if (job(pick) || (Game.rooms[pick] && Game.rooms[pick].controller && Game.rooms[pick].controller.my)) continue;
+        const rooms = [pick].concat(around(pick, 1)).filter(name => !known(name));
+        if (!rooms.length) continue;
+        const near = scoutHomes().filter(name => reachability.reachable(name, pick)).sort((a, b) => linear(a, pick) - linear(b, pick))[0];
+        if (near !== home) continue;
+        if (Object.values(Game.creeps).some(c => c.memory && c.memory.priority === 'farScout' && (c.memory.targets || []).some(r => rooms.includes(r)))) continue;
+        return walkOrder(home, rooms);
+    }
+    return [];
+}
 function burstScoutTargets(home) {
     if (Game.time % BURST_EVERY !== 0 || burstTick[home] === Game.time) return [];
+    const wanted = scanning() ? firstScoutTargets(home) : [];
+    if (wanted.length) {
+        burstTick[home] = Game.time;
+        return wanted;
+    }
     if (!scanning() || hasObserver(home) || !scoutFit(Game.rooms[home])) return [];
-    if (state().t || myRooms().length >= ((Game.gcl && Game.gcl.level) || 0)) return [];
+    if (jobs().length >= setting('JOBS', 1) || noSlot()) return [];
     const first = blockers();
     if (!first.size) return [];
     const scouts = Object.values(Game.creeps).filter(c => c.memory && c.memory.priority === 'farScout');
@@ -591,22 +725,14 @@ function walkOrder(home, rooms) {
 // ---------------------------------------------------------------- state machine
 
 function start(target, sponsor) {
-    const s = state();
-    s.t = target;
-    s.sp = sponsor;
-    s.st = 'claim';
-    s.since = Game.time;
+    addJob({ t: target, sp: sponsor, st: 'claim', since: Game.time });
     console.log('[expansion] claiming ' + target + ' from ' + sponsor);
 }
 
-function finish(message) {
-    const s = state();
-    console.log('[expansion] ' + s.t + ': ' + message);
-    delete s.t;
-    delete s.sp;
-    delete s.st;
-    delete s.since;
-    s.next = Game.time + setting('EVAL_EVERY', EVAL_EVERY);
+function finish(j, message) {
+    console.log('[expansion] ' + j.t + ': ' + message);
+    dropJob(j);
+    state().next = Game.time + setting('EVAL_EVERY', EVAL_EVERY);
 }
 
 // Seasonal World: a claimed room stands on its own (support ends, the next claim may follow) at
@@ -617,71 +743,78 @@ function onOwn(room) {
         room.find(FIND_MY_STRUCTURES, { filter: { structureType: STRUCTURE_TOWER } }).length > 0;
 }
 
-function fail(reason) {
+function fail(j, reason) {
     const s = state();
     if (!s.bad) s.bad = {};
-    s.bad[s.t] = Game.time;
-    finish('abandoned (' + reason + ')');
+    s.bad[j.t] = Game.time;
+    finish(j, 'abandoned (' + reason + ')');
 }
 
 // The claimer reports back (creep.claimer).
 function claimed(roomName) {
-    const s = state();
-    if (s.t !== roomName) return;
-    s.st = 'develop';
-    s.since = Game.time;
-    console.log('[expansion] ' + roomName + ' claimed; helpers from ' + s.sp + ' until it has a terminal');
+    const j = job(roomName);
+    if (!j) return;
+    j.st = 'develop';
+    j.since = Game.time;
+    console.log('[expansion] ' + roomName + ' claimed; helpers from ' + j.sp + ' until it has a terminal');
 }
 
 function claimFailed(roomName, code) {
-    const s = state();
-    if (s.t !== roomName || s.st !== 'claim') return;
+    const j = job(roomName);
+    if (!j || j.st !== 'claim') return;
     // A second claimer finding the room already ours is not a failure.
     const room = Game.rooms[roomName];
     if (room && room.controller && room.controller.my) return;
     if (code === ERR_GCL_NOT_ENOUGH) {
+        // Fewer slots than the other shards' reports said: a decoy's, and the next claimer tries again.
+        if (onShardX() && require('system.bait').dropFor(roomName)) return;
         const backoff = setting('GCL_BACKOFF', GCL_BACKOFF);
-        s.gcl = Game.time + backoff;
-        finish('GCL too low, waiting ' + backoff + ' ticks');
+        state().gcl = Game.time + backoff;
+        finish(j, 'GCL too low, waiting ' + backoff + ' ticks');
     } else {
-        fail('claim refused: ' + code);
+        fail(j, 'claim refused: ' + code);
     }
 }
 
-function progress() {
-    const s = state();
-    if (unsupported(s.t)) {
-        if (s.sp) recallHelpers(s.t, s.sp);
-        return finish('dropped (shardX: no sponsored development, bait rooms run on their own)');
+// The sponsors not building up another room.
+function freeSponsors(except) {
+    const busy = new Set(jobs().filter(j => j !== except).map(j => j.sp));
+    return sponsors().filter(name => !busy.has(name));
+}
+
+function progress(j) {
+    if (unsupported(j.t)) {
+        if (j.sp) recallHelpers(j.t, j.sp);
+        return finish(j, 'dropped (a decoy, or a room supplied from the other shards)');
     }
-    const room = Game.rooms[s.t];
-    if (s.st === 'claim') {
-        if (room && room.controller && room.controller.my) return claimed(s.t);
-        if (room && room.controller && room.controller.owner) return fail('claimed by ' + room.controller.owner.username);
+    const room = Game.rooms[j.t];
+    if (j.st === 'claim') {
+        if (room && room.controller && room.controller.my) return claimed(j.t);
+        if (room && room.controller && room.controller.owner) return fail(j, 'claimed by ' + room.controller.owner.username);
         if (room && room.controller && room.controller.reservation && room.controller.reservation.username !== myName()) {
-            return fail('reserved by ' + room.controller.reservation.username);
+            return fail(j, 'reserved by ' + room.controller.reservation.username);
         }
         // Timed out only while no claimer is on its way: E25N43 (shard3) was dropped on the tick
         // its claimer claimed it, and then got no helpers.
-        if (Game.time - s.since > CLAIM_TIMEOUT && !claimerFor(s.t)) return fail('claim timed out');
-    } else if (s.st === 'develop') {
+        if (Game.time - j.since > CLAIM_TIMEOUT && !claimerFor(j.t)) return fail(j, 'claim timed out');
+    } else if (j.st === 'develop') {
         if (!room || !room.controller || !room.controller.my) {
             // Just "claimed" and nobody owns it: the claim never went through (a claimer that died on its claim
             // tick). Back to claiming, no failure. shardSeason E21S23 was marked lost and barred for 100,000 ticks.
-            if (Game.time - s.since < CLAIM_CONFIRM && room && room.controller && !room.controller.owner) {
-                s.st = 'claim';
-                s.since = Game.time;
+            if (Game.time - j.since < CLAIM_CONFIRM && room && room.controller && !room.controller.owner) {
+                j.st = 'claim';
+                j.since = Game.time;
                 return;
             }
-            return fail('room lost');
+            return fail(j, 'room lost');
         }
-        if (room.terminal && room.terminal.my) return finish('terminal built, the room develops itself now');
-        if (onOwn(room)) return finish('RCL' + room.controller.level + ' with a spawn and a tower, the room develops itself now');
+        if (room.terminal && room.terminal.my) return finish(j, 'terminal built, the room develops itself now');
+        if (onOwn(room)) return finish(j, 'RCL' + room.controller.level + ' with a spawn and a tower, the room develops itself now');
     }
     // Keep a fit sponsor (the old one may have come under attack or run low).
-    if (Game.time % 100 === 0 && !sponsorFit(Game.rooms[s.sp])) {
-        const next = pickSponsor(s.t);
-        if (next) s.sp = next;
+    if (Game.time % 100 === 0 && !sponsorFit(Game.rooms[j.sp])) {
+        const next = pickSponsor(j.t, freeSponsors(j));
+        if (next) j.sp = next;
     }
 }
 
@@ -692,7 +825,7 @@ function evaluate() {
     const cpu = budget();
     const scouts = scoutHomes();
     // GCL short of another room: the Seasonal World scans on regardless, ready for the level.
-    const gclShort = cpu.allowed && ((s.gcl && Game.time < s.gcl) || myRooms().length >= Game.gcl.level);
+    const gclShort = cpu.allowed && ((s.gcl && Game.time < s.gcl) || noSlot());
     if (!cpu.allowed || !scouts.length || (gclShort && !season())) {
         delete s.scan;
         delete s.scanFrom;
@@ -704,12 +837,14 @@ function evaluate() {
     const cov = coverage(scouts);
     s.cov = Math.round(cov.share * 100);
     if (gclShort) return;
-    if (cov.share < setting('COVERAGE', COVERAGE) && Game.time - s.scanFrom < setting('SCAN_PATIENCE', SCAN_PATIENCE)) return;
-    const list = sponsors();
-    if (!list.length) return;   // RCL6 homes scouting, none able to sponsor yet
+    const early = cov.share < setting('COVERAGE', COVERAGE) && Game.time - s.scanFrom < setting('SCAN_PATIENCE', SCAN_PATIENCE);
+    const first = firstPicks();
+    if (early && !first.length) return;
+    const list = freeSponsors();
+    if (!list.length) return;   // RCL6 homes scouting, none able to sponsor yet (or each building a room already)
     let checks = 0;
     for (const candidate of candidates()) {
-        if (candidate.reason) break;
+        if (candidate.reason || (early && !first.includes(candidate.room))) break;
         const entry = Memory.expandIntel[candidate.room];
         if (entry.p === undefined) {
             if (checks >= PLAN_CHECKS) {
@@ -721,8 +856,10 @@ function evaluate() {
         }
         const sponsor = pickSponsor(candidate.room, list);
         if (!sponsor) continue;
+        if (gclFull() && !require('system.bait').dropFor(candidate.room)) return;
         delete s.scanFrom;
         start(candidate.room, sponsor);
+        if (setting('JOBS', 1) > 1) s.next = Game.time + 10;   // the next one soon, if there is room for it
         return;
     }
 }
@@ -762,15 +899,13 @@ function adoptYoungRoom() {
     const s = state();
     for (const name of myRooms()) {
         const room = Game.rooms[name];
+        if (job(name)) continue;
         // Established rooms (able to sponsor others) do not need help, terminal or not.
         if ((room.terminal && room.terminal.my) || sponsorFit(room) || onOwn(room) || require('system.retire').retiring(name) || unsupported(name)) continue;
-        const sponsor = pickSponsor(name, sponsors().filter(n => n !== name));
+        const sponsor = pickSponsor(name, freeSponsors().filter(n => n !== name));
         if (!sponsor) continue;
         if (s.bad) delete s.bad[name];
-        s.t = name;
-        s.sp = sponsor;
-        s.st = 'develop';
-        s.since = Game.time;
+        addJob({ t: name, sp: sponsor, st: 'develop', since: Game.time });
         console.log('[expansion] supporting ' + name + ' (ours, no terminal yet) from ' + sponsor);
         return true;
     }
@@ -793,16 +928,18 @@ function run() {
     if (!enabled()) return;
     observe();
     const s = state();
-    if (s.t) progress();
-    else if (Game.time % 100 === 0 && adoptYoungRoom()) return;
-    else if (Game.time >= (s.next || 0)) evaluate();
+    // By name: finishing the first moves the next into its place (dropJob).
+    for (const name of jobs().map(j => j.t)) if (job(name)) progress(job(name));
+    if (jobs().length >= setting('JOBS', 1)) return;
+    if (Game.time % 100 === 0 && adoptYoungRoom()) return;
+    if (Game.time >= (s.next || 0)) evaluate();
 }
 
 // What this home's spawn should make for the expansion: { type, target } or null.
 function spawnOrder(roomName) {
     if (!enabled()) return null;
-    const s = state();
-    if (!s.t || s.sp !== roomName) return null;
+    const s = jobs().find(j => j.sp === roomName);
+    if (!s) return null;
     if (s.st === 'claim') return { type: 'claim', target: s.t };
     if (s.st === 'develop') {
         // A guard first (ordered early enough that the next arrives before the last dies), then
@@ -886,31 +1023,50 @@ function supplyWanted(roomName, sponsorName) {
 }
 
 // Console: expansion() prints budget, state and the best candidates.
+// Room CPU averages are on Memory only during the tick (runtime.heapMemory), and console commands run after it: put
+// back for the report, or the budget reads 0 rooms and 'no room to expand'.
 function report(limit = 10) {
+    const averages = Memory.roomCPU === undefined ? require('runtime.heapMemory').get('roomCPU') : undefined;
+    if (averages) Memory.roomCPU = averages;
+    try {
+        return printReport(limit);
+    } finally {
+        if (averages) delete Memory.roomCPU;
+    }
+}
+
+function printReport(limit) {
     const s = state();
     const cpu = budget();
     const lines = ['Expansion ' + (enabled() ? '' : '(disabled) ') + 'on ' + Game.shard.name,
-        'CPU: shard ' + cpu.shard + ' - harasser ' + cpu.harasser + ' + room ' + cpu.avgRoom + ' (' + cpu.rooms + ' rooms, overhead ' +
+        'CPU: shard ' + cpu.shard + ' - harasser ' + cpu.harasser + ' + room ' + cpu.avgRoom + (cpu.building ? ' x ' + (1 + cpu.building) : '') + ' (' + cpu.rooms + ' rooms, overhead ' +
         cpu.overhead + ') = ' + cpu.projected + ' vs cap ' + cpu.cap + ' (' + Math.round(CPU_MARGIN * 100) + '% of ' + cpu.limit + '): ' +
         (cpu.allowed ? 'room to expand' : 'no room to expand'),
-        'GCL ' + Game.gcl.level + ', rooms here ' + myRooms().length + (s.gcl > Game.time ? ', GCL back-off until ' + s.gcl : ''),
-        s.t ? 'In progress: ' + s.t + ' (' + s.st + ' since ' + s.since + ', sponsor ' + s.sp + ')' : 'Nothing in progress; next evaluation at ' + s.next,
+        'GCL ' + Game.gcl.level + ', rooms here ' + myRooms().length + (onShardX() ? ' (' + roomsOwned() + ' on all shards)' : '') + (s.gcl > Game.time ? ', GCL back-off until ' + s.gcl : ''),
+        (jobs().length ? 'In progress: ' + jobs().map(j => j.t + ' (' + j.st + ' since ' + j.since + ', sponsor ' + j.sp + ')').join(', ') : 'Nothing in progress') +
+            '; next evaluation at ' + s.next,
         'Scanning: ' + (scanning() ? 'until ' + s.scan + ' (since ' + s.scanFrom + ', ' + s.cov + '% of the area known, ' + Math.round(setting('COVERAGE', COVERAGE) * 100) + '% needed)' : 'off') +
         ', scouting homes: ' + scoutHomes().join(', ') + ', sponsors: ' + sponsors().join(', ')];
     const list = candidates();
-    lines.push('Candidates (' + list.filter(c => !c.reason).length + ' valid of ' + list.length + ' with a free controller):');
-    for (const c of list.slice(0, limit)) {
-        lines.push('  ' + c.room + ': ' + (c.reason ? c.reason : 'score ' + c.score + ' (distance ' + c.distance + ', remote sources ' + c.remote +
+    const valid = list.filter(c => !c.reason), out = list.filter(c => c.reason);
+    const shown = l => (l.length > limit ? ', ' + limit + ' shown' : '');
+    lines.push('Valid candidates (' + valid.length + shown(valid) + '), best first:' + (valid.length ? '' : ' none yet'));
+    for (const c of valid.slice(0, limit)) {
+        lines.push('  ' + c.room + ': score ' + c.score + ' (distance ' + c.distance + (c.near !== undefined ? ', our rooms near ' + c.near : '') + ', remote sources ' + c.remote +
             (c.corner !== undefined ? ', highway exit ' + (c.highway ? 'yes' : 'no') + ', crossroads ' + c.corner + ' away' : '') +
-            (Memory.expandIntel[c.room].p === undefined ? ', plan not checked yet' : '') + ')'));
+            (Memory.expandIntel[c.room].p === undefined ? ', plan not checked yet' : '') + ')');
     }
+    lines.push('Known but ruled out for now (' + out.length + shown(out) + '; checked afresh every time, they hold no place):');
+    for (const c of out.slice(0, limit)) lines.push('  ' + c.room + ': ' + c.reason);
+    const unseen = firstPicks().filter(name => !job(name) && !Game.rooms[name] && !(Memory.expandIntel && Memory.expandIntel[name]));
+    if (unseen.length) lines.push('First picks not scouted yet: ' + unseen.join(', '));
     console.log(lines.join('\n'));
-    return list.length + ' candidates';
+    return valid.length + ' valid candidates';
 }
 
 module.exports = {
     helpersOnStation, blockers, scanQueue, walkOrder, burstScoutTargets, BURST_SCOUTS, BURST_ROOMS,
     run, budget, sponsors, sponsorFit, scoutFit, scoutHomes, coverage, pickSponsor, candidates, invalidReason, score, remotePotential, planCheck, seasonBonus, cornerDistance,
     record, observe, observeRequest, scoutTargets, spawnOrder, claimed, claimFailed, pruneIntel, report, supplyWanted,
-    onOwn, SEASON, parse, format, linear, around, unclaimable, ownerOf, HARASSER_KEY, CPU_MARGIN, HELPERS, HAULERS, COVERAGE, SCAN_PATIENCE, SPACING,
+    onOwn, SEASON, SHARDX, FIRST, jobs, job, pendingClaims, proximity, enabled, state, takeOver, normalRooms, settledRooms, roomsOwned, parse, format, linear, around, unclaimable, ownerOf, HARASSER_KEY, CPU_MARGIN, HELPERS, HAULERS, COVERAGE, SCAN_PATIENCE, SPACING,
 };

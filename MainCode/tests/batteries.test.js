@@ -240,7 +240,7 @@ test('batteries for sale: above the stockpile, none while cracking, defending or
     assert.equal(low.h.load('system.mineralBudget').keepFloor(low.rooms.A, BATTERY), low.b.KEEP_MAX, 'sale stock is not dumped');
 });
 
-test('market: surplus batteries go into a bid worth their energy, else a sell order; not on a TabTrade shard', () => {
+test('market: surplus batteries go into a bid worth their energy, else a sell order; not where we trade with allies', () => {
     const terminalSurplus = () => world({ A: { storage: { energy: 400000, [BATTERY]: 60000 }, terminal: { energy: 50000, [BATTERY]: 10000 } } });
     const history = { energy: [{ avgPrice: 1, volume: 10 }] };   // a battery takes 12 energy: floor 12
     const bid = (id, price) => ({ id, type: 'ORDER_BUY', resourceType: BATTERY, price, amount: 50000, remainingAmount: 50000, roomName: 'B' });
@@ -262,6 +262,6 @@ test('market: surplus batteries go into a bid worth their energy, else a sell or
     calls = withMarket(w.g, { bids: [bid('good', 15)], history });
     w.g.Game.shard.name = 'shardX';
     w.h.load('system.market').sellBatteries();
-    assert.deepEqual(plain(calls), [], 'shardX: allies through TabTrade instead');
-    assert.equal(w.h.load('system.tabTrade').spareIn(w.rooms.A, BATTERY), 20000, 'offered to the allies');
+    assert.deepEqual(plain(calls), [], 'shardX: the allies instead');
+    assert.equal(w.h.load('system.allies').spareIn(w.rooms.A, BATTERY), 20000, 'offered to the allies');
 });

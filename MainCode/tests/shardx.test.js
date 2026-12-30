@@ -227,8 +227,10 @@ test('shardX publishes the bait rooms and free GCL slots with its progress', () 
         shard2: { mode: 'claim', targets: [{ r: 'E36N36', h: 'shard1:E28N48', e: 'E40N40', t: 300 }], rc: 4 },
         shard1: { rc: 2 }, shard3: { rc: 0 },
     });
-    g.Game.gcl = { level: 9 };
+    g.Game.gcl = { level: 10 };
     g.CREEP_CLAIM_LIFE_TIME = 600;
+    g.BODYPART_COST = { move: 50, carry: 50, work: 100, attack: 80, ranged_attack: 150, heal: 250, claim: 600, tough: 10,
+        MOVE: 50, CARRY: 50, WORK: 100, ATTACK: 80, RANGED_ATTACK: 150, HEAL: 250, CLAIM: 600, TOUGH: 10 };
     g.Game.map.getRoomStatus = () => ({ status: 'normal' });
     g.Game.rooms = {};
     g.Game.creeps = {};
@@ -237,7 +239,7 @@ test('shardX publishes the bait rooms and free GCL slots with its progress', () 
     x.run();
     const out = JSON.parse(local.value).xs;
     assert.equal(out.bt.map(b => b.r).join(), 'E37N36');
-    assert.equal(out.bf, 2, '9 levels - 6 rooms - the target not held yet');
+    assert.equal(out.bf, 2, '10 levels - 6 rooms - the target not held yet - one for the next expansion');
 });
 
 test('shardX("focus"): one target stays, the others become bait centres; their quads still here go to it, their travellers go home', () => {
@@ -313,7 +315,7 @@ test('focus shift: the focus room under an upgrade block hands over to the held 
     const shift = x.shiftFocus({ progress: { W1N9: { cl: 1, ub: 900 } }, bt });
     assert.equal(shift.to, 'E5N15', 'RCL3 beats RCL2; a blocked room and a 1-source room are skipped');
     assert.equal(JSON.stringify(g.Memory.xs.targets.map(t => [t.r, t.h, t.e])), JSON.stringify([['E5N15', 'shard2:E1N16', 'E0N10']]));
-    assert.equal(g.Memory.xs.baitCenters.map(c => c.r).join(), 'W1N22,W1N9', 'the old focus is a decoy now');
+    assert.equal(g.Memory.xs.baitCenters.map(c => c.r).join(), 'W1N22,W1N9', 'the old focus is dropped');
     assert.equal(st.targets['shardX:E5N15'].squads.map(q => q.id).join(), 'q', 'its quads move along');
     assert.equal(st.targets['shardX:E5N15'].squads[0].slots[0].memory.destination, 'E5N15', 'manifests rewritten for the members over the portal');
     // Until shardX reports it, the new focus counts as held: no claimer for a room that is ours.
@@ -407,29 +409,24 @@ test('helpers stop once the room has every RCL5 structure built; its guard is st
     assert.equal(s3.g.Memory.xs.queue.E28N48.kind, 'helper');
 });
 
-test('promotion: while shardX is quiet, a held 2-source bait room whose base fits becomes a full room, one per free home', () => {
-    const { g, x } = setup('shard2');
-    g.Game.notify = () => {};
-    const w1n9 = { r: 'W1N9', h: 'shard2:E3N12', e: 'E0N10', t: 481 };
-    g.Memory.xs = { mode: 'done', manual: 1, targets: [w1n9], baitCenters: [{ r: 'W1N22', h: 'shard2:E1N16', e: 'W0N20', t: 353 }] };
-    const bt = [
-        { r: 'W2N8', h: 'shard2:E3N12', e: 'E0N10', cl: 1, lv: 4, pg: 0, k: 450, ns: 2, pf: 1 },      // within 2 of W1N9
-        { r: 'W1N22', h: 'shard2:E1N16', e: 'W0N20', cl: 1, lv: 3, pg: 0, k: 353, ns: 2, pf: 1 },
-        { r: 'W2N21', h: 'shard2:E1N16', e: 'W0N20', cl: 1, lv: 5, pg: 0, k: 353, ns: 2, pf: 1 },    // within 2 of W1N22
-        { r: 'E22N32', h: 'shard2:E18N26', e: 'E20N30', cl: 1, lv: 2, pg: 0, k: 412, ns: 2, pf: 0 },  // base does not fit
-        { r: 'E23N33', h: 'shard2:E18N26', e: 'E20N30', cl: 1, lv: 2, pg: 0, k: 412, ns: 1, pf: 1 },  // 1 source
-    ];
-    // Attacked: nothing.
-    assert.equal(x.promoteBait({ progress: { W1N9: { cl: 1, r5: 1, hz: 2 } }, bt }).length, 0);
-    // W1N9's home still building it up: its own bait rooms wait.
-    let up = x.promoteBait({ progress: { W1N9: { cl: 1 } }, bt });
-    assert.equal(JSON.stringify(up.map(t => t.r)), JSON.stringify(['W2N21']), 'the furthest along of the free home');
-    assert.equal(g.Memory.xs.mode, 'claim', 'support runs again');
-    assert.equal(g.Memory.xs.targets.length, 2);
-    assert.ok(g.Memory.xs.targets[1].up && g.Memory.xs.targets[1].held);
-    // E1N16 now builds W2N21: nothing more from it; W1N9 done (RCL5 built), but W2N8 is too close.
-    up = x.promoteBait({ progress: { W1N9: { cl: 1, r5: 1 }, W2N21: { cl: 1 } }, bt });
-    assert.equal(up.length, 0);
+test('shardX orders decoy creeps from the room next door itself; an order nobody asks for any more goes', () => {
+    const { g, x } = setup('shardX');
+    g.BODYPART_COST = { move: 50, carry: 50, work: 100, attack: 80, ranged_attack: 150, heal: 250, claim: 600, tough: 10,
+        MOVE: 50, CARRY: 50, WORK: 100, ATTACK: 80, RANGED_ATTACK: 150, HEAL: 250, CLAIM: 600, TOUGH: 10 };
+    const bt = [{ r: 'E27N31', t: 'E28N31', h: 'shardX:E28N31', e: 'E30N30', cl: 0, k: 100, n: 0 },
+        { r: 'E22N31', t: 'E23N31', h: 'shard2:E18N26', e: 'E20N30', cl: 1, k: 480, n: 0 }];
+    g.Game.rooms = { E28N31: Object.assign(owned(g, 'E28N31'), { energyCapacityAvailable: 12900 }), E23N31: owned(g, 'E23N31') };
+    g.Game.creeps = {};
+    g.Memory.xs = {};
+    x.scheduleLocalBait(bt, 1);
+    assert.equal(Object.keys(g.Memory.xs.queue).join(), 'E28N31', 'the other one is ordered on shard2');
+    const order = x.spawnOrder('E28N31');
+    assert.equal(order.memory.destination, 'E27N31');
+    assert.equal(order.memory.xShard, undefined);
+    assert.ok(order.body.includes(g.CLAIM));
+    bt[0].n = 1;
+    x.scheduleLocalBait(bt, 1);
+    assert.equal(Object.keys(g.Memory.xs.queue).length, 0);
 });
 
 test('on shardX a promoted bait room leaves the bait rooms and is not fortified', () => {

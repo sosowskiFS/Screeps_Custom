@@ -56,7 +56,9 @@ var tower_Operate = {
                 closestHostile = null;
                 Memory.towerPickedTarget[thisRoom.name] = '';
             }
-            if (!closestHostile) {
+            // Nothing worth a shot this tick, as the first tower found: the others don't work it out again.
+            const held = runtimeCache.current().towersHeld || (runtimeCache.current().towersHeld = Object.create(null));
+            if (!closestHostile && !held[thisRoom.name]) {
                 //Find new target to shoot at.
                 let allHostiles = [];
                 let pHostiles = [];
@@ -87,30 +89,31 @@ var tower_Operate = {
                     hostileCount += pHostiles.length;
                 }
 
-                // Fire when the towers and the defenders in range beat the target's healing (fastest
-                // kill first), or to join defenders already shooting it even when they do not: the
-                // attackers weigh potential damage and pull back from the wall under joint fire. With
-                // neither, hold fire: energy is kept and the burst comes as a surprise. It used to
-                // need a kill from towers and in-range defenders alone, and so never fired on W1N9's
-                // healer quads (1,440+ healing a member), not even beside two defenders.
-                // Joint fire short of a kill is a test (jointFireAllowed): if it moves nothing, it stops.
+                // Fire when the towers and the defenders in range kill the target within KILL_WITHIN ticks,
+                // played out against the healing in reach of it (killTicks), the quickest kill first. Joining
+                // defenders already shooting one we can't kill is only a test (JOINT_FIRE below), and none at
+                // all with the room short of energy. The rest of the time they hold fire: the energy is kept
+                // and the burst comes as a surprise.
                 let damageRecord = -Infinity;
                 let targetToShoot = undefined;
-                let targetNet = 0;
-                let engagedDamage = 0;
-                const consider = (hostile, net, engaged, defenderDamage) => {
-                    if (engaged) engagedDamage = Math.max(engagedDamage, defenderDamage);
+                let targetKill = Infinity;
+                let targetRatio = 0;
+                const consider = (hostile, net, engaged, raw, heal) => {
                     // In safe mode they cannot heal (no intent but moving works): nothing is drain bait.
-                    if (!(net > 0 || engaged) || (!thisRoom.controller.safeMode && isDrainBait(hostile, net, thisRoom))) return;
-                    if (!(net > 0) && !jointFireAllowed(thisRoom.name, defenderDamage)) return;
-                    // A creep taking our walls down comes first (combat.intel.wallThreat), the fastest breaker
-                    // first; then the quickest kill.
+                    if (!thisRoom.controller.safeMode && isDrainBait(hostile, net, thisRoom)) return;
+                    const kill = net > 0 ? killTicks(hostile, raw, heal) : Infinity;
+                    const ratio = raw / Math.max(1, heal);
+                    if (kill === Infinity && (!engaged || !jointFireWorth(thisRoom))) return;
+                    if (!fireAllowed(thisRoom.name, kill, ratio)) return;
+                    // One we kill before any we don't; of those a creep taking our walls down first
+                    // (combat.intel.wallThreat), the fastest breaker first; then the quickest kill.
                     const breaking = require('combat.intel').wallThreat(hostile, thisRoom);
-                    const score = (breaking ? 1e7 + breaking * 100 : 0) + (net > 0 ? 1e6 - hostile.hits / net : net);
+                    const score = (kill < Infinity ? 1e9 - kill * 1000 : 0) + (breaking ? 1e7 + breaking * 100 : 0) + (kill < Infinity ? 0 : net);
                     if (score > damageRecord) {
                         damageRecord = score;
                         targetToShoot = hostile;
-                        targetNet = net;
+                        targetKill = kill;
+                        targetRatio = ratio;
                     }
                 };
 
@@ -159,6 +162,7 @@ var tower_Operate = {
                         }                      
                     }
                     flatDamage += defenderDamage;
+                    let rawDamage = flatDamage;
 
                     //Subtract target's TOUGH & HEAL damage soak
                     let damageReduction = 0;
@@ -199,6 +203,7 @@ var tower_Operate = {
                         }
 
                         // Through its boosted TOUGH, front to back as the engine does (defense.staffing).
+                        rawDamage = flatDamage;
                         flatDamage = require('defense.staffing').effectiveDamage(allHostiles[thisHostile], flatDamage);
                     }
 
@@ -213,7 +218,7 @@ var tower_Operate = {
                     }
 
                     //Determine if this beats the best
-                    consider(allHostiles[thisHostile], flatDamage - damageReduction, defenderDamage > 0, defenderDamage);
+                    consider(allHostiles[thisHostile], flatDamage - damageReduction, defenderDamage > 0, rawDamage, damageReduction);
                 }
 
                 for (let thisHostile in pHostiles) {
@@ -300,6 +305,7 @@ var tower_Operate = {
                         });
                     }
 
+                    const rawDamage = flatDamage;
                     flatDamage = require('defense.staffing').effectiveDamage(pHostiles[thisHostile], flatDamage);
 
                     //Display the calculated damage total under the target
@@ -313,7 +319,7 @@ var tower_Operate = {
                         }
 
                         //Determine if this beats the best
-                        consider(pHostiles[thisHostile], flatDamage - damageReduction, defenderDamage > 0, defenderDamage);
+                        consider(pHostiles[thisHostile], flatDamage - damageReduction, defenderDamage > 0, rawDamage, damageReduction);
                     }
                     
                 }
@@ -322,7 +328,8 @@ var tower_Operate = {
                 if (targetToShoot) {
                     closestHostile = targetToShoot;
                 }
-                noteJointFire(thisRoom.name, allHostiles, !!targetToShoot && !(targetNet > 0), engagedDamage);
+                noteFire(thisRoom, targetToShoot, targetKill, targetRatio);
+                if (!targetToShoot) held[thisRoom.name] = 1;
             }
             // Against Harabi, read by his squads' speech while it keeps matching (combat.harabi): a burst
             // big enough to make his squad retreat, or no shot at all.
@@ -653,43 +660,79 @@ function budgetRepairDelay(room, roomIntel) {
     return Math.max(1, Math.min(REPAIR_DELAY_MAX, Math.ceil(effs.length * cost / (budget * share * efficiency))));
 }
 
-// Joint fire short of a kill (towers joining defenders against more healing than they out-damage)
-// only pays if it moves the attackers off the wall or wears them down. A quad that soaks it and stays
-// put just drains the room's energy. So it is a test: after PROBE_TICKS of it, if no armed hostile
-// has moved and none has lost PROBE_WEAR of its hits since it began, it stops for SUSPEND_TICKS.
-// More defenders in range (their damage up by REENGAGE) lift the suspension; a kill always fires.
-// Heap: room -> { start, at: { id: [x, y, hits] }, damage, until, suspendedAt }.
-const PROBE_TICKS = 5;
-const SUSPEND_TICKS = 25;
+// How many ticks of `raw` damage a tick kill it, healed by `heal` a tick (HEAL_SLACK over: more healers step up to one
+// under fire); Infinity past KILL_WITHIN. Played out tick by tick: with its TOUGH gone it falls faster than it does at first.
+const KILL_WITHIN = 10;
+const KILL_SURE = 3;
+const HEAL_SLACK = 1.1;
+function killTicks(hostile, raw, heal) {
+    const staffing = require('defense.staffing'), max = hostile.hitsMax || hostile.hits;
+    const body = (hostile.body || []).map(p => ({ type: p.type, boost: p.boost, hits: p.hits }));
+    let hits = hostile.hits;
+    for (let t = 1; t <= KILL_WITHIN; t++) {
+        const lost = staffing.effectiveDamage({ body }, raw) - heal * HEAL_SLACK;
+        if (lost <= 0) return Infinity;
+        hits = Math.min(max, hits - lost);
+        if (hits <= 0) return t;
+        for (let i = body.length - 1, left = hits; i >= 0; i--) { body[i].hits = Math.max(0, Math.min(100, left)); left -= 100; }
+    }
+    return Infinity;
+}
+
+// JOINT_FIRE: towers joining defenders on a creep they don't kill together, and any fire that was to kill but doesn't, is a
+// test. It goes on only while it shows: a creep shot at dies, falls to a new low (PROBE_WEAR of its hits under its last) or backs
+// off from the towers. PROBE_TICKS of shots without any of that, whichever creeps they went to, and the towers hold fire for
+// SUSPEND_TICKS, twice as long each time in a row (to SUSPEND_MAX), but for a kill within KILL_SURE ticks or REENGAGE more damage
+// against the healing than then. It used to count any hostile in the room moving as an effect: with twenty of Atanner's about
+// there always was one, and shardX W1N9's towers spent 90,000 energy (9,042 of 11,061 shots, 9833000-9837500, 2026-12-30) on
+// creeps healed back to full every tick. All but a few of the 49 they killed died within 6 ticks of the first shot that hurt.
+// Heap: room -> { last: { id, hits, d }, low: { id: hits }, vain: ticks, n: times held, until, ratio, t }.
+const PROBE_TICKS = 3;
+const SUSPEND_TICKS = 50;
+const SUSPEND_MAX = 400;
 const PROBE_WEAR = 0.05;
 const REENGAGE = 1.25;
-const probes = Object.create(null);
-function jointFireAllowed(roomName, defenderDamage) {
-    const p = probes[roomName];
-    if (!p || !p.until || Game.time >= p.until) return true;
-    return defenderDamage >= (p.suspendedAt || 0) * REENGAGE;
+const FIRE_FORGET = 500;
+const JOINT_ENERGY = 50000;       // stored under this, only kills are fired for
+const fires = Object.create(null);
+function jointFireWorth(room) {
+    const stored = s => (s && s.store && s.store[RESOURCE_ENERGY]) || 0;
+    return !(room.controller && room.controller.level >= 8 && room.storage) || stored(room.storage) + stored(room.terminal) >= JOINT_ENERGY;
 }
-function noteJointFire(roomName, hostiles, firing, defenderDamage) {
-    let p = probes[roomName];
-    if (p && p.until && Game.time >= p.until) p = probes[roomName] = null;
-    if (!firing) {
-        if (p && !p.until) probes[roomName] = null;
-        return;
+function fireAllowed(roomName, kill, ratio) {
+    const f = fires[roomName];
+    return !f || !f.until || Game.time >= f.until || kill <= KILL_SURE || ratio >= f.ratio * REENGAGE;
+}
+// Once a tick, with what the towers fire on now (or nothing).
+function noteFire(room, target, kill, ratio) {
+    let f = fires[room.name];
+    if (f && Game.time - f.t > FIRE_FORGET) f = fires[room.name] = undefined;
+    const away = c => {
+        const towers = runtimeCache.find(room, FIND_MY_STRUCTURES, { filter: { structureType: STRUCTURE_TOWER } });
+        return towers.length ? Math.min(...towers.map(t => t.pos.getRangeTo(c))) : 0;
+    };
+    if (f && f.last) {
+        const was = f.last, now = Game.getObjectById(was.id);
+        const gone = !now || !now.pos || now.pos.roomName !== room.name;
+        if (gone ? was.hits < was.max / 2 : now.hits <= f.low[was.id] - was.max * PROBE_WEAR || away(now) > was.d) {
+            f.vain = 0;
+            if (gone) f.n = 0;
+        }
+        if (!gone) f.low[was.id] = Math.min(f.low[was.id], now.hits);
+        f.last = null;
     }
-    if (p && p.until) { probes[roomName] = null; p = null; }   // re-engaged: a new test
-    if (!p) {
-        const at = {};
-        for (const h of hostiles) if (h.id) at[h.id] = [h.pos.x, h.pos.y, h.hits];
-        probes[roomName] = { start: Game.time, at, damage: defenderDamage };
-        return;
+    if (!target) return;
+    if (!f) f = fires[room.name] = { low: {}, vain: 0, n: 0 };
+    if (f.until && Game.time >= f.until) { f.until = 0; f.vain = 0; f.low = {}; }
+    if (!(target.id in f.low)) f.low[target.id] = target.hits;
+    f.last = { id: target.id, hits: target.hits, max: target.hitsMax || target.hits, d: away(target) };
+    f.t = Game.time;
+    if (++f.vain > PROBE_TICKS) {
+        f.until = Game.time + Math.min(SUSPEND_MAX, SUSPEND_TICKS * Math.pow(2, f.n++));
+        f.ratio = ratio;
+        f.vain = 0;
+        f.low = {};
     }
-    if (Game.time - p.start < PROBE_TICKS) return;
-    const effect = hostiles.some(h => {
-        const was = p.at[h.id];
-        return !was || was[0] !== h.pos.x || was[1] !== h.pos.y || h.hits < was[2] - h.hitsMax * PROBE_WEAR;
-    }) || Object.keys(p.at).some(id => !hostiles.some(h => h.id === id));
-    if (effect) probes[roomName] = null;    // it works: keep at it, a fresh test
-    else probes[roomName] = { until: Game.time + SUSPEND_TICKS, suspendedAt: Math.max(p.damage, defenderDamage) };
 }
 
 function determineCreepThreat(eCreep, totalHostiles) {
@@ -770,4 +813,5 @@ tower_Operate.repairEfficiency = repairEfficiency;
 tower_Operate.oneShotTarget = oneShotTarget;
 tower_Operate.fireRepair = fireRepair;
 tower_Operate.PROBE_TICKS = PROBE_TICKS;
+tower_Operate.killTicks = killTicks;
 module.exports = tower_Operate;

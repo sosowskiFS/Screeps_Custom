@@ -5,7 +5,8 @@ const { harness, plain } = require('./harness');
 const UP = 'RESOURCE_CATALYZED_GHODIUM_ACID', RA = 'RESOURCE_CATALYZED_KEANIUM_ALKALIDE';
 const TO = 'RESOURCE_CATALYZED_GHODIUM_ALKALIDE', MO = 'RESOURCE_CATALYZED_ZYNTHIUM_ALKALIDE', HE = 'RESOURCE_CATALYZED_LEMERGIUM_ALKALIDE';
 const DI = 'RESOURCE_CATALYZED_ZYNTHIUM_ACID';
-const QUAD_FULL = { [TO]: 5000, [MO]: 5000, [HE]: 5000, [DI]: 5000 };
+const AT = 'RESOURCE_CATALYZED_UTRIUM_ACID';
+const QUAD_FULL = { [TO]: 5000, [MO]: 5000, [HE]: 5000, [AT]: 5000, [DI]: 5000 };
 
 function store(contents = {}, free = 100000) {
     return Object.assign({}, contents, { getFreeCapacity: () => free });
@@ -49,12 +50,20 @@ function room(g, name, { level = 7, labs = 1, storage = {}, terminal = {}, noTer
 test('a shardX room with a lab, quiet, asks for XGH2O below RCL8 and the quad boosts at any level, up to 5,000 each', () => {
     const { g, xb } = setup();
     assert.deepEqual(plain(xb.needs(room(g, 'W1N9', { storage: Object.assign({ [UP]: 1000 }, QUAD_FULL), terminal: { [RA]: 4000 } }))), { [UP]: 4000, [RA]: 1000 });
-    assert.deepEqual(plain(xb.needs(room(g, 'W2N9', { level: 8 }))), { [TO]: 5000, [RA]: 5000, [MO]: 5000, [HE]: 5000, [DI]: 5000 }, 'RCL8: no upgrade boost, the quad boosts (and dismantle) still');
-    assert.deepEqual(plain(xb.needs(room(g, 'W6N9', { level: 8, storage: { [TO]: 1200, [MO]: 4500, [HE]: 5000, [RA]: 5000, [DI]: 5000 } }))), { [TO]: 3800, [MO]: 500 }, 'only the short ones');
+    assert.deepEqual(plain(xb.needs(room(g, 'W2N9', { level: 8 }))), { [TO]: 5000, [RA]: 5000, [MO]: 5000, [HE]: 5000, [AT]: 5000, [DI]: 5000 }, 'RCL8: no upgrade boost, the quad boosts (attack and dismantle too) still');
+    assert.deepEqual(plain(xb.needs(room(g, 'W6N9', { level: 8, storage: { [TO]: 1200, [MO]: 4500, [HE]: 5000, [RA]: 5000, [AT]: 5000, [DI]: 5000 } }))), { [TO]: 3800, [MO]: 500 }, 'only the short ones');
     assert.equal(xb.needs(room(g, 'W3N9', { storage: Object.assign({ [UP]: 5000 }, QUAD_FULL), terminal: { [RA]: 5000 } })), null, 'stocked');
     assert.equal(xb.needs(room(g, 'W4N9', { labs: 0 })), null, 'no lab built');
     assert.equal(xb.needs(room(g, 'W5N9'), true), null, 'armed players in it, or camped');
     assert.equal(xb.needs(undefined), null, 'out of sight');
+});
+
+test('an RCL8 room out of the attack boost (XUH2O) only: it asks, and the sponsor sends a full load of it', () => {
+    const { g, xb } = setup();
+    const need = xb.needs(room(g, 'W1N9', { level: 8, labs: 10, storage: Object.assign({}, QUAD_FULL, { [AT]: 0, [RA]: 5000 }) }));
+    assert.deepEqual(plain(need), { [AT]: 5000 });
+    const xs = schedule({ W1N9: { cl: 1, tm: 1, r5: 1, bn: need } }, { stock: { [AT]: 9000 } });
+    assert.deepEqual(plain(xs.queue.E1N1.memory.load), { [AT]: 1250 });
 });
 
 test('no call while under a player attack, nor for ATTACK_HOLD ticks after it', () => {
@@ -153,14 +162,14 @@ test('shardX RCL8 rooms send their XGH2O to the room below RCL8 shortest of it',
 
 // ---------------------------------------------------------------- scheduling on the sponsor's shard
 
-function home(g, name) {
-    room(g, name, { level: 8, storage: { [UP]: 10000, [RA]: 10000 } });
+function home(g, name, stock = {}) {
+    room(g, name, { level: 8, storage: Object.assign({ [UP]: 10000, [RA]: 10000 }, stock) });
 }
 
-function schedule(progress, { creeps = {}, queue, last } = {}) {
+function schedule(progress, { creeps = {}, queue, last, stock } = {}) {
     const s = setup({ shard: 'shard2' });
     s.g.InterShardMemory = { getLocal: () => '', setLocal() {}, getRemote: () => null };
-    home(s.g, 'E1N1');
+    home(s.g, 'E1N1', stock);
     s.g.Game.creeps = creeps;
     s.g.Memory.xs = { queue: queue || {}, last: last || {} };
     const x = s.h.load('system.shardX');
@@ -447,7 +456,7 @@ test('a trip carries tough first, then ranged, move and heal; XGH2O keeps half w
 
 test('a creep carrying any of the boosts over the portal is taken for a boost hauler', () => {
     const { g, xb } = setup();
-    for (const res of [UP, TO, RA, MO, HE, DI]) assert.ok(xb.BOOSTS().includes(res), res);
-    assert.deepEqual(plain(xb.ATTACK_BOOSTS()), [TO, RA, MO, HE, DI], 'dismantle last');
+    for (const res of [UP, TO, RA, MO, HE, AT, DI]) assert.ok(xb.BOOSTS().includes(res), res);
+    assert.deepEqual(plain(xb.ATTACK_BOOSTS()), [TO, RA, MO, HE, AT, DI], 'attack, then dismantle last');
     void g;
 });

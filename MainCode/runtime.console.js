@@ -230,9 +230,7 @@ global.retireRooms = arg => require('system.retire').report(arg);
 global.shardX = (cmd, picks) => require('system.shardX').command(cmd, picks);
 global.energyFlow = () => require('system.energyFlow').report();
 global.batteries = () => require('system.batteries').report();
-global.trade = require('system.tabTrade').consoleApi();   // TabTrade with allies: trade.partners(), trade.quotes('XKHO2')
-global.tradeReport = () => { print(require('system.tabTrade').report()); return 'ok'; };
-global.tradeDemand = () => { print(require('system.tabTrade').demandReport()); return 'ok'; };
+global.allies = () => { print(require('system.allies').report()); return 'ok'; };   // simpleAllies: what we ask, whom we hear, the accounts
 global.tempGuard = (room, home, count, ticks) => require('system.tempGuards').command(room, home, count, ticks);
 global.guardSquads = () => { const result = require('system.guardSquads').report(); print(json(result)); return result; };
 // A few lines on the attack orders, now and before; attackQuads('E27N36'): everything on that one.
@@ -243,6 +241,8 @@ global.scavenger = (player, on) => require('combat.scavenge').command(player, on
 global.attack = (home, target, opts) => require('system.attackQuads').command(home, target, opts);
 // Nukes on their way to our rooms, and how far their ramparts are (defense.nukes).
 global.nukeDefense = () => require('defense.nukes').report();
+// Terminal nodes watched and guarded beside our RCL8 rooms under attack (system.nodeDefense).
+global.nodeDefense = () => require('system.nodeDefense').report();
 global.attackStop = target => require('system.attackQuads').stop(target);
 // Attack orders opened by themselves on shardX (system.autoAttack): each RCL8 home, its targets, and what holds it up.
 global.autoAttack = () => require('system.autoAttack').report();

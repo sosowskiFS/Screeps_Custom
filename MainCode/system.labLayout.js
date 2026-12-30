@@ -95,7 +95,7 @@ const WANTS = {
         creeps.some(c => c.memory.priority === 'upgrader' && !c.memory.hasBoosted && !c.memory.previousPriority),
     [RESOURCE_CATALYZED_LEMERGIUM_ACID]: (room, creeps) => Memory.roomsUnderAttack && Memory.roomsUnderAttack.includes(room.name) &&
         playerHostiles(room).length > 0 &&
-        creeps.some(c => c.memory.priority === 'repair' && !c.memory.hasBoosted && (c.spawning || (c.ticksToLive || 0) >= 750)),
+        creeps.some(c => c.memory.priority === 'repair' && !c.memory.hasBoosted && (c.spawning || (c.ticksToLive || 0) >= require('creep.repair').BOOST_MIN_LIFE)),
 };
 // Ranged boosts, any tier (defense.rangedBoost): only while the defenders as they are lose to the
 // enemy's healing (defense.staffing.boostShortfall).

@@ -16,9 +16,12 @@ function range(a, b) {
     return a.roomName === b.roomName ? Math.max(Math.abs(a.x - b.x), Math.abs(a.y - b.y)) : Infinity;
 }
 function atPost(c) { return Game.shard.name === c.memory.guardTargetShard && c.room.name === c.memory.destination; }
-function grid(room, members, footprint, dynamic = true) {
+// Kept while the room's structures are the same: attack quads ask too, and with no guard quad out (begin) a grid stayed
+// for good, a wall broken since still in it. fresh: worked out anew (where creeps stand now), not kept.
+function grid(room, members, footprint, dynamic = true, fresh = false) {
     const names = members.map(c => c.name).join(',');
-    const id = room.name + names + footprint + dynamic;
+    const id = room.name + names + footprint + dynamic + ':' + room.find(FIND_STRUCTURES).length;
+    if (fresh) delete matrices[id];
     if (matrices[id]) return matrices[id];
     const terrain = room.getTerrain ? room.getTerrain() : Game.map.getRoomTerrain(room.name);
     const tiles = new PathFinder.CostMatrix();

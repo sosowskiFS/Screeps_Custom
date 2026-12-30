@@ -16,7 +16,7 @@
 //          BATTERY_CAP: batteries take a tenth of the room. A profitable room (income beats spending
 //          by PROFIT_MIN a tick, energyFlow) with an outlet makes SELL_STOCK more, for sale: forSale
 //          (above BATTERY_TARGET) is sold on the market (system.market.sellBatteries) or, where
-//          TabTrade runs (shardX), offered to the allies instead (system.tabTrade asks).
+//          minerals are kept (shardX), given to the allies when they ask (system.allies).
 //   crack  any room with a factory and batteries: liquid under the reserve (where energyFlow starts
 //          cutting spending and lean spawning sets in), until it is back at reserve + CRACK_STOP
 //          (275k). Defending (guard boosts staged, or under attack): under reserve + DEFEND_BELOW
@@ -106,9 +106,9 @@ function state() {
     return s;
 }
 
-// Somewhere to sell batteries: allies through TabTrade (shardX), else the market.
+// Somewhere for spare batteries to go: the allies (shardX), else the market.
 function outlet() {
-    return require('system.tabTrade').enabled() || require('runtime.world').maySell(RESOURCE_BATTERY);
+    return require('system.allies').trading() || require('runtime.world').maySell(RESOURCE_BATTERY);
 }
 // Income beats spending: harvested less spawning, upgrading, building and repairing (energyFlow's
 // averages), by PROFIT_MIN a tick or more. Battery making is not counted as spending there.
@@ -220,6 +220,37 @@ function haulTask(room, carry) {
     }
     return null;
 }
+// A room under attack, cracking and with under DRY liquid: one repairer with empty hands hauls for the factory too (creep.repair).
+// The lab worker, alone at it, has the boost labs first. shardX W1N9 (9838612, 2026-12-30): 80 energy in the storage, 5,478 cracked
+// in the factory, no batteries loaded, 32,000 in the storage, and two repairers standing by with nothing to repair with.
+// memory.haul = { to, res } while it carries something. True when it handled the creep.
+const DRY = 20000;
+function helpHaul(creep) {
+    if (!creep.store) return false;
+    const m = creep.memory, room = creep.room, carried = res => creep.store[res] || 0;
+    if (!m.haul && carried(RESOURCE_BATTERY) > 0 && room.storage) m.haul = { to: room.storage.id, res: RESOURCE_BATTERY };
+    if (m.haul) {
+        const to = Game.getObjectById(m.haul.to), res = m.haul.res;
+        if (carried(res) > 0 && to) {
+            const result = creep.transfer(to, res);
+            if (result === ERR_NOT_IN_RANGE) { creep.travelTo(to, { range: 1, maxRooms: 1 }); return true; }
+            delete m.haul;
+            return result === OK;
+        }
+        delete m.haul;
+    }
+    if (creep.store.getUsedCapacity() > 0 || !(Memory.roomsUnderAttack || []).includes(room.name) || modeOf(room.name) !== 'crack' || liquid(room) >= DRY) return false;
+    const idle = room.find(FIND_MY_CREEPS).filter(c => c.memory && c.memory.priority === 'repair' && !c.spawning && (c.memory.haul || !c.store.getUsedCapacity()));
+    if (idle.some(c => c.name < creep.name)) return false;
+    const task = haulTask(room, creep.store.getCapacity());
+    if (!task) return false;
+    const result = creep.withdraw(task.from, task.resource, task.amount);
+    if (result === ERR_NOT_IN_RANGE) { creep.travelTo(task.from, { range: 1, maxRooms: 1 }); return true; }
+    if (result !== OK) return false;
+    m.haul = { to: task.to.id, res: task.resource };
+    creep.travelTo(task.to, { range: 1, maxRooms: 1 });
+    return true;
+}
 const FACTORY_FREE = 2000;   // creep.labWorker's FACTORY_OVERFLOW_FREE: a fill never trips its cleanup
 
 // Energy's worth of the room's batteries counted toward its storage target in the energy queue
@@ -289,6 +320,6 @@ function report() {
     return lines.length - 1 + ' rooms';
 }
 
-module.exports = { profitable, goalOf, forSale, outlet, SELL_STOCK, KEEP_MAX, usable, mode, modeOf, runFactory, factoryEnergyCap, haulTask, stockCredit, receives, spare, awaitsBatteries, serve, report,
+module.exports = { profitable, goalOf, forSale, outlet, SELL_STOCK, KEEP_MAX, usable, mode, modeOf, runFactory, factoryEnergyCap, haulTask, helpHaul, DRY, stockCredit, receives, spare, awaitsBatteries, serve, report,
     stock, liquid, BATTERY_ENERGY, BATTERY_TARGET, BATTERY_CAP, MAKE_ABOVE, MAKE_STOP, CRACK_STOP, RECEIVE_CAP,
     RECEIVE_MIN_LIQUID, DONOR_KEEP, BATCH, FACTORY_ENERGY };

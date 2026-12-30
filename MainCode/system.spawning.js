@@ -21,6 +21,12 @@ const essentials = require('spawn.essentials');
 const badRooms = require('system.badRooms');
 const bestWorkerConfig = [WORK, CARRY, MOVE, MOVE];
 
+// A spawn still standing in a room no longer ours (an unclaimed shardX decoy): it stays in Game.spawns and can do nothing.
+function leftover(spawn) {
+    const c = spawn.room.controller;
+    return !!c && !c.my;
+}
+
 function handleSpawning() {
     const spawnRoleCache = null; // Build census only on ticks when a spawn can act.
     const roomSpawnCache = {};
@@ -33,6 +39,7 @@ function handleSpawning() {
             bait.keepLocal(Game.spawns[spawnName]);
             continue;
         }
+        if (leftover(Game.spawns[spawnName])) continue;
         if (!roomSpawnCache[roomName]) {
             roomSpawnCache[roomName] = [];
         }
@@ -43,7 +50,7 @@ function handleSpawning() {
     // and spawn logic are charged to the spawn's room.
     const cpu = roomCpu.timer();
     for (const i in Game.spawns) {
-        if (bait.isBait(Game.spawns[i].room.name)) continue;
+        if (bait.isBait(Game.spawns[i].room.name) || leftover(Game.spawns[i])) continue;
         processSpawn(Game.spawns[i], spawnRoleCache, roomSpawnCache);
         // A creep about to finish with every exit taken: move an idle creep off one.
         spawnExit.clearExit(Game.spawns[i]);
@@ -147,6 +154,25 @@ function processSpawnCommands(spawn, thisRoom, energyIndex, spawnRoleCache) {
             quad.target.refillDelay = Math.max(quad.target.refillDelay || 0, Game.time - quad.target.energyWaitAt);
         }
         return;
+    }
+
+    // Guards for a terminal node beside a room of ours under attack (system.nodeDefense): after that room's own defenders.
+    const nodeDefense = require('system.nodeDefense');
+    const nd = !isSpawnBusy(spawn) && nodeDefense.spawnOrder(thisRoom.name);
+    if (nd) {
+        if (Memory.roomsUnderAttack && Memory.roomsUnderAttack.includes(thisRoom.name) && !thisRoom.controller.safeMode) {
+            processNormalSpawning(spawn, thisRoom, energyIndex);
+            if (isSpawnBusy(spawn)) return;
+        }
+        const cost = require('combat.bodies').cost(nd.body);
+        if (cost > (Memory.CurrentRoomEnergy[energyIndex] || 0)) return;   // wait for the energy
+        const result = spawn.spawnCreep(nd.body, nd.name, { memory: nd.memory });
+        if (result === OK) {
+            Memory.CurrentRoomEnergy[energyIndex] -= cost;
+            nodeDefense.spawned(nd);
+            global.setSpawnBusy(spawn);
+        }
+        if (result === OK || result === ERR_NOT_ENOUGH_ENERGY) return;
     }
 
     // Attack orders (system.attackQuads, console attack()): T3 quads, then campers and declaimers.

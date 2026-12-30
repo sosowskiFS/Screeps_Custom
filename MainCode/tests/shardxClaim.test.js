@@ -396,3 +396,23 @@ test('expansion claimer: flags and helpers only once the controller is ours; a c
     assert.equal(g.Memory.expansion.t, 'E21S23');
     assert.equal(g.Memory.expansion.bad.E21S23, undefined, 'its false failure mark is cleared');
 });
+
+test('a claimer never touches a whitelisted player\'s controller: their reservation is reported as theirs, their room left', () => {
+    const s = setup(), { g, h } = s;
+    g.Game.shard = { name: 'shardX' };
+    g.Memory.whiteList = ['Bezoka'];
+    const role = h.load('creep.claimer');
+    const calls = [];
+    const claimer = (controller, memory) => ({ memory: Object.assign({ destination: 'E36N36', homeRoom: 'H' }, memory), owner: { username: 'me' },
+        room: { name: 'E36N36', controller }, pos: { isNearTo: () => true }, travelTo: () => calls.push('travel'),
+        attackController: () => { calls.push('attack'); return g.OK; }, claimController: () => { calls.push('claim'); return g.OK; }, suicide: () => calls.push('suicide') });
+    role.run(claimer({ reservation: { username: 'Bezoka', ticksToEnd: 100 } }, { xTarget: 1 }));
+    assert.equal(calls.join(), 'suicide');
+    assert.equal(g.Memory.xs.block.E36N36.ow, 'Bezoka', 'shard2 picks another room');
+    calls.length = 0;
+    role.run(claimer({ owner: { username: 'Bezoka' } }, {}));
+    assert.equal(calls.join(), 'suicide');
+    calls.length = 0;
+    role.run(claimer({ reservation: { username: 'Harabi', ticksToEnd: 100 } }, { xTarget: 1 }));
+    assert.equal(calls.join(), 'attack', 'anyone else\'s: worn down as before');
+});

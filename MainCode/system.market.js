@@ -393,7 +393,7 @@ function sellTradeGoods() {
 }
 
 // Batteries above each room's stockpile (system.batteries.forSale: what profitable rooms make for sale).
-// Not where TabTrade runs (shardX): the allies get them there. Per room: into the best buy order paying
+// Not where we trade with the allies (shardX): they get them there. Per room: into the best buy order paying
 // at least what the energy in them is worth (BATTERY_ENERGY_COST x the energy reference price) and
 // BATTERY_FLOOR of the battery's recent price, else one sell order from its terminal, repriced each run.
 // A room's order is cancelled once it has nothing for sale (cracking, defending, back at its stockpile).
@@ -402,7 +402,7 @@ const BATTERY_FLOOR = 0.7;
 const BATTERY_MIN = 1000;
 const MAX_BATTERY_DEALS = 3;
 function sellBatteries() {
-    if (require('system.tabTrade').enabled()) return 0;
+    if (require('system.allies').trading()) return 0;
     const world = require('runtime.world');
     if (!world.maySell(RESOURCE_BATTERY)) return 0;
     const b = require('system.batteries');

@@ -200,3 +200,32 @@ test('main loop: segment keys go to their segments, travel data to heap, nothing
     assert.equal(g.Memory.basePlan, undefined, 'not saved with Memory');
     assert.deepEqual(JSON.parse(raw.segments[80]), { W1N1: { v: 1 } });
 });
+
+test('a profile window runs by itself on its shard and tick range, notes what the game loads, and its results go later', () => {
+    const { harness } = require('./harness');
+    const h = harness(), g = h.context;
+    h.load('runtime.memory').ensureInitialized();
+    const config = h.load('runtime.config'), profile = h.load('runtime.profile');
+    config.PROFILE_WINDOW.shardT = [100, 110];
+    g.Game.shard = { name: 'shardT' };
+    g.Game.time = 99;
+    assert.equal(profile.on(), false);
+    g.Game.time = 100;
+    assert.equal(profile.on(), true);
+    const ours = { name: 'A', controller: { my: true } }, left = { name: 'B', controller: {} };
+    g.Game.rooms = { A: ours, B: left };
+    g.Game.structures = { a: { room: ours }, b: { room: left }, c: { room: left } };
+    profile.endTick({ A: 2 });
+    assert.equal(g.Memory.profile.ticks, 1);
+    assert.equal(JSON.stringify([g.Memory.profile.world.ours, g.Memory.profile.world.structures, g.Memory.profile.world.away, g.Memory.profile.world.awayRooms]), '[1,3,2,1]');
+    g.Game.time = 110;
+    assert.equal(profile.on(), false);
+    profile.endTick({});
+    assert.equal(g.Memory.profile.ticks, 1, 'kept to be read');
+    g.Game.time = 110 + 5001;
+    profile.endTick({});
+    assert.equal(g.Memory.profile, undefined);
+    g.Game.shard = { name: 'shard2' };
+    g.Game.time = 105;
+    assert.equal(profile.on(), false);
+});

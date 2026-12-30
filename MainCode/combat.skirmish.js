@@ -131,19 +131,21 @@ function outlook(members, creeps, towers = 0, closeIn = false, friends = []) {
     const support = friends.reduce((n, c) => n + output(fighter(c)).ranged, 0);
     const ease = f => staffing.rawNeeded(f, f.hits);
     ours.sort((a, b) => ease(a) - ease(b));
+    // left: the share of its hits our weakest ends with.
+    const left = () => Math.max(0, Math.min(...ours.map(f => f.hits / f.max)));
     const start = theirs.length;
     for (let t = 0; t < PLAY_TICKS; t++) {
         const alive = theirs.filter(f => f.hits > 0);
-        if (!alive.some(f => output(f).melee + output(f).ranged > 0)) return { verdict: 'win', ticks: t };
+        if (!alive.some(f => output(f).melee + output(f).ranged > 0)) return { verdict: 'win', ticks: t, left: left() };
         const focus = alive.sort((a, b) => ease(a) - ease(b))[0];
         const sum = (list, k) => list.reduce((n, f) => n + output(f)[k], 0);
         const raw = (sum(alive, 'ranged') + (closeIn ? sum(alive, 'melee') : 0)) * MARGIN + towers;
         const dealt = sum(ours, 'ranged') + support, theirHeal = sum(alive, 'heal'), heal = sum(ours, 'heal');
         land(focus, dealt, theirHeal);
         land(ours[0], raw, heal);
-        if (ours[0].hits <= 0) return { verdict: 'lose', ticks: t };
+        if (ours[0].hits <= 0) return { verdict: 'lose', ticks: t, left: 0 };
     }
-    return { verdict: theirs.filter(f => f.hits > 0).length < start ? 'win' : 'even', ticks: PLAY_TICKS };
+    return { verdict: theirs.filter(f => f.hits > 0).length < start ? 'win' : 'even', ticks: PLAY_TICKS, left: left() };
 }
 // The one to fire on: of those in reach, the one our fire finishes soonest against the healing that reaches it
 // (kept once chosen, unless another is clearly quicker).

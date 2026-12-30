@@ -100,7 +100,8 @@ module.exports = {
         }
         if (creep.memory.trip === undefined) {
             creep.memory.trip = CREEP_LIFE_TIME - creep.ticksToLive;
-            if (Memory.expansion && Memory.expansion.t === dest) Memory.expansion.guardTrip = creep.memory.trip;
+            const job = require('system.expansion').job(dest);
+            if (job) job.guardTrip = creep.memory.trip;
             if (creep.memory.tempGuard) require('system.tempGuards').arrived(creep);
         }
         // The shared fight logic only when it would not retreat: a lost fight sends a creep home,

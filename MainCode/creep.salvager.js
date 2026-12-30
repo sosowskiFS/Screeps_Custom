@@ -27,10 +27,25 @@ var creep_salvager = {
             creep.suicide();
         }
 
+        // Its room attacked: only what it gets at safely (defense.loot), and it stays as long as the attack does.
+        const attacked = (Memory.roomsUnderAttack || []).includes(creep.room.name);
+        if (attacked) {
+            if (typeof creep.repair === 'function' && require('combat.tactics').guardRepairs(creep)) return;   // stepped out of an attacker's reach
+            const target = creep.memory.targetId && creep.memory.targetType !== 2 && Game.getObjectById(creep.memory.targetId);
+            if (target && !require('defense.loot').safe(creep, target)) {
+                creep.memory.targetId = undefined;
+                creep.memory.targetType = undefined;
+            }
+        }
+
         var newTarget = false;
         var foundObject = findTarget(creep, 0);
         if (foundObject) {
             delete creep.memory.idleSince;
+        }
+        if (!foundObject && attacked) {
+            require('combat.tactics').parkAtHome(creep);
+            return;
         }
         if (!foundObject) {
             // Spawned on demand: once there is nothing left to salvage, retire instead of idling
@@ -177,14 +192,15 @@ function findTarget(creep, amountWithdrawn) {
         }
     }
 
+    const fits = (Memory.roomsUnderAttack || []).includes(creep.room.name) ? o => require('defense.loot').safe(creep, o) : () => true;
     if ((_.sum(creep.carry) + amountWithdrawn) < creep.carryCapacity) {
         if (creep.memory.lastTargetId) {
             returnObject = creep.pos.findClosestByRange(FIND_TOMBSTONES, {
-                filter: (thisTombstone) => (_.sum(thisTombstone.store) > 0 && thisTombstone.id != creep.memory.lastTargetId)
+                filter: (thisTombstone) => (_.sum(thisTombstone.store) > 0 && thisTombstone.id != creep.memory.lastTargetId && fits(thisTombstone))
             });
         } else {
             returnObject = creep.pos.findClosestByRange(FIND_TOMBSTONES, {
-                filter: (thisTombstone) => (_.sum(thisTombstone.store) > 0)
+                filter: (thisTombstone) => (_.sum(thisTombstone.store) > 0 && fits(thisTombstone))
             });
         }
         if (returnObject) {
@@ -195,13 +211,13 @@ function findTarget(creep, amountWithdrawn) {
         } else {
             if (creep.memory.lastTargetId) {
                 returnObject = creep.pos.findClosestByRange(FIND_DROPPED_RESOURCES, {
-                    filter: (thisResource) => (thisResource.id != creep.memory.lastTargetId &&
+                    filter: (thisResource) => (thisResource.id != creep.memory.lastTargetId && fits(thisResource) &&
                         !mineralBudget.isDumped(creep.room.name, thisResource.resourceType) && require('room.reach').reachable(thisResource, creep))
                 });
             } else {
                 // Piles the lab worker dumped on purpose (excess minerals) are left to decay.
                 returnObject = creep.pos.findClosestByRange(FIND_DROPPED_RESOURCES, {
-                    filter: (thisResource) => !mineralBudget.isDumped(creep.room.name, thisResource.resourceType) && require('room.reach').reachable(thisResource, creep)
+                    filter: (thisResource) => fits(thisResource) && !mineralBudget.isDumped(creep.room.name, thisResource.resourceType) && require('room.reach').reachable(thisResource, creep)
                 });
             }
             if (returnObject) {
@@ -220,9 +236,9 @@ function findTarget(creep, amountWithdrawn) {
         // drop non-energy goods (excess; system.mineralBudget) instead of waiting.
         const carried = _.findKey(creep.carry);
         const amount = carried ? creep.carry[carried] : 0;
-        const fits = s => s && s.store.getFreeCapacity(carried) >= Math.min(amount, 1);
+        const takes = s => s && s.store.getFreeCapacity(carried) >= Math.min(amount, 1);
         let target = creep.room.storage;
-        if (carried && !fits(target)) target = fits(creep.room.terminal) ? creep.room.terminal : null;
+        if (carried && !takes(target)) target = takes(creep.room.terminal) ? creep.room.terminal : null;
         if (!target) {
             if (carried && carried !== RESOURCE_ENERGY) {
                 creep.drop(carried);

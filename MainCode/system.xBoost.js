@@ -1,13 +1,16 @@
 // system.xBoost — T3 boosts carried to the shardX rooms by creep, and kept in their boost lab.
 //
 // Terminals can't send across shards, so a shardX room's upgrade boost (XGH2O, x2 upgrading) and the quads'
-// boosts (ATTACK_BOOSTS: tough XGHO2, ranged XKHO2, move XZHO2, heal XLHO2, all T3) come from its sponsor
+// boosts (ATTACK_BOOSTS: tough XGHO2, ranged XKHO2, move XZHO2, heal XLHO2,
+// attack XUH2O, dismantle XZH2O, all T3) come from its sponsor
 // (the target's home, t.h) by hauler:
 //   - shardX reports, per target (system.shardX runX, progress.bn): what it is short of GOAL, for a
 //     room of ours with a lab built, not a decoy, not camped and not under attack (no armed players in
 //     it, and none for ATTACK_HOLD ticks). XGH2O only below RCL8 (the RCL8 limit makes it near useless);
 //     the quads' boosts at any level (tough, move and heal from 2026-12-06: the E17N43 attack drained
-//     shardX's tough boost; dismantle XZH2O the same day, for dismantler quads: combat.defenseProfile).
+//     shardX's tough boost; dismantle XZH2O the same day, for dismantler quads: combat.defenseProfile;
+//     attack XUH2O from 2026-12-26, for quads with ATTACK in place of WORK, combat.siege.arm: nothing
+//     carried it, and shardX was down to 1,400 in nine rooms with 390,000 on shard2).
 //     progress.bh: haulers there now.
 //   - the sponsor first gathers a full trip's load from the other rooms on its shard by terminal
 //     (gather, below), then (system.shardX.scheduleBoostHaul) orders one hauler (creep.xBoostHauler) per
@@ -40,8 +43,10 @@ const TOUGH = () => (typeof RESOURCE_CATALYZED_GHODIUM_ALKALIDE !== 'undefined' 
 const MOVE_BOOST = () => (typeof RESOURCE_CATALYZED_ZYNTHIUM_ALKALIDE !== 'undefined' ? RESOURCE_CATALYZED_ZYNTHIUM_ALKALIDE : 'XZHO2');
 const HEAL_BOOST = () => (typeof RESOURCE_CATALYZED_LEMERGIUM_ALKALIDE !== 'undefined' ? RESOURCE_CATALYZED_LEMERGIUM_ALKALIDE : 'XLHO2');
 const DISMANTLE_BOOST = () => (typeof RESOURCE_CATALYZED_ZYNTHIUM_ACID !== 'undefined' ? RESOURCE_CATALYZED_ZYNTHIUM_ACID : 'XZH2O');
-// The quads' boosts, in the order a trip carries them; the dismantle boost (XZH2O) for dismantler quads last.
-const ATTACK_BOOSTS = () => [TOUGH(), RANGED(), MOVE_BOOST(), HEAL_BOOST(), DISMANTLE_BOOST()];
+const MELEE_BOOST = () => (typeof RESOURCE_CATALYZED_UTRIUM_ACID !== 'undefined' ? RESOURCE_CATALYZED_UTRIUM_ACID : 'XUH2O');
+// The quads' boosts, in the order a trip carries them: what every quad wears first, then the attack boost
+// (XUH2O) and the dismantle boost (XZH2O), which only quads with ATTACK or WORK use.
+const ATTACK_BOOSTS = () => [TOUGH(), RANGED(), MOVE_BOOST(), HEAL_BOOST(), MELEE_BOOST(), DISMANTLE_BOOST()];
 const BOOSTS = () => [UPGRADE()].concat(ATTACK_BOOSTS());
 
 function labsIn(room) {
@@ -89,7 +94,7 @@ function labMineral(room, carried) {
     return require('defense.rangedBoost').forRoom(room);
 }
 
-// A shardX room's shortfall: { XGH2O?: n, XGHO2?: n, XKHO2?: n, XZHO2?: n, XLHO2?: n }, or null. hostile: armed players there (seen by
+// A shardX room's shortfall: { res: n } (XGH2O below RCL8 only, ATTACK_BOOSTS at any level), or null. hostile: armed players there (seen by
 // system.shardX) or the room camped.
 function needs(room, hostile) {
     if (!room || !room.controller || !room.controller.my) return null;
@@ -205,7 +210,7 @@ function gather(home, want, exclude = new Set(), label) {
     const donorList = donors(home, exclude);
     const used = new Set();
     let pending = false;
-    // (And what else is wanted: an attack home's XUH2O, combat.siege.arm.)
+    // (And whatever else is wanted.)
     for (const res of new Set([...BOOSTS(), ...Object.keys(want)])) {
         let short = (want[res] || 0) - available(home, res);
         if (short < MIN_SEND) continue;
@@ -264,4 +269,4 @@ function shareLeftover() {
 }
 
 module.exports = { needs, loadFor, tripLoad, gather, donors, hold, held, donorSpare, body, available, stock, underAttack, upgradeBoostUsed, labMineral, shareLeftover,
-    UPGRADE, RANGED, TOUGH, MOVE_BOOST, HEAL_BOOST, DISMANTLE_BOOST, ATTACK_BOOSTS, BOOSTS, GOAL, MIN_HAUL, MAX_PAIRS, ATTACK_HOLD, REPORT_LAG, MIN_UPGRADE, DONOR_KEEP, HOLD_TTL };
+    UPGRADE, RANGED, TOUGH, MOVE_BOOST, HEAL_BOOST, MELEE_BOOST, DISMANTLE_BOOST, ATTACK_BOOSTS, BOOSTS, GOAL, MIN_HAUL, MAX_PAIRS, ATTACK_HOLD, REPORT_LAG, MIN_UPGRADE, DONOR_KEEP, HOLD_TTL };

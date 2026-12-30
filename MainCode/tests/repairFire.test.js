@@ -57,14 +57,20 @@ test('a repairer under attack goes to the barrier falling soonest, and keeps one
     assert.equal(repair.fireTarget(creep), null, 'not under attack: the room target as before');
 });
 
-test('nothing near breaking (past 3,000 ticks): the room target as before', () => {
+test('a barrier under real fire comes first however far from breaking; a stray hit does not', () => {
     const s = setup();
     const repair = s.h.load('creep.repair');
     s.g.Memory.roomsUnderAttack = ['R'];
     s.g.Game.time = 300;
-    s.north.hits = 10000000;
-    s.fire([['north', 2800]]);
-    assert.equal(repair.fireTarget({ room: s.room, memory: {} }), null);
+    s.north.hits = 9000000;     // W1N6: 3,900 ticks off at 2,300 a tick, with an untouched one a little lower
+    s.fire([['north', 2300]]);
+    assert.equal(repair.fireTarget({ room: s.room, memory: { structureTarget: 'far' } }), 'north');
+    const t = setup();
+    t.g.Memory.roomsUnderAttack = ['R'];
+    t.g.Game.time = 300;
+    t.north.hits = 9000000;
+    t.fire([['north', 30]]);
+    assert.equal(t.h.load('creep.repair').fireTarget({ room: t.room, memory: {} }), null);
 });
 
 test('a tower holding fire mends the barrier under fire: urgent, or alone; never below its burst reserve or from far off', () => {

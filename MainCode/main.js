@@ -33,6 +33,7 @@ const phases = [
     ['attackQuads', () => require('system.attackQuads').run()],   // before guardSquads: its boost leases count attack squads
     ['attackDrain', () => require('system.attackDrain').run()],   // nukes and terminal node strikes; before guardSquads too: its boost lease
     ['autoAttack', () => require('system.autoAttack').run()],     // shardX only: opens attack orders on listed players
+    ['nodeDefense', () => require('system.nodeDefense').run()],   // terminal nodes beside RCL8 rooms under attack; before guardSquads too: its boost lease
     ['guardSquads', () => require('system.guardSquads').run()],
     ['nukes', () => require('defense.nukes').run()],   // ramparts over what incoming nukes will hit
     ['defense', defense.handleTowersAndRooms],
@@ -54,7 +55,7 @@ const phases = [
     ['retire', retire.run],
     ['powerCreeps', powerCreeps.run],
     ['memoryCleanup', memoryCleanup.run],
-    ['tabTrade', () => require('system.tabTrade').run()],   // allies (TabTrade, segment 99): last, after every other terminal send
+    ['allies', () => require('system.allies').run()],   // allies (simpleAllies, segment 90): last, after every other terminal send
 ];
 module.exports.loop = function () {
     const started = Game.cpu.getUsed ? Game.cpu.getUsed() : 0;   // what the engine spent before our code

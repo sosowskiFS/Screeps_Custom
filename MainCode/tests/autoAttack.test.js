@@ -29,7 +29,7 @@ function world({ homes = { E19N44: {} }, bad = { E14N47: 'Totalschaden' }, costs
     g.Memory.labList = {};
     for (const name in homes) {
         const room = { name, energyCapacityAvailable: 12900, controller: { my: true, level: homes[name].level || 8 },
-            storage: { my: true, store: Object.assign({}, homes[name].stock || FULL) }, find: () => [] };
+            storage: { my: true, store: Object.assign({ [g.RESOURCE_ENERGY]: homes[name].energy === undefined ? 300000 : homes[name].energy }, homes[name].stock || FULL) }, find: () => [] };
         g.Game.rooms[name] = room;
         g.Game.spawns['S' + name] = { room, pos: { x: 25, y: 25, roomName: name } };
         g.Memory.observerList[name] = ['o'];
@@ -97,6 +97,19 @@ test('the stock wanted covers the biggest squad planned against a towered room',
         const parts = siege.squadParts(siege.composition(need, 12900, kind));
         for (const p in res) assert.ok(parts[p] * 30 < want[res[p]], kind + ' ' + need + ' ' + p + ' ' + parts[p] * 30);
     }
+});
+
+test('a home short of energy, or attacked by a player a moment ago, opens none; one left in peace since does', () => {
+    const poor = world({ homes: { E19N44: { energy: 115000 } } });
+    poor.auto.run();
+    assert.deepEqual(poor.orders(), []);
+    const w = world();
+    w.g.Memory.defenseWatch = { E19N44: { first: w.g.Game.time - 3000, last: w.g.Game.time - 460, deep: true } };
+    w.auto.run();
+    assert.deepEqual(w.orders(), []);
+    w.g.Memory.defenseWatch.E19N44.last = w.g.Game.time - 1450;
+    w.auto.run();
+    assert.deepEqual(w.orders(), ['E19N44>E14N47']);
 });
 
 test('targets: listed players only (any case), seen lately, not whitelisted, in range, within 500 ticks', () => {

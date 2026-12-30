@@ -8,6 +8,8 @@ function setup() {
     g.Game.shard = { name: 'shardX' };
     g.Game.time = 1000;
     g.CREEP_CLAIM_LIFE_TIME = 600;
+    g.BODYPART_COST = { move: 50, carry: 50, work: 100, attack: 80, ranged_attack: 150, heal: 250, claim: 600, tough: 10,
+        MOVE: 50, CARRY: 50, WORK: 100, ATTACK: 80, RANGED_ATTACK: 150, HEAL: 250, CLAIM: 600, TOUGH: 10 };
     g.RESOURCE_ENERGY = 'energy';
     g.Game.gcl = { level: 10 };
     g.Memory.expandIntel = {};
@@ -15,25 +17,28 @@ function setup() {
 }
 const target = { r: 'W1N22', h: 'shard2:E1N16', e: 'W0N20', t: 300 };
 
-test('bait rooms: within 3 of a target, unclaimed and unreserved by others, claimable within a claimer\'s life', () => {
+test('decoys: only right beside a target (north, east, south, west), unclaimed and unreserved by others, claimable within a claimer\'s life', () => {
     const { g, bait } = setup();
     const intel = g.Memory.expandIntel;
-    intel.W2N22 = { n: 1, t: 1 };                       // 1-source rooms count
-    intel.W2N23 = { n: 2, t: 1, o: 'Harabi' };          // owned by someone else
-    intel.W1N23 = { n: 2, t: 1, r: 'Harabi' };          // reserved by someone else
-    intel.W1N21 = { n: 2, t: 1 };
-    intel.W4N22 = { n: 2, t: 1 };                       // 3 away: 300 + 150 + margin fits in 600
-    intel.W5N22 = { n: 2, t: 1 };                       // 4 away: outside the radius
-    intel.W0N22 = { n: 2, t: 1 };                       // highway
-    g.Memory.bait = { block: { W1N21: 5000 } };          // refused a creep until 5000
+    intel.W2N22 = { n: 1, t: 1 };                       // west: 1-source rooms count
+    intel.W1N21 = { n: 2, t: 1 };                       // south
+    intel.W1N23 = { n: 2, t: 1, r: 'Harabi' };          // north: reserved by someone else
+    intel.W0N22 = { n: 2, t: 1 };                       // east: a highway
+    intel.W2N23 = { n: 2, t: 1 };                       // diagonal
+    intel.W3N22 = { n: 2, t: 1 };                       // two away
+    g.Memory.xs = { tag: { W3N22: { h: 'shard2:E1N16', e: 'W0N20', t: 200 } } };    // scouted: no reason any more
+    const names = list => list.map(b => b.r).sort().join();
     const list = bait.report([target]);
-    assert.equal(JSON.stringify(list.map(b => b.r).sort()), JSON.stringify(['W2N22', 'W4N22']));
+    assert.equal(names(list), 'W1N21,W2N22');
     const near = list.find(b => b.r === 'W2N22');
     assert.equal(near.cl, 0);
     assert.equal(near.k, 350, 'the target\'s trip plus 50 a room');
     assert.equal(near.h, 'shard2:E1N16', 'ordered by the target\'s sponsor');
-    // A slower target: the 3-away room can't be claimed in time any more.
-    assert.equal(bait.report([Object.assign({}, target, { t: 450 })]).map(b => b.r).includes('W4N22'), false);
+    g.Memory.bait.block.W1N21 = 5000;                    // refused a creep until 5000
+    assert.equal(names(bait.report([target])), 'W2N22');
+    // A slower target: no claimer gets there in time any more.
+    assert.equal(bait.report([Object.assign({}, target, { t: 520 })]).length, 0);
+    assert.equal(bait.report([]).length, 0, 'no claim or done mode: nothing');
 });
 
 test('a bait room we hold stays listed first (a keeper creep), with its upgrade block', () => {
@@ -57,9 +62,10 @@ test('GCL: free slots after every shard\'s rooms, the targets not held, and clai
     g.Game.rooms.A = { controller: { my: true } };
     // 10 levels; 5 + 2 rooms on the home shards, 1 here; one of two targets not held.
     const prog = { W1N22: { cl: 1 } };
-    assert.equal(bait.freeSlots([5, 2, undefined], [target, { r: 'W9N9' }], prog), 1);
+    // and one slot kept for the next expansion.
+    assert.equal(bait.freeSlots([4, 2, undefined], [target, { r: 'W9N9' }], prog), 1);
     g.Game.creeps.c = { memory: { priority: 'xBait', destination: 'W2N22' }, getActiveBodyparts: t => (t === g.CLAIM ? 1 : 0) };
-    assert.equal(bait.freeSlots([5, 2], [target, { r: 'W9N9' }], prog), 0);
+    assert.equal(bait.freeSlots([4, 2], [target, { r: 'W9N9' }], prog), 0);
     delete g.Game.creeps.c;
     bait.noteGcl();
     assert.equal(bait.freeSlots([0], [], {}), 0, 'a claim refused for GCL backs off');
@@ -265,52 +271,178 @@ test('a bait claimer finding the controller walled in (our walls from before the
     assert.ok(h.load('system.bait').body(true).includes(g.ATTACK), 'the claimer carries an ATTACK part');
 });
 
-test('a bait centre (dropped target): the room itself and the rooms within 3 of it, ordered by its old sponsor', () => {
-    const { g, bait } = setup();
-    const focus = { r: 'W1N9', h: 'shard2:E3N12', e: 'E0N10', t: 481 };
-    const centre = { r: 'W1N22', h: 'shard2:E1N16', e: 'W0N20', t: 353 };
-    g.Game.rooms.W1N22 = { name: 'W1N22', controller: { my: true }, find: () => [{}, {}] };
-    bait.claimed('W1N22', 'W1N22');     // shardX marks an owned centre as a bait room
-    g.Memory.expandIntel.W2N23 = { n: 2, t: 1 };
-    const list = bait.report([focus], [centre]);
-    const own = list.find(b => b.r === 'W1N22');
-    assert.ok(own, 'the centre itself');
-    assert.equal(own.cl, 1);
-    assert.equal(own.h, 'shard2:E1N16');
-    assert.equal(list.find(b => b.r === 'W2N23').h, 'shard2:E1N16');
-    // The focused target is never a bait room.
-    g.Game.rooms.W1N9 = { name: 'W1N9', controller: { my: true } };
-    assert.equal(bait.report([focus], [centre]).some(b => b.r === 'W1N9'), false);
+// Real room W1N22 (the target) with its neighbours, able to send its own decoy creeps.
+function realRoom(g, h, name, extra = {}) {
+    h.load('spawn.essentials').ok = () => true;
+    g.Game.map.describeExits = r => { const e = h.load('system.expansion'), p = e.parse(r);
+        return { 1: e.format(p.x, p.y - 1), 3: e.format(p.x + 1, p.y), 5: e.format(p.x, p.y + 1), 7: e.format(p.x - 1, p.y) }; };
+    return g.Game.rooms[name] = Object.assign({ name, storage: {}, energyCapacityAvailable: 5600, energyAvailable: 5600,
+        controller: { my: true, level: 7 }, find: t => (t === g.FIND_MY_SPAWNS ? [{}] : []) }, extra);
+}
+
+test('a shardX room sends its own decoy creeps next door; one that can\'t leaves it to the home over the portal', () => {
+    const { g, h, bait } = setup();
+    g.Memory.expandIntel.W2N22 = { n: 1, t: 1 };
+    const home = realRoom(g, h, 'W1N22');
+    const entry = () => bait.report([target]).find(b => b.r === 'W2N22');
+    assert.equal(entry().h, 'shardX:W1N22');
+    assert.equal(entry().k, 100, 'a walk next door');
+    const [order] = bait.due(bait.report([target]), 1, 'shardX', ['W1N22'], [], [], {});
+    assert.equal(order.home, 'W1N22');
+    assert.equal(JSON.stringify([order.memory.destination, order.memory.claim, order.memory.xShard]), JSON.stringify(['W2N22', 1, undefined]), 'no portal');
+    assert.equal(bait.due(bait.report([target]), 1, 'shard2', ['E1N16'], [], [], {}).length, 0, 'not ordered twice');
+    assert.ok(bait.report([Object.assign({}, target, { t: 590 })]).find(b => b.r === 'W2N22'), 'even too far for a claimer over the portal');
+    for (const [why, change] of [['under attack', () => { g.Memory.roomsUnderAttack = ['W1N22']; }],
+        ['too small', () => { g.Memory.roomsUnderAttack = []; home.energyCapacityAvailable = 800; }],
+        ['no storage', () => { home.energyCapacityAvailable = 5600; delete home.storage; }],
+        ['no way there', () => { home.storage = {}; g.Game.map.describeExits = () => ({}); }]]) {
+        change();
+        assert.equal(entry().h, 'shard2:E1N16', why);
+    }
 });
 
-test('everywhere else scouted: every room a claimer reaches in time is a bait room, sponsored by the home that scouted it fastest, after the rooms around the targets', () => {
+test('decoys stand beside any normal room of ours, not only the targets; one beside a decoy does not count', () => {
+    const { g, h, bait } = setup();
+    realRoom(g, h, 'E26N31');                             // no target: grown by system.expansion
+    g.Memory.expandIntel.E27N31 = { n: 1, t: 1 };
+    g.Memory.expandIntel.E28N31 = { n: 1, t: 1 };
+    assert.equal(bait.report([target]).map(b => b.r + '@' + b.h).join(), 'E27N31@shardX:E26N31');
+    g.Memory.bait.rooms.E27N31 = { t: 'E26N31' };
+    g.Game.rooms.E27N31 = { name: 'E27N31', controller: { my: true, level: 3 }, find: () => [] };
+    assert.equal(bait.report([target]).map(b => b.r).join(), 'E27N31');
+});
+
+test('decoys beside none of our real rooms are unclaimed at once, their sites and leftovers cleared; the others stay', () => {
+    const { g, h, bait } = setup();
+    realRoom(g, h, 'W1N22');
+    const gone = [], removed = [];
+    g.STRUCTURE_CONTROLLER = 'controller';
+    const decoy = name => {
+        g.Memory.bait.rooms[name] = { t: 'W1N22' };
+        const standing = [];
+        for (const type of [g.STRUCTURE_WALL, g.STRUCTURE_SPAWN, g.STRUCTURE_CONTAINER, 'controller']) {
+            const s = { structureType: type, destroy: () => { if (name === 'W5N5') return -4; standing.splice(standing.indexOf(s), 1); return g.OK; } };
+            standing.push(s);
+        }
+        g.Game.rooms[name] = { name, standing, controller: { my: true, level: 3, unclaim: () => { gone.push(name); return g.OK; } },
+            find: t => (t === g.FIND_MY_CONSTRUCTION_SITES ? [{ remove: () => removed.push(name) }] : t === g.FIND_STRUCTURES ? standing.slice() : []) };
+    };
+    bait.state();
+    ['W2N22', 'W2N23', 'W3N22', 'W5N5'].forEach(decoy);
+    decoy('E29N35');                                      // beside a target that is lost just now
+    g.Memory.remoteIntel = { W2N23: { t: 1, s: [], c: 1, b: 1 } };
+    g.Memory.remoteLost = { W2N23: { h: 'W1N22', decoy: 1, t: 1 } };
+    const targets = [target, { r: 'E29N36', h: 'shard2:E32N39', e: 'E30N40', t: 369 }];
+    assert.equal(bait.release([]).length, 0, 'no targets read: nothing given up');
+    assert.equal(gone.length, 0);
+    bait.release(targets);
+    // Torn down first (only possible while it is ours), containers left for the miners; then unclaimed, once.
+    bait.leave();
+    assert.equal(gone.length, 0);
+    assert.equal(g.Game.rooms.W2N23.standing.map(s => s.structureType).join(), g.STRUCTURE_CONTAINER + ',controller');
+    assert.equal(g.Game.rooms.W2N22.standing.length, 4, 'a decoy we keep is not touched');
+    g.Game.time++;
+    bait.leave();
+    assert.equal(gone.sort().join(), 'W2N23,W3N22');
+    // Others' creeps in W5N5: nothing there can be destroyed; unclaimed as it is in the end.
+    g.Game.time += bait.LEAVE_MAX;
+    bait.leave();
+    bait.leave();
+    assert.equal(gone.sort().join(), 'W2N23,W3N22,W5N5');
+    assert.equal(removed.sort().join(), 'W2N23,W3N22,W5N5');
+    // Ours until the tick ends: no normal rooms meanwhile (to stand decoys beside, or support), and not unclaimed twice.
+    assert.equal(bait.realRooms(targets).sort().join(), 'E29N36,W1N22');
+    assert.equal(h.load('system.expansion').normalRooms().join(), 'W1N22');
+    assert.equal(bait.report(targets).map(b => b.r).sort().join(), 'E29N35,W2N22');
+    bait.release(targets);
+    assert.equal(gone.length, 3);
+    for (const name of gone) delete g.Game.rooms[name];
+    bait.report(targets);
+    assert.equal(Object.keys(g.Memory.bait.rooms).sort().join(), 'E29N35,W2N22');
+    assert.equal(g.Memory.remoteIntel.W2N23.b, undefined, 'mined as any remote from now on, with a reserver');
+    assert.equal(g.Memory.remoteLost.W2N23, undefined, 'no more guards for it');
+    assert.ok(g.Game.rooms.W1N22, 'real rooms are never touched');
+});
+
+test('a decoy too far from our rooms that expansion wants becomes a normal room, its own neighbours decoys', () => {
+    const { g, h, bait } = setup();
+    realRoom(g, h, 'E28N31');
+    const gone = [];
+    bait.state();
+    for (const name of ['E26N31', 'E27N32', 'E25N31']) {
+        g.Memory.bait.rooms[name] = { t: 'E28N31' };
+        g.Game.rooms[name] = { name, controller: { my: true, level: 3, unclaim: () => { gone.push(name); return g.OK; } }, find: () => [] };
+    }
+    h.load('system.expansion').takeOver = name => name === 'E26N31';
+    bait.release([{ r: 'E28N31', h: 'shard2:E32N33', e: 'E30N30', t: 323 }]);
+    bait.leave();
+    assert.equal(gone.join(), 'E27N32');
+    assert.equal(bait.isBait('E26N31'), false);
+    assert.equal(bait.isBait('E25N31'), true, 'beside the new normal room');
+});
+
+test('no GCL slot left for an expansion: the decoy beside its room is unclaimed, else the lowest; decoys can\'t take the slot back', () => {
+    const { g, role, bait, h } = creepSetup();
+    const expansion = h.load('system.expansion');
+    const gone = [];
+    bait.state();
+    const decoy = (name, level) => { g.Memory.bait.rooms[name] = { t: 'x' };
+        g.Game.rooms[name] = { name, controller: { my: true, level, unclaim: () => { gone.push(name); g.Game.rooms[name].controller.my = false; return g.OK; } }, find: () => [] }; };
+    decoy('E28N34', 1); decoy('E29N34', 4); decoy('W2N22', 2); decoy('W1N21', 3);
+    assert.equal(bait.dropFor('E29N33'), 'E29N34', 'sharing an edge before a corner, whatever its level');
+    assert.equal(bait.dropFor('E29N33'), 'E28N34', 'one leaving already does not count');
+    assert.equal(bait.dropFor('E29N33'), 'W2N22', 'none next to it: the lowest');
+    bait.leave();
+    assert.equal(gone.length, 3);
+    // The slot freed waits for the expansion's claimer.
+    g.Game.gcl.level = 2;                                  // W1N21 and the free one
+    g.Memory.expansion = { t: 'E29N33', st: 'claim', bad: {} };
+    assert.equal(expansion.roomsOwned(), 1);
+    const c = creep(g, room(g, 0), 0, { claim: true });
+    role.run(c);
+    assert.equal(c.calls.join(), 'suicide');
+    g.Memory.expansion.st = 'develop';
+    g.Game.rooms.E29N33 = { name: 'E29N33', controller: { my: true, level: 1 }, find: () => [] };
+    c.calls.length = 0;
+    role.run(c);
+    assert.equal(c.calls.join(), 'claim');
+});
+
+test('a creep bound for a room that is no decoy any more goes, instead of claiming it again', () => {
+    const { g, role, bait } = creepSetup();
+    bait.report([target]);
+    const r = room(g, 0);
+    const c = creep(g, r, 0, { claim: true });
+    role.run(c);
+    assert.equal(c.calls.join(), 'claim', 'beside W1N22');
+    c.calls.length = 0;
+    c.memory.destination = 'W3N22';
+    role.run(c);
+    assert.equal(c.calls.join(), 'suicide');
+});
+
+test('no decoy in a room a whitelisted player reserves, owns or already works', () => {
     const { g, bait } = setup();
-    const intel = g.Memory.expandIntel;
-    intel.W2N22 = { n: 2, t: 1 };                                 // next to the target
-    intel.E21N33 = { n: 1, t: 1 }; intel.E22N33 = { n: 2, t: 1 }; intel.E23N33 = { n: 2, t: 1, o: 'Harabi' };
-    intel.E27N33 = { n: 2, t: 1 };
-    g.Memory.xs = { tag: {
-        E21N33: { h: 'shard3:E29N43', e: 'E30N40', t: 420 },
-        E22N33: { h: 'shard1:E28N48', e: 'E30N40', t: 200 },
-        E23N33: { h: 'shard1:E28N48', e: 'E30N40', t: 210 },     // someone else's room
-        E27N33: { h: 'shard1:E28N48', e: 'E30N40', t: 560 },     // too far for a claimer
-        W2N22: { h: 'shard2:E3N12', e: 'E0N10', t: 400 },        // already listed by the target
-    } };
-    const list = bait.report([target]);
-    assert.equal(list.map(b => b.r).join(), 'W2N22,E22N33,E21N33', 'the target\'s ring first, then the rest by trip');
-    const wide = list.find(b => b.r === 'E21N33');
-    assert.equal(wide.h, 'shard3:E29N43');
-    assert.equal(wide.e, 'E30N40');
-    assert.equal(wide.k, 420);
-    assert.equal(list.find(b => b.r === 'W2N22').h, 'shard2:E1N16', 'around a target: still its sponsor');
-    // Without targets (shardX off or scouting) nothing is reported.
-    assert.equal(bait.report([]).length, 0);
+    g.Memory.whiteList = ['Bezoka'];
+    g.Memory.expandIntel.W2N22 = { n: 1, t: 1 };
+    const listed = () => bait.report([target]).some(b => b.r === 'W2N22');
+    assert.equal(listed(), true);
+    g.Memory.remoteIntel = { W2N22: { t: 1, s: [], c: 1, r: 'Bezoka' } };     // seen by remote mining, not by a scout
+    assert.equal(listed(), false);
+    g.Memory.remoteIntel = {};
+    const miner = { owner: { username: 'Bezoka' }, pos: { x: 30, y: 26 }, body: [{ type: g.WORK, hits: 100 }] };
+    g.Game.rooms.W2N22 = { name: 'W2N22', controller: { my: false, pos: { x: 10, y: 10 } },
+        find: t => (t === g.FIND_HOSTILE_CREEPS ? [miner] : t === g.FIND_SOURCES ? [{ pos: { x: 30, y: 25 } }] : []) };
+    assert.equal(listed(), false, 'its miner at the source');
+    g.Game.time++;
+    miner.pos = { x: 5, y: 40 };
+    assert.equal(listed(), true, 'only passing through');
 });
 
 test('no new bait claims while shardX is short of CPU', () => {
     const { g, h, bait } = setup();
     g.Game.cpu.bucket = 9000;
-    assert.equal(bait.freeSlots([0], [], {}), 10);
+    assert.equal(bait.freeSlots([0], [], {}), 9);
     g.Game.cpu.bucket = 3000;
     assert.equal(bait.freeSlots([0], [], {}), 0, 'low bucket');
     g.Game.cpu.bucket = 9000;
@@ -874,7 +1006,7 @@ test('CPU: isActive only where the room holds more than its level allows; nothin
     assert.equal(looks, 2);
 });
 
-test('an idle decoy skips its checks for a while and, its controller timer healthy, works one tick in two', () => {
+test('an idle decoy skips its checks for a while and, its controller timer healthy, works one tick in five', () => {
     const { g, role } = creepSetup();
     const r = room(g, 2);
     g.Game.rooms.W2N22 = r;
@@ -883,13 +1015,13 @@ test('an idle decoy skips its checks for a while and, its controller timer healt
     assert.equal(c.calls[c.calls.length - 1], 'upgrade');
     assert.equal(c.memory.idle, g.Game.time + role.IDLE_RECHECK, 'nothing to do: idle hold');
     let worked = 0;
-    for (let i = 1; i <= 4; i++) {
+    for (let i = 1; i <= role.IDLE_DUTY; i++) {
         g.Game.time += 1;
         const before = c.calls.length;
         role.run(c);
         if (c.calls.length > before) worked++;
     }
-    assert.equal(worked, 2, 'one tick in IDLE_DUTY');
+    assert.equal(worked, 1, 'one tick in IDLE_DUTY');
     g.Game.time += role.IDLE_RECHECK;
     const before = c.calls.length;
     role.run(c);

@@ -198,3 +198,61 @@ test('nothing shed: no creep tier is worked out; shedding: asked only on ticks w
     assert.deepEqual(tiers.slice().sort(), ['a', 'b'], 'each asked once in 4 ticks');
     assert.deepEqual(ran, want);
 });
+
+// shard2, 2026-12-23: bucket empty at shed 3, one tick in six lost, the average still rising.
+test('an empty bucket: work that can wait does, economy creeps run one tick in four, until the bucket is back', () => {
+    const { h, g, gov } = setup();
+    const metrics = h.load('runtime.metrics');
+    const ran = () => { const out = []; metrics.runPhases(['defense', 'creeps', 'minerals', 'construction', 'roads'].map(n => [n, () => out.push(n)])); return out.join(); };
+    const share = tier => { let n = 0; for (let t = 0; t < 8; t++) { g.Game.time++; if (gov.shouldRun('c', tier)) n++; } return n; };
+    assert.equal(ran(), 'defense,creeps,minerals,construction,roads');
+    g.Memory.cpuGov.shed = 3;
+    g.Game.cpu.bucket = 100;
+    assert.equal(ran(), 'defense,creeps,minerals');
+    assert.equal(share('essential'), 8);
+    assert.equal(share('economy'), 2);
+    assert.equal(share('optional'), 2, 'lab workers and the like: as at shed 3');
+    g.Game.cpu.bucket = 1500;
+    assert.equal(ran(), 'defense,creeps,minerals', 'not until it is well clear');
+    g.Game.cpu.bucket = 2000;
+    assert.equal(ran(), 'defense,creeps,minerals,construction,roads');
+    assert.equal(share('economy'), 4, 'shed 3 again');
+    // Right after a pixel (800 kept): no recovery.
+    g.Game.cpu.bucket = 800;
+    assert.equal(gov.recovering(), false);
+});
+
+// shard2, 2026-12-23/24: a creep on an exit tile changes rooms every tick it stands there. Running one tick in four it was
+// always back where it came from on its turn, and nobody thinned so got over a border: remote haulers 91 -> 49, claimers 0,
+// a new path searched on every turn (12 CPU a tick).
+test('thinned creeps get over room borders: on an exit tile they run every tick', () => {
+    for (const [shed, bucket] of [[3, 5000], [3, 100]]) for (const tier of ['economy', 'optional']) for (const name of ['a', 'b', 'c', 'd']) {
+        const { g, gov } = setup();
+        gov.shedLevel();   // makes cpuGov
+        g.Memory.cpuGov.shed = shed;
+        g.Game.cpu.bucket = bucket;
+        const c = { name, memory: { priority: 'work', homeRoom: 'A' }, room: { name: 'A' }, pos: { x: 45, y: 20 } };
+        let dx = 0, turns = 0;
+        const local = harness({
+            'creep.registry': { roles: { work: () => { dx = 1; turns++; } }, fallback() {}, tierOf: () => tier },
+            'creep.baseOp': { run() {} },
+        });
+        local.context.Memory = g.Memory;
+        local.context.Game = g.Game;
+        const creeps = local.load('system.creeps');
+        g.Game.creeps = { [name]: c };
+        for (let t = 0; t < 60; t++) {
+            g.Game.time++;
+            dx = 0;
+            creeps.handleCreepOperations();
+            // The engine: the step (none off the map), then whoever is on an exit tile is put in the next room.
+            const x = c.pos.x + dx;
+            if (x <= 49) c.pos.x = x;
+            if (c.pos.x === 49) { c.room.name = 'B'; c.pos.x = 0; }
+            else if (c.pos.x === 0) { c.room.name = 'A'; c.pos.x = 49; }
+        }
+        assert.equal(c.room.name + (c.pos.x > 0 && c.pos.x < 49), 'Btrue', `${tier}, bucket ${bucket}, ${name}: over and off the border`);
+        assert.ok(turns < 40, 'still thinned elsewhere');
+        assert.ok(gov.shedLevel() === 3);
+    }
+});

@@ -37,11 +37,11 @@ const BASE_IDLE = 100;           // nothing of the plan to place: look again aft
 const SITE_RETRY = 20;           // a site that could not be placed
 // Idle decoys (2026-12-01 profile: 38 decoys, 0.65 CPU each, a quarter of shardX). Nothing to wall, bait,
 // fill or build: no looking again for IDLE_RECHECK ticks, straight to upgrading. While that holds and the
-// controller's timer is healthy (not timerLow), it works one tick in IDLE_DUTY and rests in between:
-// half the upgrading, half the intents. Armed hostiles in the room end the rest at once.
+// controller's timer is healthy (not timerLow), it works one tick in IDLE_DUTY and rests in between: the
+// upgrading is worth nothing past that timer (2026-12-30: 17 decoys, 9 CPU, shardX's biggest user; it was 1 in 2). Armed hostiles in the room end the rest at once.
 const IDLE_RECHECK = 10;
 const SEAT_WAIT = 3;             // how near it waits for a tile beside a source to come free
-const IDLE_DUTY = 2;
+const IDLE_DUTY = 5;
 
 // A site placed this tick only shows next tick: noted (creep._placed) so the creep doesn't count
 // itself idle (IDLE_RECHECK) the tick it found work.
@@ -351,6 +351,11 @@ function run(creep) {
         creep.suicide();      // portalStep takes it to shardX; anything else is a stray
         return;
     }
+    // Its room is no decoy any more (system.bait release), and not ours: nothing left to do.
+    if (!bait.wanted(dest)) {
+        creep.suicide();
+        return;
+    }
     if (combat.escape(creep)) return;
     // While armed hostiles are in this room, or hold the one it is going to, every move keeps out of
     // their reach: in each room it can see (ours nearby give it vision), their reach is a wall.
@@ -380,6 +385,7 @@ function run(creep) {
     }
     if (c.upgradeBlocked > 0) return give(creep, Game.time + c.upgradeBlocked);
     if (!creep.getActiveBodyparts(CLAIM)) return give(creep, Game.time + 1);
+    if (bait.slotTaken()) return creep.suicide();     // the last GCL slot is the expansion's
     require('creep.claimer').signClaim(creep, c);   // signed as it claims (creep.claimer CLAIM_SIGN)
     const result = creep.claimController(c);
     if (result === ERR_NOT_IN_RANGE) {

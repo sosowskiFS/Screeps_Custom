@@ -40,20 +40,24 @@ function handleRoomOperations(thisRoom) {
 
     // A border hopper by our ramparts: every tick but the sweep's, the room it hops into, for healers
     // waiting there (defense.hopper). A sighting counts a few ticks.
-    const hopRoom = Game.time % 20 !== 0 && Memory.observerList[roomName] && Memory.observerList[roomName].length > 0 &&
+    const has = Memory.observerList[roomName] && Memory.observerList[roomName].length > 0;
+    // Under attack: the terminal nodes in the rooms around, every other tick at most (system.nodeDefense).
+    const watchRoom = Game.time % 20 !== 0 && has && require('system.nodeDefense').observeRequest(roomName);
+    if (watchRoom) operateObserver(roomName, watchRoom);
+    const hopRoom = !watchRoom && Game.time % 20 !== 0 && Memory.observerList[roomName] && Memory.observerList[roomName].length > 0 &&
         require('defense.hopper').observeRequest(roomName);
     if (hopRoom) operateObserver(roomName, hopRoom);
     // An attack order's target (system.attackQuads): every INTEL_EVERY ticks, every tick while its squad
     // waits next door. Not on the sweep's tick.
-    const attackRoom = !hopRoom && Game.time % 20 !== 0 && Memory.observerList[roomName] && Memory.observerList[roomName].length > 0 &&
+    const attackRoom = !watchRoom && !hopRoom && Game.time % 20 !== 0 && Memory.observerList[roomName] && Memory.observerList[roomName].length > 0 &&
         require('system.attackQuads').observeRequest(roomName);
     if (attackRoom) operateObserver(roomName, attackRoom);
     // The rooms around an attack's target that holds out on boosts: their terminal nodes (system.attackDrain).
-    const nodeRoom = !hopRoom && !attackRoom && Game.time % 20 !== 0 && Memory.observerList[roomName] && Memory.observerList[roomName].length > 0 &&
+    const nodeRoom = !watchRoom && !hopRoom && !attackRoom && Game.time % 20 !== 0 && Memory.observerList[roomName] && Memory.observerList[roomName].length > 0 &&
         require('system.attackDrain').observeRequest(roomName);
     if (nodeRoom) operateObserver(roomName, nodeRoom);
     // An idle tick on shardX: rooms further out than the sweep, for players to attack (system.autoAttack).
-    const scanRoom = !hopRoom && !attackRoom && !nodeRoom && Memory.observerList[roomName] && Memory.observerList[roomName].length > 0 &&
+    const scanRoom = !watchRoom && !hopRoom && !attackRoom && !nodeRoom && Memory.observerList[roomName] && Memory.observerList[roomName].length > 0 &&
         require('system.autoAttack').observeRequest(roomName);
     if (scanRoom) operateObserver(roomName, scanRoom);
 

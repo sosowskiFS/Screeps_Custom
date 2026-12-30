@@ -24,6 +24,13 @@ const shardX = require('system.shardX');
 const HARASSER_KEY = '~harasser';
 const HARASSER_ROLES = new Set(['harasser', 'harasserNearDeath']);
 
+// On an exit tile a creep changes rooms every tick it stays there: thinned to one tick in four it was back where it came
+// from on each of its turns and never got over (shard2, 2026-12-24). It runs every tick until it is off the border.
+function onExit(creep) {
+    const p = creep.pos;
+    return !!p && (p.x === 0 || p.y === 0 || p.x === 49 || p.y === 49);
+}
+
 function handleCreepOperations() {
     const roomsAt5 = new Set(Memory.RoomsAt5 || []);
     // Each creep's CPU is charged to its home room (remote creeps count toward their base).
@@ -36,7 +43,7 @@ function handleCreepOperations() {
         // Over budget, the governor thins optional (then economy) creeps on a staggered share of
         // ticks; essential creeps always run.
         // A tick on which even the lowest tier has a slot: it runs whatever its tier, so none is worked out.
-        if (!creep.spawning && (everyone || governor.shouldRun(name, 'optional') || (prof ? profile.measure('creep.tier', () => governor.shouldRun(name, tierOf(creep))) : governor.shouldRun(name, tierOf(creep))))) {
+        if (!creep.spawning && (everyone || onExit(creep) || governor.shouldRun(name, 'optional') || (prof ? profile.measure('creep.tier', () => governor.shouldRun(name, tierOf(creep))) : governor.shouldRun(name, tierOf(creep))))) {
             // Harassers are a bonus role that only uses free CPU: tracked apart from room costs
             // (system.expansion subtracts them when deciding whether a new room fits).
             const home = HARASSER_ROLES.has(creep.memory.priority) ? HARASSER_KEY : (creep.memory.homeRoom || creep.room.name);
@@ -50,6 +57,8 @@ function handleCreepOperations() {
                     require('creep.attackQuad').run(creep);
                 } else if (shardX.portalStep(creep)) {
                     // handled
+                } else if (require('defense.shelter').step(creep)) {
+                    // its room attacked, and its work outside the walls: it stays in (or runs in)
                 } else if (!(BANK_BEFORE_DEATH.has(creep.memory.priority) && depositBeforeDeath(creep))) {
                     run(creep, roomsAt5.has(creep.room.name));
                 }
