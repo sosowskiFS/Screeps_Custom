@@ -2937,7 +2937,7 @@ test('outmatched outside the target: the squad turns for home, and waits a while
     const { g } = w;
     const stage = w.next('E7N11');
     for (const c of w.ours) { c.room = stage; c.pos = new w.Pos(c.pos.x, 10 + c.memory.attackSlot, 'E7N11'); }
-    const raiders = [w.raider('melee', 30, 12), w.raider('ranged', 30, 13), w.raider('ranged', 30, 14)];
+    const raiders = [w.raider('melee', 33, 12), w.raider('ranged', 33, 13), w.raider('ranged', 33, 14)];   // (a boosted squad: within 6 steps)
     for (const r of raiders) { r.room = stage; r.pos = new w.Pos(r.pos.x, r.pos.y, 'E7N11'); }
     let there = raiders;
     Object.assign(stage, { controller: undefined, find: type => (type === g.FIND_HOSTILE_CREEPS || type === g.FIND_CREEPS ? there : []) });
@@ -4580,4 +4580,22 @@ test('paused: goes on once safe, energy with some to spare; a squad half spawned
     s.tick(1);
     assert.equal(attack.order('E17N43'), undefined);
     assert.match(attack.state().done[0].result, /HOME is not safe/);
+});
+test('on its way a squad shoots any creep in range that is no ally\'s, and nothing of an ally\'s, nor walls', () => {
+    const { w, o } = late(DISMANTLERS);
+    const { g } = w;
+    const stage = w.next('E7N11'), shots = [];
+    for (const c of w.ours) { c.room = stage; c.pos = new w.Pos(20 + c.memory.attackSlot, 20, 'E7N11'); for (const k of ['rangedAttack', 'dismantle', 'attack']) c[k] = t => { shots.push(t.id || t.name); return 0; }; c.rangedMassAttack = () => { shots.push('mass'); return 0; }; }
+    g.Memory.whiteList = ['Zifnab'];
+    const far = w.raider('ranged', 40, 40), thing = (id, structureType, owner) => ({ id, structureType, hits: 1000, hitsMax: 1000, pos: new w.Pos(21, 21, 'E7N11'), owner: owner && { username: owner } });
+    far.room = stage; far.pos = new w.Pos(40, 40, 'E7N11');
+    const things = [thing('his', g.STRUCTURE_EXTENSION, 'Zifnab'), thing('ram', g.STRUCTURE_RAMPART, 'Zifnab'), thing('wall', g.STRUCTURE_WALL)];
+    Object.assign(stage, { controller: undefined, find: type => (type === g.FIND_HOSTILE_CREEPS ? [far] : type === g.FIND_CREEPS ? [far, ...w.ours] : type === g.FIND_HOSTILE_STRUCTURES ? things.slice(0, 2) : type === g.FIND_STRUCTURES ? things : []) });
+    g.Game.time++;
+    w.quad.fire(w.ours, stage, null);
+    assert.deepEqual(shots, []);
+    far.pos = new w.Pos(21, 23, 'E7N11');
+    g.Game.time++;
+    w.quad.fire(w.ours, stage, null);
+    assert.ok(shots.length && shots.every(s => s === (far.id || far.name)), shots.join());
 });

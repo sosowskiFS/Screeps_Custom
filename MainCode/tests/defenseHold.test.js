@@ -170,7 +170,7 @@ test('open tiles skip walls, structures and other creeps', () => {
     const posts = [{ x: 5, y: 5 }];
     const a = defender('a', 5, 5);
     const melee = { pos: { x: 30, y: 30 }, stats: { ranged: 0, melee: 300 } };
-    const wall = (x, y) => (x !== 27 || y !== 27 ? 1 : 0);   // only 27,27 is open ground
+    const wall = (x, y) => (x !== y || x > 27 ? 1 : 0);   // only a way from 5,5 to 27,27 is open ground
     let c = chaseCase({ defenders: [a], posts, threats: [melee], terrain: wall });
     assert.deepEqual(c.plan().a, { x: 27, y: 27, open: true });
     c = chaseCase({ defenders: [a], posts, threats: [melee], terrain: wall, others: [{ my: false, pos: { x: 27, y: 27 } }] });

@@ -243,4 +243,4 @@ function flight(v, from, force, exits, prefer, blocked) {
     return null;
 }
 
-module.exports = { atBorder, roamers, foes, outlook, focus, kite, flight, walkMap, WEAK };
+module.exports = { boosted, atBorder, roamers, foes, outlook, focus, kite, flight, walkMap, WEAK };

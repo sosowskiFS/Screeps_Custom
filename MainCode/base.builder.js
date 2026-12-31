@@ -41,6 +41,7 @@ const RAMPART_RCL = 2;
 // RCL8 the 3-tile ring (outer tile + RING_DEPTH) covers the base's exposed edges instead: a rampart
 // over every structure (as before 2026-12-09) split the repairs over hundreds of interior ramparts
 // an attacker never reaches, and the outer ones that matter fell behind.
+// And over the links beside the upgrade miner's tile (minerLinkTiles), which often stand outside the ring: raiders broke them.
 // From INTERIOR_OFF_RCL the ramparts over other structures are strays (rampartTiles, clearStrays):
 // the ones from below it (ringCover) stay, and old ones already at KEEP_INTERIOR_HITS or more are kept.
 const INTERIOR_OFF_RCL = 8;
@@ -646,6 +647,7 @@ function rampartTiles(room, plan) {
     const flag = Game.flags[room.name + 'Supply'];
     if (flag && flag.pos.roomName === room.name) allowed.add(tileOf(flag.pos));
     if (plan.flags && plan.flags.Supply !== undefined) allowed.add(plan.flags.Supply);
+    for (const t of minerLinkTiles(room, plan)) allowed.add(t);
     if (room.controller.level >= RING_RCL) {
         const ring = ringTiles(room, plan);
         for (const t of ring.r.concat(ring.d || [])) allowed.add(t);
@@ -1268,6 +1270,7 @@ function buildRoom(room, plan) {
     const coreTiles = new Set(runtimeCache.find(room, FIND_MY_STRUCTURES)
         .filter(s => CORE_RAMPART_TYPES().includes(s.structureType)).map(s => tileOf(s.pos)));
     if (supplyTile !== undefined) coreTiles.add(supplyTile);
+    for (const t of minerLinkTiles(room, plan)) coreTiles.add(t);
     // Below RCL8 unstarted ramparts elsewhere go here; from RCL8 clearStrays does it (rampartTiles).
     if (rcl < INTERIOR_OFF_RCL) {
         for (const s of runtimeCache.find(room, FIND_MY_CONSTRUCTION_SITES)) {
@@ -1911,6 +1914,39 @@ function onRing(room, tile) {
     return c.tiles.has(tile);
 }
 
+// Our links beside the tile the upgrade miner stands on (its flag, else the plan's). The second source is often outside the
+// ring, and whoever ran into the room broke its links: the miner had nowhere to put its energy until they were rebuilt. Each
+// gets a rampart (buildRoom; coverMinerLinks: within PATH_CHECK_EVERY ticks of the link standing, attack or not).
+function minerLinkTiles(room, plan) {
+    const flag = Game.flags[room.name + 'upgradeMiner'];
+    const spot = flag && flag.pos.roomName === room.name ? tileOf(flag.pos) : plan && plan.flags ? plan.flags.upgradeMiner : undefined;
+    if (spot === undefined || spot === null) return [];
+    const x = (spot / 50) | 0, y = spot % 50;
+    return runtimeCache.find(room, FIND_MY_STRUCTURES, { filter: { structureType: STRUCTURE_LINK } })
+        .filter(l => Math.max(Math.abs(l.pos.x - x), Math.abs(l.pos.y - y)) <= 1).map(l => tileOf(l.pos));
+}
+// Returns how many sites it placed. Not in a young room (its shell only) or without a tower. (A plan's migration mark says
+// nothing: it stays once the base has been moved.)
+function coverMinerLinks(room, plan) {
+    if (!room.controller || room.controller.level < RAMPART_RCL || !stage.established(room)) return 0;
+    if (!runtimeCache.find(room, FIND_MY_STRUCTURES, { filter: { structureType: STRUCTURE_TOWER } }).length) return 0;
+    let placed = 0;
+    const tiles = minerLinkTiles(room, plan);
+    if (!tiles.length) return 0;
+    const covered = new Set(runtimeCache.find(room, FIND_MY_STRUCTURES, { filter: { structureType: STRUCTURE_RAMPART } }).map(s => tileOf(s.pos))
+        .concat(runtimeCache.find(room, FIND_MY_CONSTRUCTION_SITES).map(s => tileOf(s.pos))));
+    for (const t of tiles) if (!covered.has(t) && room.createConstructionSite((t / 50) | 0, t % 50, STRUCTURE_RAMPART) === OK) placed++;
+    return placed;
+}
+// Is this one of those ramparts, off the ring? No wall of the base: one falling is no breach (combat.intel.wallsUnderFire).
+function outlying(room, tile) {
+    const plan = planOf(room.name);
+    if (!minerLinkTiles(room, plan).includes(tile)) return false;
+    if (!plan || room.controller.level < RING_RCL) return true;
+    const ring = ringTiles(room, plan);
+    return !(ring.r || []).includes(tile) && !(ring.d || []).includes(tile);
+}
+
 // Below RCL8 (no depth ramparts yet) the structures inside the ring that a ranged attacker standing
 // outside it reaches (RANGED_REACH): their own rampart, so a quad outside cannot shoot them down over
 // the ring. Above all the extensions: without them the room cannot spawn the large defenders it needs.
@@ -2003,6 +2039,7 @@ function run() {
             const live = liveState(room);
             removeBlockingSites(room, live);
             releaseSealed(room, live);
+            if (enabled(name)) coverMinerLinks(room, planOf(name));
             cpu.lap(name);
         }
         if (Game.time % STUCK_CHECK_EVERY === 0) unstickSpawns(room);
@@ -2188,4 +2225,4 @@ function visualizeFlagged() {
     vis.text(`base plan (${plan.mode}${labs.length ? '' : ', no lab stamp fits'})`, 25, 1, { color: '#ffffff', font: 0.7 });
 }
 
-module.exports = { encloseController, controllerTiles, controllerDoorTile, controllerDoor, coreStands, linkBuildOrder, sealedWorkTiles, openWorkTiles, clearContainer, ringCover, ringRoads, ringSwampRoads, ringNearlyDone, passDue, layLane, coreRepair, coreDue, repairCore, syncFlags, unstickSpawns, refitDue, refitLabs, behindDue, fixBehind, clearStrays, ringHolds, labsUrgent, migrationTurn, decoyNext, decoySpot, straightenDecoy, markPromoted, decoySiteRoom, decoyPlanDue, DECOY_SITE_LIMIT, RING_RCL, onRing, behindWall, ringTiles, rampartTiles, clearStrays, misplacedStructure, STRAY_KEEP_HITS, run, planRoom, planMigration, buildRoom, liveState, removeBlockingSites, releaseSealed, clearLeftovers, replacementTile, planOf, replan, optOut, labOrder, roadTiles, contextFor, pack, unpack, VERSION, KIND_OF };
+module.exports = { encloseController, controllerTiles, controllerDoorTile, controllerDoor, coreStands, linkBuildOrder, sealedWorkTiles, openWorkTiles, clearContainer, ringCover, minerLinkTiles, coverMinerLinks, outlying, ringRoads, ringSwampRoads, ringNearlyDone, passDue, layLane, coreRepair, coreDue, repairCore, syncFlags, unstickSpawns, refitDue, refitLabs, behindDue, fixBehind, clearStrays, ringHolds, labsUrgent, migrationTurn, decoyNext, decoySpot, straightenDecoy, markPromoted, decoySiteRoom, decoyPlanDue, DECOY_SITE_LIMIT, RING_RCL, onRing, behindWall, ringTiles, rampartTiles, clearStrays, misplacedStructure, STRAY_KEEP_HITS, run, planRoom, planMigration, buildRoom, liveState, removeBlockingSites, releaseSealed, clearLeftovers, replacementTile, planOf, replan, optOut, labOrder, roadTiles, contextFor, pack, unpack, VERSION, KIND_OF };

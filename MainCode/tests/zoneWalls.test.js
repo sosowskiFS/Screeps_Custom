@@ -28,7 +28,7 @@ function highway(start, bias = 0.0001) {
     g._.defaults = (o, d) => { for (const k in d) if (o[k] === undefined) o[k] = d[k]; return o; };
     g._.round = Math.round;
     g.Game.cpu.getUsed = () => 0;
-    const creeps = [];
+    const creeps = [], foes = [];
     class Pos {
         constructor(x, y, roomName) { this.x = x; this.y = y; this.roomName = roomName; }
         getRangeTo(o) { const p = o.pos || o; return p.roomName === this.roomName ? Math.max(Math.abs(p.x - this.x), Math.abs(p.y - this.y)) : Infinity; }
@@ -125,7 +125,7 @@ function highway(start, bias = 0.0001) {
     for (const name in ROOMS) {
         const walls = ROOMS[name].walls.map(([x, y]) => ({ structureType: g.STRUCTURE_WALL, pos: new Pos(x, y, name) }));   // a zone wall has no hits
         rooms[name] = { name, memory: {}, getTerrain: () => terrainOf(name),
-            find: type => (type === g.FIND_STRUCTURES ? walls : type === g.FIND_CREEPS || type === g.FIND_MY_CREEPS ? creeps.filter(c => c.pos.roomName === name) : []),
+            find: type => (type === g.FIND_STRUCTURES ? walls : type === g.FIND_HOSTILE_CREEPS ? foes.filter(c => c.pos.roomName === name) : type === g.FIND_CREEPS || type === g.FIND_MY_CREEPS ? creeps.filter(c => c.pos.roomName === name) : []),
             lookForAt: (type, x, y) => (type === g.LOOK_STRUCTURES ? walls : creeps.filter(c => c.pos.roomName === name)).filter(o => o.pos.x === x && o.pos.y === y) };
     }
     start.forEach(([x, y, name], i) => {
@@ -144,7 +144,7 @@ function highway(start, bias = 0.0001) {
             c._dir = 0; c._moved = false;
             c.move = d => { c._dir = d; c._moved = true; return 0; };
         }
-        quad.file(creeps, new Pos(25, 25, 'E7N11'), order);
+        if (!world.q || !quad.evade(creeps, order, world.q)) quad.file(creeps, new Pos(25, 25, 'E7N11'), order);
         quad.offEdge(creeps);
         const at = p => p.roomName + ':' + p.x + ',' + p.y;
         const to = new Map();
@@ -172,7 +172,8 @@ function highway(start, bias = 0.0001) {
             else if (y === 49) c.pos = new Pos(x, 0, named(rx, ry + 1));
         }
     }
-    return { g, h, creeps, tick, Pos };
+    const world = { g, h, creeps, foes, tick, Pos };
+    return world;
 }
 // Ticks until all are next door to the target (limit: not there by then).
 function trip(start, bias, limit = 700) {
@@ -200,7 +201,10 @@ test('single file: one standing still in the way of the member it follows trades
     w.tick();
     const [, , third, fourth] = w.creeps;
     assert.deepEqual([third.pos.x, third.pos.y, fourth.pos.x, fourth.pos.y], [48, 22, 47, 21]);
-    assert.equal(w.creeps[0].pos.x, 4, 'a gap of 4 over the border is still under way');
+    assert.equal(w.creeps[0].pos.x, 3, 'a gap of 4 over the border: the leader waits');
+    const near = highway([[2, 25, 'E2N10'], [1, 25, 'E2N10'], [48, 25, 'E1N10'], [47, 25, 'E1N10']]);
+    near.tick();
+    assert.equal(near.creeps[0].pos.x, 3, 'one of 3 is still under way');
     const left = highway([[25, 25, 'E2N10'], [24, 25, 'E2N10'], [30, 25, 'E1N10'], [29, 25, 'E1N10']]);
     left.tick();
     assert.deepEqual([left.creeps[0].pos.x, left.creeps[0].pos.y], [25, 25], 'left far behind in the last room: the leader waits');
@@ -259,4 +263,99 @@ test('zone walls are remembered for rooms out of sight, and forgotten when gone 
     assert.ok(status.zoneMatrix('E4N10'));
     w.g.Game.time += 10001;
     assert.equal(status.zoneMatrix('E4N10'), undefined, 'the zone may have ended');
+});
+
+// ---------------------------------------------------------------- closed up (2026-12-31)
+// Tiles between each two of the line, over borders too.
+function gaps(w) {
+    const at = p => { const m = /^([WE])(\d+)([NS])(\d+)$/.exec(p.roomName); return [(m[1] === 'E' ? +m[2] : -m[2] - 1) * 50 + p.x, (m[3] === 'S' ? +m[4] : -m[4] - 1) * 50 + p.y]; };
+    const list = w.creeps.map(c => at(c.pos)), order = list.slice(1).map((p, i) => Math.max(Math.abs(p[0] - list[i][0]), Math.abs(p[1] - list[i][1])));
+    return Math.max(...order);
+}
+test('on its way a squad is one closed line: each on the tile the one before it just left, over borders too, no slower for it', () => {
+    const start = [[24, 35], [22, 37], [20, 39], [19, 41]].map(p => p.concat('E0N10'));      // strung out as they used to walk
+    for (const bias of [0.0001, -0.0001]) {
+        const w = highway(start, bias);
+        let t = 0, open = 0, wide = 0;
+        for (; t < 700 && !w.creeps.every(c => c.pos.roomName === 'E7N11'); t++) {
+            w.tick();
+            const g = gaps(w), oneRoom = new Set(w.creeps.map(c => c.pos.roomName)).size === 1;
+            if (t > 10 && oneRoom && g > 1) open++;
+            if (t > 10) wide = Math.max(wide, g);
+        }
+        assert.ok(t <= 365, t + ' ticks');
+        assert.ok(open <= 20, open + ' ticks open in one room, just off a border');
+        assert.ok(wide <= 3, 'never more than ' + wide + ' apart');
+    }
+});
+test('one tired holds up the whole line; a leader on an exit tile goes on all the same; facing the wrong way it turns within a few ticks', () => {
+    const row = (...xs) => xs.map(x => [x, 25, 'E2N10']);
+    const w = highway(row(24, 23, 22, 21));
+    w.creeps[2].fatigue = 4;
+    w.tick();
+    assert.deepEqual(w.creeps.map(c => c.pos.x), [24, 23, 22, 21]);
+    w.creeps[2].fatigue = 0;
+    w.tick();
+    assert.deepEqual(w.creeps.map(c => c.pos.x), [25, 24, 23, 22]);
+    const edge = highway([[0, 25, 'E2N10'], [47, 25, 'E1N10'], [46, 25, 'E1N10'], [41, 25, 'E1N10']]);
+    edge.tick();
+    assert.notDeepEqual([edge.creeps[0].pos.x, edge.creeps[0].pos.roomName], [0, 'E2N10']);
+    // The first of them at the back, in the open or with walls on both sides.
+    for (const bias of [0.0001, -0.0001, 0]) {
+        const back = highway(row(21, 22, 23, 24), bias);
+        for (let i = 0; i < 12; i++) back.tick();
+        const x = back.creeps.map(c => c.pos.x);
+        assert.ok(Math.min(...x) >= 28 && Math.max(...x) - Math.min(...x) === 3, x.join());
+    }
+});
+
+// ---------------------------------------------------------------- past a force that stays where it is (E2N6, 2026-12-31)
+// The squad for E5N3 crossed an ally's room under siege by Atanner's two pairs: a step up to them, one back, 50 ticks' wait, for good.
+const parts = (list, boosts = {}) => [].concat(...Object.entries(list).map(([type, n]) => Array.from({ length: n }, () => ({ type, hits: 100, boost: boosts[type] }))));
+const T3 = { tough: 'XGHO2', ranged_attack: 'XKHO2', move: 'XZHO2', heal: 'XLHO2', attack: 'XUH2O' };
+function siegeOnTheWay({ boosted = true, at = [[25, 25], [26, 25]], start = [[4, 25], [3, 25], [2, 25], [1, 25]] } = {}) {
+    const w = highway(start.map(p => p.concat('E2N10')));
+    w.g.BOOSTS = { tough: { XGHO2: { damage: 0.3 } }, ranged_attack: { XKHO2: { rangedAttack: 4, rangedMassAttack: 4 } }, heal: { XLHO2: { heal: 4, rangedHeal: 4 } },
+        attack: { XUH2O: { attack: 4 } }, move: { XZHO2: { fatigue: 4 } } };
+    const arm = (c, body) => { Object.assign(c, { body, hits: 5000, hitsMax: 5000, ticksToLive: 1200, getActiveBodyparts: t => body.filter(p => p.type === t && p.hits > 0).length }); c.shots = []; for (const k of ['rangedAttack', 'heal', 'rangedHeal', 'attack']) c[k] = t => { c.shots.push([k, t.name]); return 0; }; c.rangedMassAttack = () => { c.shots.push(['mass']); return 0; }; return c; };
+    for (const c of w.creeps) arm(c, parts({ tough: 2, ranged_attack: 36, move: 10, heal: 2 }, boosted ? T3 : {}));
+    const bodies = [parts({ tough: 10, heal: 30, move: 10 }, T3), parts({ tough: 10, ranged_attack: 30, move: 10 }, T3)];
+    at.forEach(([x, y], i) => w.foes.push(arm({ name: 'his' + i, id: 'his' + i, owner: { username: 'Atanner' }, pos: new w.Pos(x, y, 'E2N10') }, bodies[i % 2])));
+    for (const c of w.creeps) c.memory.homeRoom = 'E1N10';
+    w.q = { id: 'aq1' };
+    return w;
+}
+// Ticks to cross the room, how near it came to one of them with RANGED_ATTACK, the ticks it backed off and the shots at them.
+function cross(w, limit = 200) {
+    const armed = w.foes.filter(f => f.getActiveBodyparts('ranged_attack'));
+    let t = 0, nearest = 99, evaded = 0;
+    for (; t < limit && w.creeps.some(c => c.pos.roomName === 'E2N10'); t++) {
+        w.tick();
+        if (w.q.phase === 'evading') evaded++;
+        for (const c of w.creeps) if (c.pos.roomName === 'E2N10') for (const f of armed) nearest = Math.min(nearest, c.pos.getRangeTo(f));
+    }
+    return { t, nearest, evaded };
+}
+const verdict = w => w.h.load('combat.skirmish').outlook(w.creeps, w.foes).verdict;
+const TWO = [[25, 25], [26, 25], [25, 26], [26, 26]];
+test('a squad goes on past a force that stays where it is, out of its reach, instead of pacing up and down before it', () => {
+    for (const [boosted, at, keep] of [[true, TWO, 4], [false, TWO.slice(0, 2), 5]]) {
+        const w = siegeOnTheWay({ boosted, at });
+        assert.equal(verdict(w), 'lose');
+        const r = cross(w);
+        assert.ok(r.t < 90 && !r.evaded && r.nearest >= keep, boosted + ': ' + JSON.stringify(r));
+    }
+});
+test('a boosted squad walks on by one pair, whatever else of theirs is at the other end of the room', () => {
+    const w = siegeOnTheWay({ at: [[20, 26], [21, 26], [44, 2], [45, 2]] });
+    assert.equal(verdict(w), 'lose', 'all four of them at once');
+    const r = cross(w);
+    assert.ok(r.t < 70 && !r.evaded, JSON.stringify(r));
+});
+test('with no way past them it backs off and waits, as before', () => {
+    const line = [];
+    for (let y = 1; y < 49; y += 6) line.push([25, y], [25, y + 1]);
+    const w = siegeOnTheWay({ boosted: false, at: line });
+    const r = cross(w, 60);
+    assert.ok(r.t === 60 && r.evaded > 0 && r.nearest > 3, JSON.stringify(r));
 });

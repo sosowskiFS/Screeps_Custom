@@ -184,3 +184,38 @@ test('a quiet shardX decoy (no hostile, not under attack, nobody hurt) runs no d
     g.Memory.roomsUnderAttack = ['D'];
     assert.equal(defense.quietDecoy(room('D')), false, 'still listed: the pass takes it off');
 });
+
+// Season E21S28, 2026-12-30: an NPC invader put the room under attack, siege rules and all.
+test('an NPC invader puts no room under attack; the ramparts by it close, and open once it is gone', () => {
+    const { g, h, room, structures, pos, hostile, watch } = setup();
+    const defense = h.load('system.defense');
+    g.Memory.attackDuration = 0;
+    const tower = { id: 't', structureType: g.STRUCTURE_TOWER, my: true, pos: pos(25, 25), room };
+    const rampart = { id: 'ramp', structureType: g.STRUCTURE_RAMPART, my: true, isPublic: true, pos: pos(22, 20), setPublic(v) { this.isPublic = v; } };
+    structures.push(tower, rampart);
+    g.Game.getObjectById = id => structures.find(s => s.id === id) || null;
+    const armed = { body: [{ type: g.ATTACK, hits: 100 }, { type: g.RANGED_ATTACK, hits: 100 }, { type: g.WORK, hits: 100 }] };
+    const invader = hostile(20, 20, { attack: 1, work: 1 }, Object.assign({ owner: { username: 'Invader' } }, armed));
+    const player = Object.assign(hostile(30, 30, { attack: 1 }, armed), { id: 'p' });
+    const find = room.find;
+    let here = [invader];
+    room.find = (type, o) => (type === g.FIND_HOSTILE_CREEPS ? here.filter(c => !o || typeof o.filter !== 'function' || o.filter(c)) : find(type, o));
+    const at = (t, list) => { g.Game.time = t; here = list; return defense.processTowerRoom(tower); };
+
+    for (let t = 101; t <= 130; t++) {
+        assert.deepEqual(plain(at(t, [invader]).hostiles.map(c => c.id)), [invader.id], 'the towers still get it');
+        assert.deepEqual(plain(g.Memory.roomsUnderAttack), [], 'tick ' + t);
+    }
+    assert.deepEqual(plain(g.Memory.roomsPrepSalvager), []);
+    assert.equal(rampart.isPublic, false, 'closed beside it');
+    at(131, []);
+    assert.equal(rampart.isPublic, true, 'open again');
+
+    at(140, [invader, player]);
+    assert.deepEqual(plain(g.Memory.roomsUnderAttack), ['A'], 'a player beside it is an attack');
+    for (let t = 141; t <= 165; t++) at(t, [invader]);
+    assert.deepEqual(plain(g.Memory.roomsUnderAttack), [], 'the player gone: over, the invader still there or not');
+    assert.equal(defense.attacker(invader), false);
+    assert.equal(defense.attacker(hostile(5, 5, {}, Object.assign({ owner: { username: 'Source Keeper' } }, armed))), false);
+    assert.equal(watch.isQuiet('A'), true);
+});

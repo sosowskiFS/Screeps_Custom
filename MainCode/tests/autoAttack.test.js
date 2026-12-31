@@ -23,7 +23,7 @@ function world({ homes = { E19N44: {} }, bad = { E14N47: 'Totalschaden' }, costs
         for (const name of [from.roomName, goal.pos.roomName, 'E1N1']) o.roomCallback(name);
         const key = from.roomName + '>' + goal.pos.roomName, cost = costs[key] === undefined ? 300 : costs[key];
         searches.push(key);
-        return { path: [], cost: Math.min(cost, 500), incomplete: cost > 500 };
+        return { path: [], cost: Math.min(cost, o.maxCost), incomplete: cost > o.maxCost };
     } };
     g.Memory.observerList = {};
     g.Memory.labList = {};
@@ -247,8 +247,27 @@ test('an attack on an RCL8 room that gets nowhere gives way to a weak room in re
     assert.deepEqual([o.auto, o.squads.length, o.squads[0].id, o.squads[0].done], [1, 1, 'aq1', 1]);
     assert.match(w.attack.state().done[0].result, /gives way to W4N9 \(RCL5\); 1 squads go there/);
 });
-test('it goes on while his walls are breaking, it has only begun, its squad is in the room, his room is no RCL8, or it was ordered by hand', () => {
-    for (const opts of [{ verdict: 'breaking' }, { age: 500 }, { at: 'W9N8' }, { level: 7 }, { auto: 0 }]) assert.deepEqual(stalled(opts).orders(), ['W1N9>W9N8'], JSON.stringify(opts));
+test('that goes for any attack of its own on an RCL8 room, however it is doing; not from a room below that, nor for one ordered by hand', () => {
+    for (const opts of [{ verdict: 'breaking' }, { age: 10 }, { at: 'W9N8' }]) {
+        const w = stalled(opts);
+        assert.deepEqual([w.orders(), w.squadGoes()], [['W1N9>W4N9'], 'W4N9'], JSON.stringify(opts));
+        assert.equal(w.attack.order('W4N9').squads[0].staging, 'W1N9', 'on their way back until it is planned');
+    }
+    for (const opts of [{ level: 7 }, { auto: 0 }]) assert.deepEqual(stalled(opts).orders(), ['W1N9>W9N8'], JSON.stringify(opts));
+});
+test('of the rooms below RCL8 the highest level goes first, however much nearer a smaller one is; of the same level the nearest', () => {
+    const first = (bad, costs = {}) => { const w = world({ homes: { W1N9: {} }, bad, costs }); for (let i = 0; i < 5 && !w.orders().length; i++) { w.auto.check(); w.g.Game.time += 50; } return w.orders().join(); };
+    assert.equal(first({ W2N8: 'Atanner 3', W5N8: 'Atanner 5', W8N8: 'Harabi 7' }, { 'W1N9>W2N8': 60, 'W1N9>W5N8': 200, 'W1N9>W8N8': 650 }), 'W1N9>W8N8');
+    assert.equal(first({ W5N8: 'Atanner 5', W3N8: 'Atanner 5' }, { 'W1N9>W5N8': 200, 'W1N9>W3N8': 120 }), 'W1N9>W3N8');
+    assert.equal(first({ W8N8: 'Harabi 7', W5N8: 'Atanner 5' }, { 'W1N9>W8N8': 750 }), 'W1N9>W5N8', 'out of reach');
+});
+test('a home without an attack takes the weak room, rather than one that would have to leave an RCL8 one', () => {
+    const w = world({ homes: { W1N9: {}, W3N12: {} }, bad: { W9N8: 'Harabi', W4N9: 'Totalschaden 5' }, costs: { 'W1N9>W4N9': 100, 'W3N12>W4N9': 300 } });
+    w.attack.command('W1N9', 'W9N8');
+    Object.assign(w.attack.order('W9N8'), { auto: 1 });
+    w.attack.order('W9N8').intel.level = 8;
+    for (let i = 0; i < 3; i++) { w.auto.check(); w.g.Game.time += 50; }
+    assert.deepEqual(w.orders(), ['W1N9>W9N8', 'W3N12>W4N9']);
 });
 test('from a home that isn\'t safe it gives way only with a squad out already; too old a squad comes home, and a new one takes a safe home', () => {
     assert.deepEqual(stalled({ energy: 900, stock: {} }).orders(), ['W1N9>W4N9']);
@@ -275,4 +294,117 @@ test('the observer: rooms whose level isn\'t known yet first, the nearest of the
     assert.equal(w.auto.observeRequest('W1N9'), 'W4N9');
     bad.W4N9.l = 5; bad.W8N9.l = 8;
     assert.equal(w.auto.observeRequest('W1N9'), 'W9N8');
+});
+
+// ---------------------------------------------------------------- attacked again, by why the last one ended (2026-12-31)
+test('an attack that ended for a reason of our own is taken up again at once; one his defence held off waits', () => {
+    const after = (result, ours, bad = 'Totalschaden 5', intel = { owner: 'Totalschaden', level: 5 }) => {
+        const w = world({ homes: { W1N9: {} }, bad: { W4N9: bad } }), { attack, auto, g } = w;
+        attack.command('W1N9', 'W4N9');
+        Object.assign(attack.order('W4N9').intel, intel);
+        attack.end(attack.order('W4N9'), result, ours);
+        g.Game.time += 50;
+        auto.check();
+        return w.orders().length === 1;
+    };
+    assert.equal(after('W1N9 is not safe: under attack', true), true);
+    assert.equal(after('boosts dry', true), true);
+    assert.equal(after('too many losses'), false);
+    assert.equal(after('campers driven out (x)'), false);
+    // Another room by now: somebody else's, lost and begun again (declaimed), or at a lower level than it was.
+    assert.equal(after('too many losses', false, 'Atanner 5'), true);
+    assert.equal(after('declaimed'), true);
+    assert.equal(after('too many losses', false, 'Totalschaden 2'), true);
+    assert.equal(after('too many losses', false, 'Totalschaden 8', { owner: 'Totalschaden', level: 7 }), false, 'a higher one is no reason');
+});
+test('the ends that are our own are marked: the home not safe, out of boosts, given up for a weaker room', () => {
+    const w = stalled();
+    assert.equal(w.attack.state().done[0].ours, 1);
+    assert.deepEqual([w.attack.state().done[0].level], [8]);
+    const src = require('node:fs').readFileSync(require('node:path').join(__dirname, '..', 'system.attackQuads.js'), 'utf8');
+    for (const line of src.split('\n').filter(l => /\bend\(o, /.test(l) && !/^function/.test(l))) assert.equal(/, true\)/.test(line), /is not safe|boosts dry/.test(line), line.trim().slice(0, 120));
+});
+test('stopped by hand it is left alone, until the room was seen unclaimed: whoever moves in after that is a new target', () => {
+    const w = world({ homes: { W1N9: {} }, bad: { W11N11: 'Atanner 5' } }), { attack, auto, g } = w;
+    attack.command('W1N9', 'W11N11');
+    attack.stop('W11N11');
+    for (let i = 0; i < 3; i++) { g.Game.time += 1000; auto.check(); }
+    assert.deepEqual(w.orders(), []);
+    const was = g.Memory.badRooms.W11N11;
+    delete g.Memory.badRooms.W11N11;
+    auto.check();
+    g.Memory.badRooms.W11N11 = Object.assign(was, { l: 1, t: g.Game.time });
+    auto.check();
+    assert.deepEqual(w.orders(), ['W1N9>W11N11']);
+});
+test('a home short of what our other rooms can send it opens all the same; a weak target takes less energy', () => {
+    const open = (homes, bad = 'Totalschaden 5', linked = true) => {
+        const w = world({ homes, bad: { W4N9: bad } });
+        for (const n in homes) w.g.Game.rooms[n].terminal = { my: true, store: homes[n].terminal || {} };
+        w.g.Game.map.hasTerminalConnection = () => linked;
+        w.auto.check();
+        return w.orders().length === 1;
+    };
+    const low = Object.assign({}, FULL, { XKHO2: 2200 }), far = { terminal: { XKHO2: 1500 } };
+    assert.equal(open({ W1N9: { stock: low }, E23N31: far }), true);
+    assert.equal(open({ W1N9: { stock: low }, E23N31: {} }), false, 'nothing to spare there');
+    assert.equal(open({ W1N9: { stock: low }, E23N31: far }, undefined, false), false, 'cut off');
+    assert.equal(open({ W1N9: { energy: 120000 } }), true);
+    assert.equal(open({ W1N9: { energy: 120000 } }, 'Totalschaden 8'), false);
+    assert.equal(open({ W1N9: { energy: 90000 } }), false);
+});
+test('the observer looks again at rooms attacked before and nobody\'s since, every AGAIN ticks, before the rest around', () => {
+    const w = world({ homes: { W1N9: {} }, bad: {} }), { attack, auto, g } = w;
+    attack.state().done.push({ target: 'W11N11', at: 1, result: 'declaimed' }, { target: 'E40N40', at: 1, result: 'declaimed' });
+    g.Game.time = 100000 + auto.SCAN_AT;
+    assert.equal(auto.observeRequest('W1N9'), 'W11N11', 'from the old results, in range');
+    g.Game.time += 20;
+    assert.notEqual(auto.observeRequest('W1N9'), 'W11N11');
+    g.Game.time += auto.AGAIN;
+    assert.equal(auto.observeRequest('W1N9'), 'W11N11');
+    // One attacked from now on is kept by itself.
+    attack.command('W1N9', 'W3N9');
+    attack.end(attack.order('W3N9'), 'declaimed');
+    assert.ok(attack.state().fallen.W3N9);
+});
+test('a target below RCL8 takes only the boosts of the squad it needs, by its level; never more than an RCL8 one', () => {
+    const w = world({ homes: { W1N9: { stock: { XGHO2: 1100, XKHO2: 3000, XZHO2: 1300, XLHO2: 700 } } }, bad: { W4N9: 'Totalschaden 5' } }), { auto } = w, full = auto.stockWanted('Totalschaden');
+    for (let level = 1; level < 8; level++) { const want = auto.weakWanted('Totalschaden', level); for (const res in want) assert.ok(want[res] > 0 && want[res] <= full[res], level + ' ' + res + ' ' + want[res]); }
+    assert.ok(auto.weakWanted('Totalschaden', 5).XGHO2 < full.XGHO2 / 2);
+    assert.ok(auto.weakWanted('Totalschaden', 3).XGHO2 <= auto.weakWanted('Totalschaden', 7).XGHO2);
+    assert.equal(auto.short('W1N9', 'Totalschaden', 5), null);
+    assert.ok(auto.short('W1N9', 'Totalschaden', 8));
+    auto.check();
+    assert.deepEqual(w.orders(), ['W1N9>W4N9']);
+});
+test('while its target is in safe mode a home attacks another room, below RCL8 only, and one at a time', () => {
+    const go = ({ left = 20000, bad = { W4N9: 'Totalschaden 7', W11N11: 'Atanner 5' }, creep = null } = {}) => {
+        const w = world({ homes: { W1N9: {} }, bad }), { attack, auto, g } = w;
+        attack.command('W1N9', 'W4N9');                       // by hand, as it was
+        attack.order('W4N9').intel.safeModeUntil = g.Game.time + left;
+        if (creep) g.Game.creeps.c = { name: 'c', ticksToLive: 900, room: { name: 'W3N10' }, memory: Object.assign({ attackSquad: 'aq1', homeRoom: 'W1N9', destination: 'W4N9' }, creep) };
+        for (let i = 0; i < 4; i++) { auto.check(); g.Game.time += 50; }
+        return w.orders();
+    };
+    assert.deepEqual(go(), ['W1N9>W11N11', 'W1N9>W4N9']);
+    assert.deepEqual(go({ bad: { W4N9: 'Totalschaden 7', W11N11: 'Atanner 8' } }), ['W1N9>W4N9'], 'an RCL8 room waits');
+    assert.deepEqual(go({ bad: { W4N9: 'Totalschaden 7', W11N11: 'Atanner 5', W2N4: 'Harabi 6' } }).length, 2, 'one more, not two');
+    assert.deepEqual(go({ left: 2000 }), ['W1N9>W4N9'], 'it is about to end');
+    assert.deepEqual(go({ left: 0 }), ['W1N9>W4N9']);
+    assert.deepEqual(go({ creep: {} }), ['W1N9>W4N9'], 'a squad of it still out');
+    assert.deepEqual(go({ creep: { attackRecall: 1 } }).length, 2, 'on its way home');
+});
+test('a room below RCL8 may be 700 ticks away, one at RCL8 500', () => {
+    const open = (level, ticks) => { const w = world({ homes: { W1N9: {} }, bad: { W11N11: 'Atanner ' + level }, costs: { 'W1N9>W11N11': ticks } }); w.auto.check(); return w.orders().length === 1; };
+    assert.deepEqual([open(5, 505), open(5, 700), open(5, 701), open(8, 500), open(8, 505)], [true, true, false, true, false]);
+});
+test('a weak room is attacked without waiting for the walks to RCL8 ones to be worked out', () => {
+    const bad = { W11N11: 'Atanner 5' };
+    for (let i = 0; i < 8; i++) { bad['E2' + i + 'N3' + i] = 'Kalgen'; }
+    const w = world({ homes: { W1N9: {}, E23N31: {} }, bad, costs: { 'W1N9>W11N11': 510 } });
+    w.auto.check();
+    assert.deepEqual(w.orders(), ['W1N9>W11N11'], 'at the first check');
+    assert.ok(w.searches.every(s => s === 'W1N9>W11N11'));
+    for (let i = 0; i < 8; i++) { w.g.Game.time += 50; w.auto.check(); }
+    assert.equal(w.orders().length, 2, 'then the nearest of the others from the other home');
 });

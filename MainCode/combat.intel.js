@@ -383,7 +383,7 @@ const wallSeen = Object.create(null);     // room -> { t, rates: { attacker id: 
 function wallLog(room) {
     let w = wallSeen[room.name];
     if (!w || w.t !== Game.time) {
-        const before = w && w.t < Game.time ? w : { t: Game.time, rates: Object.create(null), targets: Object.create(null) };
+        const before = w && w.t < Game.time ? w : { t: Game.time, rates: Object.create(null), targets: Object.create(null), outs: Object.create(null) };
         const decay = Math.pow(0.5, Math.max(1, Game.time - before.t) / WALL_HALF);
         const faded = from => {
             const out = Object.create(null);
@@ -395,22 +395,25 @@ function wallLog(room) {
         // Our rooms only: a remote fight has no walls of ours, and the log costs CPU to read.
         try { log = room.controller && room.controller.my && typeof room.getEventLog === 'function' ? room.getEventLog() : []; } catch (e) { log = []; }
         const tiles = barrierTiles(room);
-        const hit = Object.create(null), took = Object.create(null);
+        const hit = Object.create(null), took = Object.create(null), outs = Object.create(null);   // outs: barriers that are no wall of the base
+        for (const key in before.outs || {}) if (key in targets) outs[key] = 1;
         let breached = before.breached || 0;
         for (const entry of log || []) {
             // A barrier under fire destroyed: our walls breached.
-            if (entry.event === (typeof EVENT_OBJECT_DESTROYED !== 'undefined' ? EVENT_OBJECT_DESTROYED : 2) && (before.targets[entry.objectId] || took[entry.objectId])) breached = Game.time;
+            if (entry.event === (typeof EVENT_OBJECT_DESTROYED !== 'undefined' ? EVENT_OBJECT_DESTROYED : 2) && (before.targets[entry.objectId] || took[entry.objectId]) &&
+                !outs[entry.objectId] && !(before.outs || {})[entry.objectId]) breached = Game.time;
             if (entry.event !== EVENT_ATTACK) continue;
             const id = entry.data && entry.data.targetId;
             const target = Game.getObjectById(id);
             if (!target || !target.pos || !tiles.has(target.pos.x * 50 + target.pos.y)) continue;
             const damage = (entry.data && entry.data.damage) || 0;
             hit[entry.objectId] = (hit[entry.objectId] || 0) + damage;
+            if (!(id in took) && !(id in outs) && target.structureType === STRUCTURE_RAMPART && require('base.builder').outlying(room, target.pos.x * 50 + target.pos.y)) outs[id] = 1;
             took[id] = (took[id] || 0) + damage;
         }
         for (const key in hit) rates[key] = Math.max(rates[key] || 0, hit[key]);
         for (const key in took) targets[key] = Math.max(targets[key] || 0, took[key]);
-        w = wallSeen[room.name] = { t: Game.time, rates, targets, breached };
+        w = wallSeen[room.name] = { t: Game.time, rates, targets, breached, outs };
     }
     return w;
 }
@@ -422,20 +425,27 @@ function wallDamageSeen(room, id) {
     return wallLog(room).rates[id] || 0;
 }
 // Our ramparts and walls being hit lately, soonest to fall first: [{ id, structure, rate, ttb }], ttb its
-// ticks to breach (hits / the damage a tick it has been taking). Cached per room per tick.
+// ticks to breach (hits / the damage a tick it has been taking), out: 1 for a rampart over the upgrade miner's link off the ring
+// (base.builder.outlying). Cached per room per tick.
 function barriersUnderFire(room) {
     const cache = tickCache();
     const all = cache.fire || (cache.fire = Object.create(null));
     if (all[room.name]) return all[room.name];
-    const targets = wallLog(room).targets;
+    const { targets, outs } = wallLog(room);
     const list = [];
     for (const id in targets) {
         const s = Game.getObjectById(id);
         if (!s || !s.pos || s.pos.roomName !== room.name || !(s.hits > 0)) continue;
-        list.push({ id, structure: s, rate: targets[id], ttb: s.hits / Math.max(1, targets[id]) });
+        const b = { id, structure: s, rate: targets[id], ttb: s.hits / Math.max(1, targets[id]) };
+        if (outs && outs[id]) b.out = 1;
+        list.push(b);
     }
     list.sort((a, b) => a.ttb - b.ttb);
     return (all[room.name] = list);
+}
+// Only the walls that keep them out of the base: what calls for boosts, moves the defenders, and gets the towers' energy.
+function wallsUnderFire(room) {
+    return barriersUnderFire(room).filter(b => !b.out);
 }
 // Ahead of every other consideration: a creep taking a wall down comes first, the fastest breaker first
 // (shardX E23N31's second squad, mostly WORK, was the danger to the ramparts while its rangers did
@@ -471,6 +481,6 @@ function focusTarget(room) {
 
 module.exports = {boostOf, 
     COMBAT_ROLES, MASS_FACTOR, towerPower,
-    assess, roomIntel, verdictFor, simFighter, simulate, focusTarget, bestOf, onRampart, killTime, supportHealing, onExit, wallThreat, barriersUnderFire, barrierBreachedAt, WALL_FIRST,
+    assess, roomIntel, verdictFor, simFighter, simulate, focusTarget, bestOf, onRampart, killTime, supportHealing, onExit, wallThreat, barriersUnderFire, wallsUnderFire, barrierBreachedAt, WALL_FIRST,
     isDangerous, markOutmatched, isOutmatched, remoteThreat,
 };

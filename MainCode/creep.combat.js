@@ -92,9 +92,12 @@ var creep_combat = {
         const sortie = sortieTarget(room, intel);
         if (sortie && skirmish(creep, room, intel, sortie)) return;
 
-        const post = choosePost(creep, room, posts, intel, focus);
+        const post = choosePost(creep, room, posts, intel, postFocus(room, focus));
         const onPost = !!post && creep.pos.x === post.x && creep.pos.y === post.y;
         creep.memory.atSpot = onPost;
+        // On a post with nobody in range: workers get past it (Traveler.mayDisplace).
+        if (onPost && !intel.threats.some(t => cheb(t.pos, creep.pos) <= FIRE_RANGE)) creep.memory.spare = 1;
+        else delete creep.memory.spare;
         if (post && !onPost) notePostProgress(creep, post);
         if (post && !onPost) travelToPost(creep, room, intel, post);
         if (focus && creep.pos.inRangeTo(focus, 3)) {
@@ -234,6 +237,38 @@ function sharedFocus(room) {
         return picked;
     }
     return combatIntel.focusTarget(room);
+}
+
+// The focus the posts are planned by: another group's (more than FOCUS_NEAR tiles from where the last one stands) only once it
+// has been the focus some ticks running (below), or the last one is gone. With squads on both sides of W1N9 one ranger stepping
+// in and out of range turned the whole line round every tick (9847676-9847698, 2026-12-30), and all six walked from the west wall to the east one
+// and back (9847818-9847850) with nobody at either for 30 ticks. Their fire goes on the real focus.
+const FOCUS_NEAR = 6;
+const FOCUS_TURN = 5;
+const FOCUS_LEAVE = 2;
+const FOCUS_WALK = 15;
+const FOCUS_URGENT = 1500;      // ticks to breach
+const postFoci = Object.create(null);     // heap: room -> { id, t, next: group's tile, since }
+function postFocus(room, focus) {
+    const tick = runtimeCache.current(), cache = tick.postFocus || (tick.postFocus = Object.create(null));
+    if (cache[room.name] !== undefined) return cache[room.name];
+    const was = postFoci[room.name], last = was && Game.time - was.t <= FOCUS_TURN && Game.getObjectById(was.id);
+    let use = focus;
+    if (focus && last && last.pos && last.pos.roomName === room.name && !combatIntel.onExit(last.pos) && cheb(focus.pos, last.pos) > FOCUS_NEAR) {
+        if (!was.next || cheb(was.next, focus.pos) > FOCUS_NEAR || was.seen !== Game.time - 1) was.since = Game.time;
+        was.next = { x: focus.pos.x, y: focus.pos.y };
+        was.seen = Game.time;
+        // As long as the walk over there takes (FOCUS_WALK at most), but for a wall about to fall by it (FOCUS_TURN); sooner when nobody is by the
+        // last one's group any more.
+        const group = combatIntel.roomIntel(room).threats.filter(h => cheb(h.pos, last.pos) <= FOCUS_NEAR);
+        const engaged = runtimeCache.find(room, FIND_MY_CREEPS).some(c => c.memory && c.memory.priority === 'defender' && group.some(h => cheb(h.pos, c.pos) <= FIRE_RANGE + 1));
+        const falling = combatIntel.wallsUnderFire(room).some(b => b.ttb < FOCUS_URGENT && cheb(b.structure.pos, focus.pos) <= FOCUS_NEAR);
+        const wait = !engaged ? FOCUS_LEAVE : falling ? FOCUS_TURN : Math.max(FOCUS_TURN, Math.min(FOCUS_WALK, cheb(focus.pos, last.pos)));
+        if (Game.time - was.since < wait) { use = last; was.t = Game.time; }
+    }
+    if (use && use !== last) postFoci[room.name] = { id: use.id, t: Game.time };
+    else if (use && was) was.t = Game.time;
+    return (cache[room.name] = use || null);
 }
 
 // What a defender chooses its post by: the focus, else the nearest armed hostile, neither on an exit
@@ -387,6 +422,10 @@ const OPEN_DAMAGE_COST = 20;     // ...and more the more of the tank budget it w
 // on the ramparts nearest the core instead, and defenders arriving later had to path round to worse posts.
 const STAY = 4;
 const IN_RANGE_STEP = 8;
+// With no tile in range left for it, a step nearer isn't worth the walk: W1N9's attackers trade places every five ticks, and
+// two spare defenders ran from 10,10 to 11,14 and back each time, through everyone (9846400, 2026-12-30).
+const SPARE_STAY = 15;
+const SPARE_STEP = 5;            // a tile's walk, up to that
 const cheb = (a, b) => Math.max(Math.abs(a.x - b.x), Math.abs(a.y - b.y));
 
 function nearestOf(list, pos) {
@@ -413,7 +452,10 @@ function tileCost(creep, tile, anchor, extra, threats = [], depth = 0) {
     const travel = cheb(tile, creep.pos);
     const inRange = dist <= FIRE_RANGE;
     let cost = (inRange ? dist * IN_RANGE_STEP : OUT_OF_RANGE + dist * 10) + travel + extra;
-    if (inRange && tile.x === creep.pos.x && tile.y === creep.pos.y) cost -= STAY;
+    const own = tile.x === creep.pos.x && tile.y === creep.pos.y;
+    if (inRange && own) cost -= STAY;
+    // Out of range: where it is, or the post it is on its way to, unless another is near by or two tiles nearer the enemy.
+    if (!inRange && !own && !(creep.memory && creep.memory.postKey === tile.x * 50 + tile.y)) cost += Math.min(SPARE_STAY, SPARE_STEP * travel);
     // Next to an enemy at all: the bonus once. Counting each one held a defender beside two of them on a
     // rampart that blocked the way to two more beside one.
     if (threats.some(t => cheb(tile, t.pos) <= 1)) cost -= ADJACENT_BONUS + MASS_STEP * Math.min(MASS_MOST, Math.max(0, massAt(tile, threats) - 1));
@@ -612,6 +654,7 @@ function planPosts(room, posts, intel, focus) {
     }
     const depths = terrain ? postDepths(room, posts, damage, terrain, blocked) : new Map();
     const risk = postRisk(room, intel, posts);
+    const seats = terrain ? repairSeats(room, intel, outside, terrain, blockedBuildings(room)) : NO_POSTS;
     const pairs = [];
     for (const creep of defenders) {
         const anchor = postAnchor(creep, intel, focus);
@@ -628,6 +671,7 @@ function planPosts(room, posts, intel, focus) {
             if (bad[key] > Game.time && key !== own) continue;
             const ttb = risk.get(key);
             if (ttb < POST_BREAK) continue;     // about to fall: not even its own tile, it steps off
+            if (seats.has(key)) continue;
             const danger = ttb < POST_RISKY ? RISK_COST * (1 - ttb / POST_RISKY) : 0;
             pairs.push([tileCost(creep, post, anchor, 0, intel.threats, depths.get(key) || 0) + lead + danger, creep.id, key, post]);
         }
@@ -636,7 +680,7 @@ function planPosts(room, posts, intel, focus) {
             for (let y = Math.max(1, anchor.pos.y - FIRE_RANGE); y <= Math.min(48, anchor.pos.y + FIRE_RANGE); y++) {
                 const key = x * 50 + y;
                 if (rampart.has(key) || blocked.has(key) || outside[key] || terrain.get(x, y) & TERRAIN_MASK_WALL) continue;
-                if (bad[key] > Game.time && key !== own) continue;
+                if (seats.has(key) || (bad[key] > Game.time && key !== own)) continue;
                 const hit = damage.get(key) || 0;
                 if (!tankable(creep, hit, room, x, y)) continue;
                 const share = hit && creep.hits ? (hit * exposedTicks(creep, room, x, y)) / (creep.hits * TANK_SHARE) : 0;
@@ -645,13 +689,99 @@ function planPosts(room, posts, intel, focus) {
         }
     }
     pairs.sort((a, b) => a[0] - b[0] || a[2] - b[2]);
-    const taken = new Set();
-    for (const [, id, key, tile] of pairs) {
-        if (plan.has(id) || taken.has(key)) continue;
-        plan.set(id, tile);
-        taken.add(key);
+    // Only posts it gets to past those staying on theirs. Else, planned again without them: two at 26,12 and 25,11 bound for
+    // posts behind three others changed places 76 times in 100 ticks (W1N9, 9846600).
+    const cutOff = new Set();
+    for (let round = 0; round < PLAN_ROUNDS; round++) {
+        plan.clear();
+        const taken = new Set();
+        for (const [, id, key, tile] of pairs) {
+            if (plan.has(id) || taken.has(key) || cutOff.has(id + key)) continue;
+            plan.set(id, tile);
+            taken.add(key);
+        }
+        if (!terrain || !dropCutOff(room, defenders, plan, outside, terrain, damage, pairs, cutOff)) break;
     }
     return plan;
+}
+const PLAN_ROUNDS = 6;
+// The tiles left to the repairers, for the wall under fire that falls soonest on each side attacked: of those in range of it, inside the ring and with no attacker in
+// reach (nothing for a defender to do there), the REPAIR_SEATS furthest from them. None with no repairer in the room. W1N9 (9848279,
+// 2026-12-30): two spare defenders held 25,11 and 25,12, the only ones for 28,12, and three repairers walked off to other walls.
+const REPAIR_SEATS = 2;
+const SEAT_RANGE = 3;
+function repairSeats(room, intel, outside, terrain, solid) {
+    const walls = [];
+    for (const b of combatIntel.wallsUnderFire(room)) if (!walls.some(p => cheb(p, b.structure.pos) <= FOCUS_NEAR)) walls.push(b.structure.pos);
+    if (!walls.length || !runtimeCache.find(room, FIND_MY_CREEPS).some(c => c.memory && /^(repair|builder)/.test(c.memory.priority || ''))) return NO_POSTS;
+    const ramparts = rampartKeys(room), seats = new Set();
+    for (const p of walls) {
+        const free = [];
+        for (let x = Math.max(1, p.x - SEAT_RANGE); x <= Math.min(48, p.x + SEAT_RANGE); x++) for (let y = Math.max(1, p.y - SEAT_RANGE); y <= Math.min(48, p.y + SEAT_RANGE); y++) {
+            const k = x * 50 + y;
+            if (solid.has(k) || terrain.get(x, y) & TERRAIN_MASK_WALL || (outside[k] && !ramparts.has(k))) continue;
+            const near = Math.min(...intel.threats.map(t => cheb(t.pos, { x, y })));
+            if (near > FIRE_RANGE) free.push([-near, k]);
+        }
+        for (const [, k] of free.sort((a, b) => a[0] - b[0] || a[1] - b[1]).slice(0, REPAIR_SEATS)) seats.add(k);
+    }
+    return seats;
+}
+function blockedBuildings(room) {
+    const solid = new Set();
+    for (const s of runtimeCache.find(room, FIND_STRUCTURES)) {
+        if (s.structureType !== STRUCTURE_ROAD && s.structureType !== STRUCTURE_CONTAINER && s.structureType !== STRUCTURE_RAMPART) solid.add(s.pos.x * 50 + s.pos.y);
+    }
+    return solid;
+}
+// Notes in cutOff the pairs (creep id + tile) of defenders planned for a tile there is no way to: over open ground inside the
+// ring they can cross (exposeThreatZones' rule), ramparts, and the strips along the border (hopEdges), not through a defender
+// planned to stay where it is. True when there were any.
+function dropCutOff(room, defenders, plan, outside, terrain, damage, pairs, cutOff) {
+    const stay = new Set(), away = [];
+    for (const c of defenders) {
+        const p = plan.get(c.id);
+        if (p && p.x === c.pos.x && p.y === c.pos.y) stay.add(p.x * 50 + p.y);
+        else if (p && !outside[c.pos.x * 50 + c.pos.y]) away.push(c);
+    }
+    if (!away.length) return false;
+    const solid = blockedBuildings(room), ramparts = rampartKeys(room), edges = Object.keys(hopEdges(room)).filter(d => STRIP[d]);
+    let any = false;
+    for (const c of away) {
+        const start = c.pos.x * 50 + c.pos.y, seen = new Uint8Array(2500), queue = [start], over = new Set();
+        seen[start] = 1;
+        const open = k => {
+            const x = Math.floor(k / 50), y = k % 50;
+            if (seen[k] || solid.has(k) || stay.has(k) || terrain.get(x, y) & TERRAIN_MASK_WALL) return false;
+            if (ramparts.has(k)) return true;
+            if (outside[k] && !edges.some(d => STRIP[d](x, y))) return false;
+            const hit = damage.get(k) || 0;
+            return !hit || tankable(c, hit, room, x, y);
+        };
+        const add = k => { if (open(k)) { seen[k] = 1; queue.push(k); } };
+        for (let h = 0; h < queue.length; h++) {
+            const x = Math.floor(queue[h] / 50), y = queue[h] % 50;
+            for (let nx = Math.max(0, x - 1); nx <= Math.min(49, x + 1); nx++) for (let ny = Math.max(0, y - 1); ny <= Math.min(49, y + 1); ny++) add(nx * 50 + ny);
+            // Over the border it comes back in anywhere along that side.
+            for (const d of edges) {
+                if (over.has(d) || !(d === '1' ? y === 0 : d === '3' ? x === 49 : d === '5' ? y === 49 : x === 0)) continue;
+                over.add(d);
+                for (let i = 1; i < 49; i++) add(d === '1' ? i * 50 : d === '3' ? 49 * 50 + i : d === '5' ? i * 50 + 49 : i);
+            }
+        }
+        for (const [, id, key] of pairs) if (id === c.id && !seen[key] && !cutOff.has(id + key)) { cutOff.add(id + key); any = true; }
+    }
+    return any;
+}
+// The tiles (x * 50 + y) the room's defenders are to have this tick: workers keep off them (combat.tactics.safeWorkTile).
+const NO_POSTS = new Set();
+function postTiles(room) {
+    if ((Memory.roomsUnderAttack || []).indexOf(room.name) === -1) return NO_POSTS;
+    const tick = runtimeCache.current(), cache = tick.postTiles || (tick.postTiles = Object.create(null));
+    if (cache[room.name]) return cache[room.name];
+    const intel = combatIntel.roomIntel(room), posts = intel.threats.length ? rampartPosts(room) : [];
+    if (!posts.length) return (cache[room.name] = NO_POSTS);
+    return (cache[room.name] = new Set([...planPosts(room, posts, intel, postFocus(room, sharedFocus(room))).values()].map(t => t.x * 50 + t.y)));
 }
 
 // Heading for a post: getting no closer for POST_STUCK ticks (the way blocked by defenders on their
@@ -704,6 +834,7 @@ function travelToPost(creep, room, intel, post) {
     const byRoom = {};
     for (const dir in edges) byRoom[edges[dir]] = dir;
     const hop = Object.keys(byRoom).length > 0;
+    creep._toPost = true;   // workers in the way change places with it at once (Traveler.mayDisplace)
     creep.travelTo(new RoomPosition(post.x, post.y, room.name), {
         maxRooms: hop ? 2 : 1,
         range: 0,
@@ -889,6 +1020,8 @@ creep_combat.hopOn = hopOn;
 creep_combat.travelToPost = travelToPost;
 creep_combat.choosePost = choosePost;
 creep_combat.planPosts = planPosts;
+creep_combat.postTiles = postTiles;
+creep_combat.postFocus = postFocus;
 creep_combat.sortieTarget = sortieTarget;
 creep_combat.coverPlan = coverPlan;
 creep_combat.skirmish = skirmish;

@@ -460,13 +460,14 @@ test('saving for a miner: spenders take no energy until the spawn has it (no sto
 // E18S22 at RCL3: the distributor filled the tower beside the spawn (it repairs roads and
 // containers) while the extensions stood empty and the spawn saved for a miner.
 test('young-room distributor: spawn and extensions before the tower; the tower once they are full or under attack', () => {
-    const run = ({ energyAvailable, attacked = false, saved } = {}) => {
+    const run = ({ energyAvailable, attacked = false, invader = false, saved } = {}) => {
         const { h, g } = load();
         g.Memory.roomsUnderAttack = attacked ? ['NEW'] : [];
         const tower = { id: 'tw', structureType: g.STRUCTURE_TOWER, energy: 500, energyCapacity: 1000, range: 1 };
         const ext = { id: 'ex', structureType: g.STRUCTURE_EXTENSION, energy: energyAvailable >= 600 ? 50 : 0, energyCapacity: 50, range: 4 };
         g.Game.getObjectById = id => ({ tw: tower, ex: ext }[id] || null);
-        const room = { name: 'NEW', energyAvailable, energyCapacityAvailable: 600, find: () => [] };
+        const npc = { id: 'inv', owner: { username: 'Invader' }, body: [], pos: { x: 5, y: 5 } };
+        const room = { name: 'NEW', energyAvailable, energyCapacityAvailable: 600, find: type => (invader && type === g.FIND_HOSTILE_CREEPS ? [npc] : []) };
         const sent = [];
         const creep = { name: 'd', room, memory: { priority: 'distributor', homeRoom: 'NEW', deathWarn: 0, structureTarget: saved }, ticksToLive: 1000,
             carry: { energy: 150 }, carryCapacity: 150, store: { getUsedCapacity: () => 150, getFreeCapacity: () => 0, energy: 150 },
@@ -483,6 +484,7 @@ test('young-room distributor: spawn and extensions before the tower; the tower o
     assert.equal(r.creep.memory.structureTarget, 'ex');
     assert.deepEqual(run({ energyAvailable: 600 }).sent, ['tw'], 'spawn and extensions full: the tower');
     assert.deepEqual(run({ energyAvailable: 100, attacked: true }).sent, ['tw'], 'under attack: the tower as before');
+    assert.deepEqual(run({ energyAvailable: 100, invader: true }).sent, ['tw'], 'an NPC invader (no attack): the tower that shoots it');
 });
 
 // E18S22 at RCL4: the container at the source by the controller was destroyed and its harvester

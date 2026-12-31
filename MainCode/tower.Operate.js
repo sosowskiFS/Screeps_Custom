@@ -345,8 +345,8 @@ var tower_Operate = {
                 }
             }
         } else if (tower.energy >= 10 && oneShotTarget(thisRoom, roomIntel)) {
-            // Not under attack (scouts, unarmed hoppers): every tower fires on one that a single volley
-            // kills, border tiles included. E32N45's 1-MOVE border hopper was never shot.
+            // Not under attack (scouts, unarmed hoppers, NPC invaders): every tower fires on one that a single
+            // volley kills, border tiles included, else on an invader. E32N45's 1-MOVE border hopper was never shot.
             tower.attack(oneShotTarget(thisRoom, roomIntel));
         } else if ((tower.energy > (tower.energyCapacity * 0.5)) && (Game.time % checkDelay == 0)) {
             // All towers see the same tick snapshot; choose this target once.
@@ -509,7 +509,7 @@ const FIRE_URGENT = 300;
 const FIRE_ALONE = 1500;
 function fireRepair(tower, room) {
     if ((tower.store ? tower.store[RESOURCE_ENERGY] || 0 : tower.energy || 0) < FIRE_RESERVE) return null;
-    const list = require('combat.intel').barriersUnderFire(room);
+    const list = require('combat.intel').wallsUnderFire(room);
     if (!list.length) return null;
     const creeps = (runtimeCache.current().roomCreeps || {})[room.name] || [];
     const alone = !creeps.some(c => c.memory && typeof c.memory.priority === 'string' && c.memory.priority.indexOf('repair') === 0);
@@ -702,17 +702,21 @@ function isDrainBait(hostile, netDamage, room) {
 // Our towers' damage this tick against a hostile, net of the healing it can get (its own HEAL, its
 // neighbours' within 3) and through boosted TOUGH: at least its hits, and one volley of every tower
 // kills it. Cached per creep per tick.
-let killCache = { t: -1, ids: Object.create(null) };
 function killNow(hostile, room) {
+    return volley(hostile, room).kills;
+}
+// That volley: { raw: the towers' damage at their ranges, heal, net, kills }.
+let killCache = { t: -1, ids: Object.create(null) };
+function volley(hostile, room) {
     if (killCache.t !== Game.time) killCache = { t: Game.time, ids: Object.create(null) };
     if (killCache.ids[hostile.id] !== undefined) return killCache.ids[hostile.id];
     const staffing = require('defense.staffing');
-    let damage = 0;
+    let raw = 0;
     for (const t of runtimeCache.find(room, FIND_MY_STRUCTURES, { filter: { structureType: STRUCTURE_TOWER } })) {
         if ((t.store ? t.store[RESOURCE_ENERGY] || 0 : t.energy || 0) < 10 || !runtimeCache.active(t)) continue;
-        damage += staffing.towerHit(t, hostile.pos);
+        raw += staffing.towerHit(t, hostile.pos);
     }
-    damage = staffing.effectiveDamage(hostile, damage);
+    const damage = staffing.effectiveDamage(hostile, raw);
     const healOf = (creep, adjacent) => (creep.body || []).reduce((n, p) => {
         if (p.type !== HEAL || p.hits <= 0) return n;
         const table = typeof BOOSTS !== 'undefined' && BOOSTS.heal;
@@ -727,11 +731,11 @@ function killNow(hostile, room) {
         const r = other.pos.getRangeTo(hostile);
         if (r <= 3) heal += healOf(other, r <= 1);
     }
-    return (killCache.ids[hostile.id] = damage - heal >= hostile.hits);
+    return (killCache.ids[hostile.id] = { raw, heal, net: damage - heal, kills: damage - heal >= hostile.hits });
 }
 
-// A hostile one volley kills, or any NPC invader (its healers carry no weapons, and put no room under attack), not
-// whitelisted, in a room not under attack; or null. Per room per tick.
+// A hostile one volley kills, else an NPC invader (they put no room under attack: system.defense.attacker): the one the
+// towers kill soonest, or do most to past its healing. Not whitelisted, in a room not under attack; or null. Per room per tick.
 let oneShotCache = { t: -1, rooms: Object.create(null) };
 function oneShotTarget(room, roomIntel) {
     if (oneShotCache.t !== Game.time) oneShotCache = { t: Game.time, rooms: Object.create(null) };
@@ -739,8 +743,14 @@ function oneShotTarget(room, roomIntel) {
     const hostiles = (roomIntel && roomIntel.hostiles) || runtimeCache.find(room, FIND_HOSTILE_CREEPS, {
         filter: c => !Memory.whiteList.includes(c.owner.username)
     });
-    const target = hostiles.find(c => killNow(c, room)) || hostiles.find(isInvader) || null;
+    const target = hostiles.find(c => killNow(c, room)) || bestInvader(room, hostiles.filter(isInvader));
     return (oneShotCache.rooms[room.name] = target);
+}
+
+function bestInvader(room, invaders) {
+    if (invaders.length < 2) return invaders[0] || null;
+    const ranked = invaders.map(c => { const v = volley(c, room); return { c, net: v.net, kill: v.net > 0 ? killTicks(c, v.raw, v.heal) : Infinity }; });
+    return ranked.reduce((a, b) => (b.kill < a.kill || (b.kill === a.kill && b.net > a.net) ? b : a)).c;
 }
 
 // NPC invaders are always shot: they don't drain towers on purpose or step out to heal. Season E21S28's three towers, 21-23

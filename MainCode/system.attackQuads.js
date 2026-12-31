@@ -107,13 +107,13 @@ function stop(target) {
     (state().held || (state().held = {}))[target] = Game.time;
     return 'attack: ' + target + ' ended';
 }
-// The squads of an order that can be sent to another target instead: whole and boosted, none of them in the target, with life
-// enough left for the way and some work.
+// The squads of an order that can be sent to another target instead: whole and boosted, with life enough left for the way and some
+// work. (In the target too: called home they would walk out of it all the same.)
 const MOVE_LIFE = 600;
 function movable(o) {
     return o.squads.filter(q => {
         const list = squadMembers(q.id);
-        return q.done && !q.beaten && list.length >= 3 && list.every(c => !c.spawning && !c.memory.attackRecall && c.room && c.room.name !== o.target && (c.ticksToLive || 1500) >= MOVE_LIFE);
+        return q.done && !q.beaten && list.length >= 3 && list.every(c => !c.spawning && !c.memory.attackRecall && c.room && (c.ticksToLive || 1500) >= MOVE_LIFE);
     });
 }
 // They go over to order `to` (from the same home).
@@ -121,20 +121,28 @@ function handOver(from, to) {
     const list = movable(from);
     for (const q of list) {
         for (const c of squadMembers(q.id)) { c.memory.destination = to.target; if (from.seen) delete from.seen[c.name]; }
-        to.squads.push({ id: q.id, created: q.created, spawned: 4, body: q.body, defense: 'unknown', done: 1, moved: from.target });
+        to.squads.push({ id: q.id, created: q.created, spawned: 4, body: q.body, defense: 'unknown', done: 1, moved: from.target,
+            staging: to.home });     // the way they go until the new target has been looked at and planned
     }
     from.squads = from.squads.filter(q => !list.includes(q));
     cacheTick = -1;
     return list.length;
 }
 function log(o, text) { console.log('[attack] ' + o.home + ' -> ' + o.target + ': ' + text); }
-// The order is over: every creep of it goes home (quads unboost), and the result is kept.
-function end(o, result) {
+// The order is over: every creep of it goes home (quads unboost), and the result is kept: { target, home, result, since, at, lost,
+// phase, owner, level: whose room it was and its level, ours: 1 if it ended for a reason of our own (the home not safe, out of
+// boosts, called off for another target), nothing his defence did }.
+function end(o, result, ours = false) {
     log(o, 'done: ' + result);
     // Declaimed: the looters carry on while there is loot (creep.attackLooter); any other end recalls them too.
     for (const c of members(o.target)) if (c.memory && !(result === 'declaimed' && role(c) === 'looter')) c.memory.attackRecall = 1;
     const s = state();
-    s.done.unshift({ target: o.target, home: o.home, result, since: o.since, at: Game.time, lost: o.lost || 0, phase: o.phase });
+    const done = { target: o.target, home: o.home, result, since: o.since, at: Game.time, lost: o.lost || 0, phase: o.phase };
+    for (const k of ['owner', 'level']) if (o.intel && o.intel[k]) done[k] = o.intel[k];
+    if (ours) done.ours = 1;
+    s.done.unshift(done);
+    // Looked at again from time to time, for somebody moving back in (system.autoAttack.observeRequest).
+    (s.fallen || (s.fallen = {}))[o.target] = Game.time;
     s.done.length = Math.min(s.done.length, HISTORY);
     delete s.orders[o.target];
 }
@@ -1247,7 +1255,7 @@ function watchHome(o) {
     }
     o.squads = o.squads.filter(q => !q.recalled);
     const out = members(o.target).some(c => c.memory && !c.memory.attackRecall);
-    if (o.auto && !out && Game.time - o.paused.since >= PAUSE_MAX) { end(o, o.home + ' is not safe: ' + why); return false; }
+    if (o.auto && !out && Game.time - o.paused.since >= PAUSE_MAX) { end(o, o.home + ' is not safe: ' + why, true); return false; }
     return true;
 }
 
@@ -1303,7 +1311,7 @@ function run() {
             if (!short) delete o.dryAt;
             else if (o.dryAt === undefined) { o.dryAt = Game.time; o.dryOf = short; }
             const out = members(o.target).some(c => role(c) === 'quad' && c.memory.guardBoostDone && c.room && c.room.name !== o.home);
-            if (o.dryAt !== undefined && Game.time - o.dryAt >= BOOSTS_DRY && !out) end(o, 'boosts dry (no ' + (short || o.dryOf) + ' for the next quad)');
+            if (o.dryAt !== undefined && Game.time - o.dryAt >= BOOSTS_DRY && !out) end(o, 'boosts dry (no ' + (short || o.dryOf) + ' for the next quad)', true);
         }
     }
 }

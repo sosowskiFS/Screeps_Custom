@@ -22,11 +22,12 @@ const { findEnergySink, returnIfEmptied } = require('creep.logistics');
 const RESERVED_FOR_OPS = 600;  // carry space kept for ops
 // Ops: the operator carries OPS_CARRY. It generates past that while the room's storage holds under
 // OPS_STORE (the room's ops bank), deposits what it carries above OPS_CARRY whenever it is at the
-// storage, and takes ops from the storage back up to OPS_CARRY when a power it would use is short of
-// them (FETCH_OPS). Before, it stopped generating at 600 and the rest of the room dumped or sold
+// storage, and takes ops from the storage or the terminal back up to OPS_CARRY when a power it would use is
+// short of them (FETCH_OPS). Before, it stopped generating at 600 and the rest of the room dumped or sold
 // every ops unit that reached a storage or terminal (system.mineralBudget, system.market).
 const OPS_CARRY = 600;
 const OPS_STORE = 10000;
+const OPS_DRY = 100;           // with nothing else to do, under this it fetches some whether a power waits for them or not
 const RENEW_AT = 250;
 const RENEW_SIEGE = 1000;
 const RENEW_LAST = 150;        // ...whatever is in the way
@@ -265,23 +266,29 @@ function depositOps(creep) {
     const amount = Math.min(extra, storage.store.getFreeCapacity(RESOURCE_OPS));
     return amount > 0 && creep.transfer(storage, RESOURCE_OPS, amount) === OK;
 }
-// FETCH_OPS: up to OPS_CARRY from the storage. True when done (or nothing to take).
+// Where it takes ops from: the storage if that holds what it is short of, else whichever of storage and terminal holds more,
+// of those it can get to (keepIn). null: none in either. shardX W1N9, 2026-12-30: only the storage was looked in, and HatinU
+// stood beside a terminal with 5,232 carrying 2, its storage empty.
+function opsStore(creep) {
+    const short = OPS_CARRY - (creep.store[RESOURCE_OPS] || 0), held = s => s.store[RESOURCE_OPS] || 0;
+    const from = [creep.room.storage, creep.room.terminal].filter(s => s && s.my !== false && held(s) > 0 && (!creep._reaches || !s.pos || creep._reaches(s.pos, 1)));
+    return from.find(s => held(s) >= short) || from.sort((a, b) => held(b) - held(a))[0] || null;
+}
+// FETCH_OPS: up to OPS_CARRY from there. True when done (or nothing to take).
 function fetchOps(creep) {
-    const storage = creep.room.storage;
-    const have = creep.store[RESOURCE_OPS] || 0;
-    const amount = storage ? Math.min(OPS_CARRY - have, storage.store[RESOURCE_OPS] || 0, creep.store.getFreeCapacity()) : 0;
+    const store = opsStore(creep);
+    const amount = store ? Math.min(OPS_CARRY - (creep.store[RESOURCE_OPS] || 0), store.store[RESOURCE_OPS], creep.store.getFreeCapacity()) : 0;
     if (amount <= 0) return true;
-    const result = creep.withdraw(storage, RESOURCE_OPS, amount);
+    const result = creep.withdraw(store, RESOURCE_OPS, amount);
     if (result === ERR_NOT_IN_RANGE) {
-        creep.travelTo(storage, { range: 1, ignoreRoads: true, maxRooms: 1 });
+        creep.travelTo(store, { range: 1, ignoreRoads: true, maxRooms: 1 });
         return false;
     }
     return true;
 }
-// Ops in the storage to fetch (the operator below OPS_CARRY).
+// Ops to fetch (the operator below OPS_CARRY).
 function opsToFetch(creep, totalOps) {
-    const storage = creep.room.storage;
-    return totalOps < OPS_CARRY && !!storage && (storage.store[RESOURCE_OPS] || 0) > 0;
+    return totalOps < OPS_CARRY && !!opsStore(creep);
 }
 
 function setupCreepMemory(creep) {
@@ -349,7 +356,7 @@ function findNeededWork(creep, totalOps) {
         if (condition(totalOps)) return job;
         if (canFetch && POWER_JOBS.has(job) && condition(Infinity)) return 'FETCH_OPS';
     }
-    return undefined;
+    return canFetch && totalOps < OPS_DRY && creep.store.getFreeCapacity() > 0 ? 'FETCH_OPS' : undefined;
 }
 
 // The extension and spawn powers' conditions, shared by the job search and BOOST_LABS.
@@ -616,7 +623,7 @@ function withdrawFromStorageOrTerminal(creep, neededAmount) {
         const storageEnergy = (storageTarget && storageTarget.store[RESOURCE_ENERGY]) || 0;
         const terminalEnergy = creep.room.terminal.store[RESOURCE_ENERGY] || 0;
 
-        if ((storageEnergy < 100000 && terminalEnergy > 0) ||
+        if ((storageEnergy < require('creep.logistics').TERMINAL_FIRST_BELOW && terminalEnergy > 0) ||
             (storageEnergy < 250000 && terminalEnergy > require('system.siegeWatch').terminalEnergyGoal(creep.room) + 1000)) {
             storageTarget = creep.room.terminal;
         }
@@ -677,21 +684,25 @@ function performMaintenanceTasks(creep) {
     // Priority order: Terminal -> Labs -> Factory -> Storage -> PowerSpawn/Nuker
     return fillTerminal(creep) ||
         fillStructureType(creep, STRUCTURE_LAB) ||
-        // Not while it cracks batteries (system.batteries: cap 0; a 0 limit would mean "fill it full").
+        // Not while it cracks batteries or under attack (system.batteries: cap 0; a 0 limit would mean "fill it full").
         (require('system.batteries').factoryEnergyCap(creep.room) > 0 &&
             fillStructureType(creep, STRUCTURE_FACTORY, require('system.batteries').factoryEnergyCap(creep.room))) ||
         fillStorage(creep) ||
-        (creep.room.controller.level == 8 && fillHighLevelStructures(creep));
+        (creep.room.controller.level == 8 && !(Memory.roomsUnderAttack || []).includes(creep.room.name) && fillHighLevelStructures(creep));
 }
 
+// Not while the terminal is what everyone draws on first: a storage under TERMINAL_FIRST_BELOW (withdrawFromStorageOrTerminal
+// too), or an attack (creep.logistics.homeEnergy). It filled it from 50k stored: shardX W1N9's (86k, 2026-12-30) took the
+// terminal's 1,094 energy out and put it back in, over and over.
 function fillTerminal(creep) {
-    if (!creep.room.terminal) return false;
+    const { TERMINAL_FIRST_BELOW } = require('creep.logistics');
+    if (!creep.room.terminal || (Memory.roomsUnderAttack || []).includes(creep.room.name)) return false;
 
     let targetEnergy = 0;
     if (creep.room.storage) {
         const storageEnergy = creep.room.storage.store[RESOURCE_ENERGY];
         if (storageEnergy >= 275000) targetEnergy = 60000;
-        else if (storageEnergy >= 50000) targetEnergy = 30000;
+        else if (storageEnergy >= TERMINAL_FIRST_BELOW) targetEnergy = 30000;
     }
 
     const terminal = creep.room.terminal;
@@ -841,5 +852,7 @@ module.exports = creep_baseOp;
 module.exports.findNeededWork = findNeededWork;
 module.exports.generateOps = generateOps;
 module.exports.depositOps = depositOps;
+module.exports.opsStore = opsStore;
+module.exports.fetchOps = fetchOps;
 module.exports.OPS_CARRY = OPS_CARRY;
 module.exports.OPS_STORE = OPS_STORE;

@@ -320,7 +320,9 @@ function safeApproach(creep, target, range) {
 // and safe exits counted. Hostiles seen in the neighbouring rooms count too, so it never flees into
 // them. The old way (a safe path to a haven, else away from them all) only when the planner has no step.
 // Returns true when it moved.
-function escape(creep) {
+// spare: ticks in hand it moves at (KITE_TRIGGER; CLOSE_KITE: melee stay at range 3).
+const CLOSE_KITE = 1;
+function escape(creep, spare = KITE_TRIGGER) {
     const room = creep.room;
     const around = threatsAround(room.name);
     if (!around.length) return false;
@@ -328,7 +330,7 @@ function escape(creep) {
     const here = creep.pos.x * 50 + creep.pos.y;
     if (k.hitAt) {
         const { weight, move } = moveStats(creep);
-        if (k.hitAt[here] > kite.waitOn(kite.TERRAIN.plain, weight, move * 2) + KITE_TRIGGER) return false;
+        if (k.hitAt[here] > kite.waitOn(kite.TERRAIN.plain, weight, move * 2) + spare) return false;
         if (kiteStep(creep, k)) return true;
     }
     const near = around.filter(v => Math.max(Math.abs(v.x - creep.pos.x), Math.abs(v.y - creep.pos.y)) <= fleeRange(intel.assess(v.t)));
@@ -845,15 +847,16 @@ function fight(creep, opts = {}) {
 // (spawn.BuildFarCreeps). Workers that stayed to kite round a rival's guard were run down one by one, and
 // the room was then shut for thousands of ticks (shardSeason, Shylo132); now a passing guard costs a short
 // wait. A reserver sent to take a contested room (system.harass, memory.contest) goes whatever the alert.
-function avoidDanger(creep, workRoom) {
+// spare: how near it lets them come first (escape).
+function avoidDanger(creep, workRoom, spare) {
     const profile = require('runtime.profile');
-    return profile.on() ? profile.measure('creep.avoidDanger', () => avoidDangerNow(creep, workRoom)) : avoidDangerNow(creep, workRoom);
+    return profile.on() ? profile.measure('creep.avoidDanger', () => avoidDangerNow(creep, workRoom, spare)) : avoidDangerNow(creep, workRoom, spare);
 }
-function avoidDangerNow(creep, workRoom) {
+function avoidDangerNow(creep, workRoom, spare) {
     // Always step out of reach of armed hostiles, even if our guards are winning. escape(): the kite
     // planner, else toward a tower or our guards if that path stays out of every hostile's reach,
     // otherwise away from all of them (neighbouring rooms' hostiles counted too).
-    const fled = escape(creep);
+    const fled = escape(creep, spare);
     noteHop(creep, fled);
     if (fled) return true;
     const target = workRoom || homeRoomOf(creep);
@@ -872,6 +875,17 @@ function avoidDangerNow(creep, workRoom) {
         return true;
     }
     return false;
+}
+
+// avoidDanger for a fighter that would not win: it shoots what is in reach all the while, and heals. With melee alone near it
+// lets them come to range 3: the civilians' distance is out of its own reach. shardX W1N10, 2026-12-30: three guards at full
+// hits led three creeps about the room four and five tiles behind them.
+const RANGED_NEAR = 7;
+function fallBack(creep, workRoom, focus = null) {
+    act(creep, creep.room, focus);
+    const far = v => Math.max(Math.abs(v.x - creep.pos.x), Math.abs(v.y - creep.pos.y)) > RANGED_NEAR;
+    const close = intel.assess(creep).ranged > 0 && threatsAround(creep.room.name).every(v => !(intel.assess(v.t).ranged > 0) || far(v));
+    return avoidDanger(creep, workRoom, close ? CLOSE_KITE : undefined);
 }
 
 // Armed hostiles seen in a room further on its way (roomsAhead; visible: our creeps or an observer there).
@@ -902,6 +916,7 @@ function routeAhead(creep, held) {
 // their reach. With no such tile it steps out of reach and leaves the structure for later. A W1N9
 // builder repaired the ring from 2 tiles inside it, with a ranged quad just outside.
 const REPAIR_RANGE = 3;
+const WORKING_COST = 40;        // a path's cost over a creep of ours at its work: any way round it of twenty tiles or less
 const OBSTACLES = () => new Set([STRUCTURE_WALL, STRUCTURE_SPAWN, STRUCTURE_EXTENSION, STRUCTURE_LINK, STRUCTURE_STORAGE, STRUCTURE_TOWER,
     STRUCTURE_OBSERVER, STRUCTURE_POWER_SPAWN, STRUCTURE_LAB, STRUCTURE_TERMINAL, STRUCTURE_NUKER, STRUCTURE_FACTORY, STRUCTURE_CONTROLLER, STRUCTURE_EXTRACTOR]);
 
@@ -1084,15 +1099,44 @@ function unstandable(room) {
     return tiles;
 }
 
-// Tiles (x * 50 + y) the creep can walk to from where it stands without crossing danger, or the open ground near the
-// attackers (defense.shelter.barred). Creeps in the way are no walls. A safe tile next to the wall is no use behind rock or
+// Tiles (x * 50 + y) the creep can walk to, with the steps there (and one), from where it stands without crossing danger, or the open ground near the
+// attackers (defense.shelter.barred). Creeps on the move are no walls; those at their work or on their posts are (held). A safe tile next to the wall is no use behind rock or
 // beyond the attackers: W1N6's repairer paced by the base's south wall for 300 ticks with a full load, bound for a tile in the
 // controller's walled pocket. Per creep per tick.
+//
+// shardX W1N9 (9846500-9847800, 2026-12-30): a wall had two or three safe tiles in range and four repairers for it. The
+// ones left out took the free tile behind a working one, by way of its tile: it was swapped out, did the same back, and
+// each repaired every other tick, in the only way to the defenders' posts. 47 of its 71 steps in 100 ticks took one
+// straight back to where it had been.
 const walkCache = Object.create(null);
+// Tiles (x * 50 + y) of creeps of ours not to be walked through to a work tile: parked ones and those repairing now.
+function held(creep) {
+    const out = new Set();
+    for (const c of runtimeCache.find(creep.room, FIND_MY_CREEPS)) if (c.name !== creep.name && Traveler.atWork(c)) out.add(c.pos.x * 50 + c.pos.y);
+    for (const c of Traveler.parkedCreeps(creep.room)) if (c.name !== creep.name && !Traveler.mayDisplace(creep, c)) out.add(c.pos.x * 50 + c.pos.y);
+    return out;
+}
+// The work tiles creeps are on their way to or on: one creep each. Heap: room -> { tile: { name, id: what for, t } }.
+const claims = Object.create(null);
+function claimed(creep, key) {
+    const c = (claims[creep.room.name] || {})[key];
+    return !!c && c.name !== creep.name && Game.time - c.t <= 1 && !!Game.creeps[c.name];
+}
+function claim(creep, structure, tile) {
+    const all = claims[creep.room.name] || (claims[creep.room.name] = Object.create(null));
+    for (const k in all) if (all[k].name === creep.name || Game.time - all[k].t > 1) delete all[k];
+    if (tile) all[tile.x * 50 + tile.y] = { name: creep.name, id: structure.id, t: Game.time };
+}
+function claimOf(creep, structure) {
+    const all = claims[creep.room.name] || {};
+    const k = Object.keys(all).find(key => all[key].name === creep.name && all[key].id === structure.id && Game.time - all[key].t <= 1);
+    return k === undefined ? -1 : +k;
+}
 function walkable(creep, danger) {
     const room = creep.room, c = walkCache[creep.name];
     if (c && c.t === Game.time && c.room === room.name) return c.tiles;
-    const terrain = room.getTerrain(), obstacles = OBSTACLES(), closed = new Uint8Array(2500), tiles = new Uint8Array(2500);
+    const terrain = room.getTerrain(), obstacles = OBSTACLES(), closed = new Uint8Array(2500), tiles = new Uint16Array(2500);
+    for (const k of held(creep)) closed[k] = 1;
     for (const s of runtimeCache.find(room, FIND_STRUCTURES)) {
         if (obstacles.has(s.structureType) || (s.structureType === STRUCTURE_RAMPART && !s.my && !s.isPublic)) closed[s.pos.x * 50 + s.pos.y] = 1;
     }
@@ -1104,7 +1148,7 @@ function walkable(creep, danger) {
         for (let nx = Math.max(1, x - 1); nx <= Math.min(48, x + 1); nx++) for (let ny = Math.max(1, y - 1); ny <= Math.min(48, y + 1); ny++) {
             const n = nx * 50 + ny;
             if (tiles[n] || closed[n] || danger.has(n) || terrain.get(nx, ny) & TERRAIN_MASK_WALL || barred(nx, ny)) continue;
-            tiles[n] = 1;
+            tiles[n] = tiles[queue[h]] + 1;
             queue.push(n);
         }
     }
@@ -1113,7 +1157,8 @@ function walkable(creep, danger) {
 }
 
 // Nearest tile to the creep within range of target that no hostile can hit, a creep can stand on (its
-// own tile included) and it can walk to (walkable), or null.
+// own tile included), nobody else is on the way to (claims), no defender is to have (creep.combat.postTiles) and it can walk
+// to (walkable), or null. The one it is on its way to for the same target stays the one while it can.
 function safeWorkTile(creep, target, range, danger) {
     const room = creep.room;
     const terrain = room.getTerrain();
@@ -1121,12 +1166,14 @@ function safeWorkTile(creep, target, range, danger) {
     const walk = walkable(creep, danger);
     const own = creep.pos.x * 50 + creep.pos.y;
     const p = target.pos || target;
+    const posts = require('creep.combat').postTiles(room), mine = claimOf(creep, target);
     let best = null, bestRange = Infinity;
     for (let x = Math.max(1, p.x - range); x <= Math.min(48, p.x + range); x++) {
         for (let y = Math.max(1, p.y - range); y <= Math.min(48, p.y + range); y++) {
             const k = x * 50 + y;
             if (danger.has(k) || !walk[k] || (blocked.has(k) && k !== own) || (terrain.get(x, y) & TERRAIN_MASK_WALL)) continue;
-            const r = Math.max(Math.abs(x - creep.pos.x), Math.abs(y - creep.pos.y));
+            if (posts.has(k) || claimed(creep, k)) continue;
+            const r = k === own ? 0 : k === mine ? 0.5 : walk[k];
             if (r < bestRange) { best = { x, y }; bestRange = r; }
         }
     }
@@ -1176,6 +1223,7 @@ function guardRepairs(creep) {
     const repair = creep.repair, travelTo = creep.travelTo;
     const here = () => danger.has(creep.pos.x * 50 + creep.pos.y);
     if (here() && (escape(creep) || stepOut(creep, danger))) return true;
+    let barred = null;
     // Walls on the danger tiles, but for the one it is going to (it may stand there only when safe).
     const avoid = (options, goal) => Object.assign({}, options, {
         repath: 1,
@@ -1183,6 +1231,13 @@ function guardRepairs(creep) {
             const m = options.roomCallback ? options.roomCallback(name, matrix) || matrix : matrix;
             if (name !== creep.room.name || !m) return m;
             for (const k of danger) if (k !== goal) m.set(Math.floor(k / 50), k % 50, 0xff);
+            // Round those at work rather than through them (a swap puts one out of its place).
+            for (const c of runtimeCache.find(creep.room, FIND_MY_CREEPS)) {
+                if (c.name !== creep.name && Traveler.atWork(c) && m.get(c.pos.x, c.pos.y) < WORKING_COST) m.set(c.pos.x, c.pos.y, WORKING_COST);
+            }
+            // And never round by the ground outside the walls near them.
+            if (!barred) barred = require('defense.shelter').barred(creep.room);
+            if (!barred(creep.pos.x, creep.pos.y)) for (let x = 0; x < 50; x++) for (let y = 0; y < 50; y++) if (barred(x, y)) m.set(x, y, 0xff);
             return m;
         },
     });
@@ -1192,13 +1247,16 @@ function guardRepairs(creep) {
         const tile = safeWorkTile(creep, structure, REPAIR_RANGE, danger);
         const alt = tile ? { structure, tile } : reachableRepair(creep, danger, structure.id);
         plan = Object.assign({ for: structure.id }, alt || {});
+        claim(creep, plan.structure, plan.tile);
         return plan;
     };
     creep.repair = (structure, ...rest) => {
         if (!structure || structure.structureType === STRUCTURE_ROAD || structure.progressTotal !== undefined) return repair.call(creep, structure, ...rest);
         const p = planFor(structure);
         if (!p.structure || here()) return ERR_NOT_IN_RANGE;
-        return repair.call(creep, p.structure, ...rest);
+        const result = repair.call(creep, p.structure, ...rest);
+        if (result === OK) Traveler.noteWork(creep);
+        return result;
     };
     creep.travelTo = (dest, options = {}) => {
         if (!plan || !dest || dest.id !== plan.for) {
@@ -1208,7 +1266,9 @@ function guardRepairs(creep) {
         if (!plan.tile) {
             // Nothing it can repair out of reach: leave it for now, out of reach.
             if (creep.memory) delete creep.memory.structureTarget;
+            // (Not in the lane to the walls: the defenders need it.)
             if (here()) escape(creep);
+            else if (!Traveler.giveWay(creep)) parkAtHome(creep);
             return ERR_NO_PATH;
         }
         if (creep.pos.x === plan.tile.x && creep.pos.y === plan.tile.y) return OK;
@@ -1312,4 +1372,4 @@ function seekRepair(creep) {
 }
 
 module.exports = { installMassGuard, installMassBeside, massBeside, allyNear, safeApproach, parkAtHome, workTiles, kiteRoom, workerDanger, unsafeFor, stepOut, moveStats, terrainCosts, threatsAround, escape,
-    noteHop, hopWait, hopArrival, teammates, teamNear, teamVerdict, rally, worldRange, TEAM_RANGE, RALLY_MAX, BLIND_GAP, stepInward, roomsAhead, routeAhead, HOP_WAIT, HOP_BLIND, HOP_MAX, avoidReach, routeAround, guardRepairs, safeWorkTile, unsafeToEnter, armedThreats, markDanger, fight, act, flee, avoidDanger, regroup, startRegroup, incomingDamage, crippled, healerNear, stranded, repaired, seekRepair };
+    noteHop, hopWait, hopArrival, teammates, teamNear, teamVerdict, rally, worldRange, TEAM_RANGE, RALLY_MAX, BLIND_GAP, stepInward, roomsAhead, routeAhead, HOP_WAIT, HOP_BLIND, HOP_MAX, avoidReach, routeAround, guardRepairs, safeWorkTile, unsafeToEnter, armedThreats, markDanger, fight, act, flee, avoidDanger, fallBack, regroup, startRegroup, incomingDamage, crippled, healerNear, stranded, repaired, seekRepair };

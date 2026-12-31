@@ -175,10 +175,10 @@ function runFactory(room) {
 }
 
 // Energy the mules and operators fill the factory to: none while cracking (it is being emptied of
-// energy), else the usual 10k.
+// energy) or under attack (the storage's is the towers'), else the usual 10k.
 const FACTORY_ENERGY = 10000;
 function factoryEnergyCap(room) {
-    return room && modeOf(room.name) === 'crack' ? 0 : FACTORY_ENERGY;
+    return room && (modeOf(room.name) === 'crack' || (Memory.roomsUnderAttack || []).includes(room.name)) ? 0 : FACTORY_ENERGY;
 }
 
 // Where batteries or energy taken out of the factory go: the storage, else the terminal.

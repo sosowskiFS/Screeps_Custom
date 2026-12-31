@@ -72,7 +72,9 @@ const FIRE_KEEP = 1.5;
 function fireTarget(creep) {
     if (!creep.room || (Memory.roomsUnderAttack || []).indexOf(creep.room.name) === -1) return null;
     // (Only those it gets to without going out among them: defense.shelter.)
-    const list = require('combat.intel').barriersUnderFire(creep.room).filter(b => shelter.reaches(creep, b.structure));
+    // The base's walls before a rampart over a link outside them.
+    const all = require('combat.intel').barriersUnderFire(creep.room).filter(b => shelter.reaches(creep, b.structure));
+    const list = all.some(b => !b.out) ? all.filter(b => !b.out) : all;
     if (!list.length || list[0].ttb > FIRE_HORIZON || list[0].id === creep.memory.structureTarget) return null;
     const mine = list.find(b => b.id === creep.memory.structureTarget);
     if (mine && mine.ttb <= list[0].ttb * FIRE_KEEP) return null;
@@ -191,6 +193,7 @@ function findNewTarget(creep, creepEnergy, repairRange) {
                                 range: repairRange
                             });
                         } else if (repairResult == OK) {
+                            require('traveler').Traveler.noteWork(creep);
                             // Repairing from beside the storage or terminal: on to a free tile still in reach of it
                             // (room.chokepoints.clearTile). One sat on E19N44's storage miner's tile for 100+ ticks.
                             const reach = repairRange || 1;

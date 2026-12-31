@@ -340,3 +340,18 @@ test('an operator boost on the towers counts for firing and for the one-volley k
     assert.equal(lone(false), false);
     assert.equal(lone(true), true);
 });
+
+test('NPC invaders in a room not under attack: every tower, every tick, the one that dies soonest first', () => {
+    const s = invaded();
+    s.g.Memory.roomsUnderAttack = [];
+    for (let i = 0; i < 20; i++) { s.g.Game.time++; s.run(); }
+    assert.equal(s.attacks.length, 60);
+    assert.ok(s.attacks.every(a => a[1] === 'inv'));
+    // A squad: the first listed is out-healed by its boosted healer beside it; the one standing apart is not.
+    const squad = invaded({ at: [38, 30], others: 4 });
+    squad.g.Memory.roomsUnderAttack = [];
+    for (const c of squad.hostiles) c.owner = { username: 'Invader' };
+    squad.hostiles.push(squad.hostiles.shift());      // 'inv', alone, listed last
+    squad.run();
+    assert.deepEqual(squad.attacks.map(a => a[1]), ['inv', 'inv', 'inv']);
+});

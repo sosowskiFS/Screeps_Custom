@@ -9,13 +9,13 @@ const roomCpu = require('runtime.roomCpu');
 // dozen rooms no longer ours, which held back pixels and more. Every tick: ours (visible, controller
 // ours) or off the lists.
 // A room of ours without a tower is never looked at by handleHostileDetection either (shardX's RCL2
-// decoys stayed listed): it stays listed only while an armed hostile is in it.
+// decoys stayed listed): it stays listed only while an attacker is in it.
 function pruneAttackLists() {
     const ours = name => {
         const r = Game.rooms[name];
         if (!r || !r.controller || !r.controller.my) return false;
         if (runtimeCache.find(r, FIND_MY_STRUCTURES, { filter: { structureType: STRUCTURE_TOWER } }).length) return true;
-        return runtimeCache.find(r, FIND_HOSTILE_CREEPS).some(c => !(Memory.whiteList || []).includes(c.owner && c.owner.username) && armedHostile(c));
+        return runtimeCache.find(r, FIND_HOSTILE_CREEPS).some(c => !(Memory.whiteList || []).includes(c.owner && c.owner.username) && attacker(c));
     };
     if (Memory.roomsUnderAttack && Memory.roomsUnderAttack.some(n => !ours(n))) Memory.roomsUnderAttack = Memory.roomsUnderAttack.filter(ours);
     if (Memory.roomsPrepSalvager && Memory.roomsPrepSalvager.some(n => !ours(n))) Memory.roomsPrepSalvager = Memory.roomsPrepSalvager.filter(ours);
@@ -26,6 +26,14 @@ function pruneAttackLists() {
 // healers alone no longer do (towers still shoot them when one volley kills: tower.Operate).
 function armedHostile(creep) {
     return (creep.body || []).some(p => p.hits > 0 && (p.type === ATTACK || p.type === RANGED_ATTACK || p.type === WORK));
+}
+
+// Who puts a room "under attack": another player's armed creeps. Never NPC invaders: the towers shoot them, always
+// (tower.Operate.oneShotTarget), and the room goes on as usual. They used to, with all a siege brings by now: workers kept
+// behind the walls, upgraders and remotes stopped, attack orders paused.
+const NPC = new Set(['Invader', 'Source Keeper']);
+function attacker(creep) {
+    return armedHostile(creep) && !NPC.has(creep.owner && creep.owner.username);
 }
 
 // Towers by owned room, from the per-tick structure cache. It used to filter every structure of the
@@ -122,9 +130,9 @@ function processTowerRoom(tower) {
         filter: (eCreep) => (!Memory.whiteList.includes(eCreep.owner.username))
     });
 
-    // Under attack (and the drain watch) by armed hostiles only (armedHostile); every hostile still
-    // closes the ramparts and is a tower target.
-    const armed = hostiles.filter(armedHostile);
+    // Under attack (and the drain watch) by players' armed creeps only (attacker); every hostile, NPCs too,
+    // still closes the ramparts and is a tower target.
+    const armed = hostiles.filter(attacker);
     defenseWatch.update(tower.room, armed.concat(pHostiles));
     // Border hoppers by our ramparts, and what waits to heal them across the border.
     require('defense.hopper').update(tower.room, armed);
@@ -254,6 +262,14 @@ function handleRampartControl(room, hostiles, pHostiles) {
                 }
             }
         }
+    } else if ((Memory.ClosedRampartList[room.name] || []).length && !Memory.roomsUnderAttack.includes(room.name) &&
+        !runtimeCache.find(room, FIND_NUKES).length) {
+        // Closed for one that never put the room under attack (an invader, a scout), now gone: no stand-down opens them.
+        for (const id of Memory.ClosedRampartList[room.name]) {
+            const rampart = Game.getObjectById(id);
+            if (rampart) rampart.setPublic(true);
+        }
+        Memory.ClosedRampartList[room.name] = [];
     }
 }
 
@@ -297,4 +313,4 @@ function determineCreepThreat(eCreep, totalHostiles) {
     return eCreep.body.some(thisPart => thisPart.boost);
 }
 
-module.exports = { quietDecoy, pruneAttackLists, armedHostile, handleTowersAndRooms, processTowerRoom, handleHostileDetection, handleRampartControl, controlRamparts, determineCreepThreat };
+module.exports = { quietDecoy, pruneAttackLists, armedHostile, attacker, handleTowersAndRooms, processTowerRoom, handleHostileDetection, handleRampartControl, controlRamparts, determineCreepThreat };

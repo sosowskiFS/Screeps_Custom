@@ -815,12 +815,14 @@ function findContainerWithEnergy(thisCreep, energyMin) {
 }
 
 // Young-room distributor: may it fill the towers? Only in a room without a storage (with one, the
-// supplier feeds them), and only with the spawns and extensions full or the room under attack. It
+// supplier feeds them), and only with the spawns and extensions full, the room under attack, or an
+// NPC invader in it (no attack, but the towers are what deals with it). It
 // used to fill whichever was closest, and E18S22's tower beside the spawn took the energy for road
 // and container repairs while the spawn waited for a miner (RCL3).
 function youngTowerFill(room) {
     if (room.storage) return false;
-    return room.energyAvailable >= room.energyCapacityAvailable || (Memory.roomsUnderAttack || []).indexOf(room.name) !== -1;
+    return room.energyAvailable >= room.energyCapacityAvailable || (Memory.roomsUnderAttack || []).indexOf(room.name) !== -1 ||
+        require('runtime.cache').find(room, FIND_HOSTILE_CREEPS).some(c => c.owner && c.owner.username === 'Invader');
 }
 
 // Builders, upgraders and repairers in a room without a storage take nothing while the spawner waits

@@ -274,7 +274,7 @@ function defenseRequests() {
         if (seen.players && (seen.threats || []).length) attackedBy[room.name] = { t: Game.time, boosted: boosted || !!(attackedBy[room.name] || {}).boosted };
         const last = attackedBy[room.name];
         if (!last || Game.time - last.t > SEEN_FOR) continue;
-        const soonest = intel.barriersUnderFire(room)[0], breached = intel.barrierBreachedAt(room);
+        const soonest = intel.wallsUnderFire(room)[0], breached = intel.barrierBreachedAt(room);
         const priority = (breached && Game.time - breached <= SEEN_FOR) || (soonest && soonest.ttb <= FALLING) ? 1 : (Memory.boostGate || {})[room.name] ? 0.8 : last.boosted ? 0.6 : 0.4;
         out.push({ priority, roomName: room.name });
     }

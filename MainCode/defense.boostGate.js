@@ -43,7 +43,7 @@ function reason(room) {
     if (watch && Game.time - watch.first >= LONG_ATTACK) return 'attack ' + (Game.time - watch.first) + ' ticks';
     const breached = combatIntel.barrierBreachedAt(room);
     if (breached && (!watch || breached >= watch.first)) return 'breach at ' + breached;
-    for (const b of combatIntel.barriersUnderFire(room)) {
+    for (const b of combatIntel.wallsUnderFire(room)) {
         if (b.structure.hits < CRITICAL_HITS || b.ttb < CRITICAL_TTB) {
             return b.structure.structureType + ' at ' + b.structure.pos.x + ',' + b.structure.pos.y + ' ' + b.structure.hits + ' hits (' + Math.round(b.ttb) + ' ticks to fall)';
         }

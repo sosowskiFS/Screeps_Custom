@@ -208,12 +208,12 @@ test('our rooms a player attacks are listed for help on every shard, worst first
     const intel = h.load('combat.intel'), creep = boost => ({ body: [{ type: 'attack', boost }] });
     const seen = { E1N1: { players: true, threats: [creep()] }, E2N2: { players: true, threats: [creep('XUH2O')] }, E3N3: { players: false, threats: [creep()] }, E4N4: { players: true, threats: [creep()] }, E5N5: { players: true, threats: [creep()] } };
     intel.roomIntel = room => seen[room.name];
-    intel.barriersUnderFire = () => [];
+    intel.wallsUnderFire = () => [];
     intel.barrierBreachedAt = () => 0;
     g.Game.rooms.E4N4.controller.safeMode = 5000;
     assert.deepEqual(plain(allies.defenseRequests()), [{ priority: 0.6, roomName: 'E2N2' }, { priority: 0.4, roomName: 'E1N1' }]);
     g.Memory.boostGate = { E1N1: { t: 1 } };
-    intel.barriersUnderFire = room => (room.name === 'E2N2' ? [{ ttb: 400 }] : []);
+    intel.wallsUnderFire = room => (room.name === 'E2N2' ? [{ ttb: 400 }] : []);
     assert.deepEqual(plain(allies.defenseRequests()), [{ priority: 1, roomName: 'E2N2' }, { priority: 0.8, roomName: 'E1N1' }]);
     // The squads out of the room for a while: still listed, then not.
     for (const n in seen) seen[n] = { players: false, threats: [] };

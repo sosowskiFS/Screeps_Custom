@@ -105,15 +105,17 @@ function made(parts, boosts = {}) { return { body: parts.map(type => ({ type, bo
 // The fight played out (combat.skirmish.outlook). Without a ranged part among them, and ours as fast as they are, their melee
 // lands only now and then: then one more of ours than of them does as well (tests/nodeGuards.test.js: two 20-ATTACK creeps chasing
 // ours over swamp and round walls are killed by three plain guards every time without a loss; two lost now and then).
-function outlook(ours, foes) {
+function slower(ours, foes) {
     const pace = c => {
         const move = c.body.reduce((n, p) => n + (p.type === MOVE && p.hits > 0 ? (p.boost ? 4 : 1) : 0), 0);
         return move / Math.max(1, c.body.filter(p => p.type !== MOVE).length);
     };
+    return Math.min(...ours.map(pace)) < Math.min(1, Math.max(...foes.map(pace)));
+}
+function outlook(ours, foes) {
     const shot = foes.some(c => c.body.some(p => p.type === RANGED_ATTACK && p.hits > 0));
-    const slow = Math.min(...ours.map(pace)) < Math.min(1, Math.max(...foes.map(pace)));
     const skirmish = require('combat.skirmish'), full = skirmish.outlook(ours, foes, 0, true);
-    if (shot || slow || full.verdict === 'win' || ours.length <= foes.filter(armed).length) return full;
+    if (shot || slower(ours, foes) || full.verdict === 'win' || ours.length <= foes.filter(armed).length) return full;
     return skirmish.outlook(ours, foes, 0, false);
 }
 function plainBody() { return require('combat.bodies').roomGuard(5600); }
@@ -354,4 +356,4 @@ function report() {
     return lines.join('\n') || 'no terminal nodes watched';
 }
 
-module.exports = { run, observeRequest, note, choose, plan, planFor, shares, helpers, wayClear, walk, jobOf, members, spawnOrder, spawned, boostNeeds, outlook, report, LOOK, LINGER };
+module.exports = { run, observeRequest, note, choose, plan, planFor, shares, helpers, wayClear, walk, jobOf, members, spawnOrder, spawned, boostNeeds, outlook, slower, report, LOOK, LINGER };

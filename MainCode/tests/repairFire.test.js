@@ -102,3 +102,31 @@ test('a tower holding fire mends the barrier under fire: urgent, or alone; never
     tower.pos = s.pos(45, 30);    // 25 from north, 25 from south: a quarter of the hits for the energy
     assert.equal(towerOp.fireRepair(tower, s.room), null);
 });
+
+// The rampart over the upgrade miner's link stands out in the open: shot at or broken, it is no breach of the base.
+test('fire on a miner link\'s rampart off the ring opens no boosts, counts as no breach, and comes after the walls for repairs', () => {
+    const s = setup(), { g, h, intel, room } = s;
+    h.load('base.builder').outlying = (r, tile) => tile === 45 * 50 + 45;     // 'far'
+    g.Memory.roomsUnderAttack = ['R'];
+    const gate = h.load('defense.boostGate');
+    g.EVENT_OBJECT_DESTROYED = 2;
+    g.Game.time = 500;
+    s.fire([['far', 2000]]);
+    assert.deepEqual(plain(intel.barriersUnderFire(room).map(b => [b.id, b.out])), [['far', 1]]);
+    assert.equal(intel.wallsUnderFire(room).length, 0);
+    assert.equal(gate.reason(room), null, '3 ticks to fall, and no reason to boost');
+    const creep = { room, memory: { structureTarget: 'north' } }, repair = h.load('creep.repair');
+    assert.equal(repair.fireTarget(creep), 'far', 'nothing else under fire: it is mended');
+    // Broken.
+    g.Game.time = 501;
+    room.getEventLog = () => [{ event: 2, objectId: 'far', data: { type: 'rampart' } }];
+    assert.equal(intel.barrierBreachedAt(room), 0);
+    // A wall beside it under fire as well: that first; and one of those broken is a breach.
+    g.Game.time = 600;
+    room.getEventLog = () => [['far', 2000], ['south', 400]].map(([targetId, damage]) => ({ event: g.EVENT_ATTACK, objectId: 'foe', data: { targetId, damage } }));
+    assert.equal(repair.fireTarget({ room, memory: { structureTarget: 'north' } }), 'south');
+    assert.match(gate.reason(room), /20,30/);
+    g.Game.time = 601;
+    room.getEventLog = () => [{ event: 2, objectId: 'south', data: { type: 'rampart' } }];
+    assert.equal(intel.barrierBreachedAt(room), 601);
+});

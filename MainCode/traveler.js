@@ -285,7 +285,11 @@ class Traveler {
     static mayDisplace(creep, blocker) {
             const m = creep.memory || {}, role = ((blocker && blocker.memory && blocker.memory.priority) || '').replace(/NearDeath$/, '');
             if (m.priority === 'baseOp') return role === 'defender' || role === 'repair';
-            return Traveler.passes(creep) && role === 'defender';
+            // A defender on its way to its post: any worker in the way, at once.
+            if (creep._toPost) return WORK_PEERS.has(role) || HAULERS.has(role);
+            if (role !== 'defender') return false;
+            // Anyone working by the walls gets past one with nobody in range (memory.spare); it steps back after.
+            return !!m.loot || !!creep._looting || (!!blocker.memory.spare && Traveler.wallWorker(creep));
         }
     // The room's matrix for one that may displace parked creeps: their tiles as if nobody stood there. To every path they are
     // walls; a line of defenders on the ramparts left W1N9's operator only the way outside.
@@ -297,7 +301,14 @@ class Traveler {
             for (const c of swaps) out.set(c.pos.x, c.pos.y, bare.get(c.pos.x, c.pos.y));
             return out;
         }
-    static passes(creep) { const m = creep.memory || {}; return m.priority === 'baseOp' || !!m.loot || !!creep._looting; }
+    static passes(creep) { const m = creep.memory || {}; return m.priority === 'baseOp' || !!m.loot || !!creep._looting || !!creep._toPost || Traveler.wallWorker(creep); }
+    static wallWorker(creep) {
+            const role = ((creep.memory && creep.memory.priority) || '').replace(/NearDeath$/, '');
+            return (WORK_PEERS.has(role) || HAULERS.has(role)) && !!creep.room && (Memory.roomsUnderAttack || []).includes(creep.room.name);
+        }
+    // Repairing from where it stands, this tick or last (noteWork): a fellow worker doesn't take its tile (pushBlocker).
+    static noteWork(creep) { Traveler._working[creep.name] = Game.time; }
+    static atWork(creep) { return Game.time - (Traveler._working[creep.name] || -10) <= 1; }
     static displaces(creep, direction) {
             if (!Traveler.passes(creep)) return false;
             const next = Traveler.positionAtDirection(creep.pos, direction);
@@ -326,6 +337,9 @@ class Traveler {
             // chokes (room.chokepoints): on one it is swapped aside like anyone. shardX E19N44's builder
             // parked in the single-file way to the south extensions and nothing got past it.
             if (parked && !Traveler.mayDisplace(creep, blocker) && Traveler.holdsTile(blocker)) return false;
+            // Its own work done from that very tile: the way ends there, and the one put out would come straight back for it.
+            if (WORK_PEERS.has(creep.memory && creep.memory.priority) && WORK_PEERS.has(memory.priority) && Traveler.atWork(blocker) &&
+                ((creep.memory._trav && creep.memory._trav.path) || '').length <= 1) return false;
             // Never swapped onto a tile in an armed hostile's reach (with the ticks it would be stuck there:
             // combat.tactics.workerDanger): repairers were pushed out of safe work tiles into a quad's
             // range by creeps coming the other way. Fighters see to themselves.
@@ -1147,6 +1161,7 @@ Traveler._lastTopologyCleanup = 0;
 Traveler._cacheTick = -1;
 Traveler._movedTick = -1;
 Traveler._pushed = Object.create(null);   // creep name -> tick it was swapped out of the way
+Traveler._working = Object.create(null);  // creep name -> tick it last repaired from its tile (noteWork)
 const PUSH_SETTLE = 3;
 const SAY_TILE = /^(\d+);(\d+)$/;   // a stuck creep asking for a tile (travelTo): "x;y"
 Traveler._askTick = -1;
@@ -1160,6 +1175,7 @@ const ROOM_BOUND = new Set(['distributor', 'distributorNearDeath']);
 const FIGHTERS = new Set(['defender', 'roomGuard', 'guardQuad', 'ranger', 'farGuard', 'PowerGuard', 'attackQuad', 'attackCamper', 'attackNodeGuard', 'nodeDefender']);   // pushBlocker: no danger check
 // giveWay: workers that want the same work tiles; one gives way to another only when it stays in reach.
 const WORK_PEERS = new Set(['builder', 'builderNearDeath', 'upgrader', 'upgraderNearDeath', 'repair', 'repairNearDeath', 'helper']);
+const HAULERS = new Set(['mule', 'distributor', 'salvager']);
 Traveler._structureMatrixCache = {};
 Traveler._bareMatrix = {};          // the same without the parked creeps (passMatrix)
 Traveler._edges = {};               // heap: room -> non-wall edge tiles (terrain never changes)

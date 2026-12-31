@@ -83,14 +83,15 @@ function search(from, goals, o = {}) {
 // as his did (else back to their posts).
 // escort: { x, y, room, body: { tough, ranged, move, heal } }, or a list of them (one team): ours beside the striker
 // (creep.nodeGuard); his guards then take damage, heal themselves and shoot the nearest of ours. boosts: his boosted 39
-// RANGED_ATTACK, or its parts. kind: 'ranged' as above, 'melee' (20 ATTACK, 5 HEAL).
+// RANGED_ATTACK, or its parts. kind: 'ranged' as above, 'melee' (20 ATTACK, 5 HEAL). mix: a kind and body for each guard
+// instead, [[kind, [[part, n, boost]]]].
 const LIGHT = { tough: 4, ranged: 10, move: 6, heal: 10 }, STRONG = { tough: 10, ranged: 18, move: 10, heal: 12 }, TWIN = { tough: 4, ranged: 20, move: 8, heal: 8 };
 const HIS = [['tough', 4, 'XGHO2'], ['ranged_attack', 26, 'XKHO2'], ['move', 10, 'XZHO2'], ['heal', 10, 'XLHO2']];   // 2026-12-28
 let stage = null;
 Pos.prototype.findInRange = function (type, r, o) { return stage.make(this.roomName).find(type, o).filter(c => this.getRangeTo(c) <= r); };
 Pos.prototype.lookFor = () => [];
 Pos.prototype.findClosestByRange = function (list) { return list.slice().sort((a, b) => this.getRangeTo(a) - this.getRangeTo(b))[0] || null; };
-function world({ striker, escort = null, kind = 'ranged', boosts = false, guards = [], node = null, ruin = 0, next = null, follow = false, camp = false, sight = [] }) {
+function world({ striker, escort = null, kind = 'ranged', boosts = false, guards = [], node = null, ruin = 0, next = null, follow = false, camp = false, sight = [], mix = null }) {
     const h = harness(), g = h.context;
     Object.assign(g, { ATTACK_POWER: 30, RESOURCE_CATALYZED_UTRIUM_ACID: 'XUH2O', RoomPosition: Pos, PathFinder: { CostMatrix: Matrix, search }, TERRAIN_MASK_SWAMP: 2,
         RESOURCE_CATALYZED_GHODIUM_ALKALIDE: 'XGHO2', RESOURCE_CATALYZED_KEANIUM_ALKALIDE: 'XKHO2', RESOURCE_CATALYZED_ZYNTHIUM_ALKALIDE: 'XZHO2', RESOURCE_CATALYZED_LEMERGIUM_ALKALIDE: 'XLHO2',
@@ -130,7 +131,7 @@ function world({ striker, escort = null, kind = 'ranged', boosts = false, guards
             return 0;
         } });
     if (striker.hits) { me.hits = striker.hits; settle(me); }
-    const his = guards.map(([x, y], i) => Object.assign(base('g' + i, x, y, ROOM, body(Array.isArray(boosts) ? boosts : boosts ? [['ranged_attack', 39, 'XKHO2'], ['move', 10, 'XZHO2'], ['heal', 1, 'XLHO2']] : kind === 'melee' ? [['move', 25], ['attack', 20], ['heal', 5]] : [['move', 25], ['ranged_attack', 19], ['heal', 6]])), { owner: { username: 'Kalgen' }, post: [x, y] }));
+    const his = guards.map(([x, y], i) => Object.assign(base('g' + i, x, y, ROOM, body(mix ? mix[i][1] : Array.isArray(boosts) ? boosts : boosts ? [['ranged_attack', 39, 'XKHO2'], ['move', 10, 'XZHO2'], ['heal', 1, 'XLHO2']] : kind === 'melee' ? [['move', 25], ['attack', 20], ['heal', 5]] : [['move', 25], ['ranged_attack', 19], ['heal', 6]])), { owner: { username: 'Kalgen' }, post: [x, y], kind: mix ? mix[i][0] : kind }));
     const escs = [].concat(escort || []).map((e, i, all) => {
         const T3 = { tough: 'XGHO2', ranged_attack: 'XKHO2', move: 'XZHO2', heal: 'XLHO2' };
         // plain: an unboosted guard of a node of ours (creep.nodeDefender).
@@ -169,7 +170,7 @@ function world({ striker, escort = null, kind = 'ranged', boosts = false, guards
         if (!foe && camp) return null;
         if (!foe) return c.pos.x === c.post[0] && c.pos.y === c.post[1] && c.pos.roomName === ROOM ? null : search(c.pos, [{ pos: new Pos(c.post[0], c.post[1], ROOM), range: 0 }], {}).path[0];
         const d = dist(c.pos, foe.pos);
-        if (kind === 'melee') return d <= 1 ? null : search(c.pos, [{ pos: foe.pos, range: 1 }], follow ? {} : { maxRooms: 1 }).path[0];
+        if (c.kind === 'melee') return d <= 1 ? null : search(c.pos, [{ pos: foe.pos, range: 1 }], follow ? {} : { maxRooms: 1 }).path[0];
         if (d === 3) return null;
         if (d < 3) return search(c.pos, [{ pos: foe.pos, range: 3 }], { flee: true, maxRooms: 1 }).path[0];
         return search(c.pos, [{ pos: foe.pos, range: 3 }], follow ? {} : { maxRooms: 1 }).path[0];
@@ -215,6 +216,7 @@ function world({ striker, escort = null, kind = 'ranged', boosts = false, guards
                     standing.hits -= shots;
                     if (standing.hits <= 0) { standing = null; decay = 500; if (log.killed === null) log.killed = g.Game.time - 5000; }
                 } else if (what === 'shoot' && dist(e.pos, t.pos) <= 3) hurt.set(t, (hurt.get(t) || 0) + shots);
+                if (what !== 'heal' && !(t && t.structureType)) log.fired = (log.fired || 0) + 1;
                 if (what === 'mass') for (const c of live) { const d = dist(e.pos, c.pos); if (d <= 3) hurt.set(c, (hurt.get(c) || 0) + shots * [1, 1, 0.4, 0.1][d]); }
             }
         }
@@ -403,4 +405,25 @@ test('defending: one that would lose keeps clear of them and lives', () => {
     const w = world({ striker: away, escort: { x: 24, y: 40, plain: 1 }, boosts: HIS, guards: [[24, 25]], node: { x: 21, y: 22, hits: 5e5 } });
     w.play(200);
     assert.ok(!w.log.lostEscorts, w.log.path.slice(-3).join(' | '));
+});
+// shardX W1N10, 2026-12-30: three melee creeps and a ranged one led about by our guards, who never fired.
+const W1N10 = { melee: ['melee', [['attack', 25], ['move', 25]]], ranged: ['ranged', [['move', 25], ['ranged_attack', 17], ['heal', 8]]] };
+function chased(ours, theirs, ticks) {
+    const w = world({ striker: away, escort: [[24, 40], [26, 40]].slice(0, ours).map(([x, y]) => ({ x, y, plain: 1 })), mix: theirs.map(k => W1N10[k]),
+        guards: [[24, 25], [25, 25], [24, 26], [25, 26]].slice(0, theirs.length), node: { x: 21, y: 22, hits: 5e5 }, follow: true });
+    w.play(ticks);
+    return Object.assign(w.log, { kills: w.log.kills || [], fired: w.log.fired || 0 });
+}
+test('defending: a guard that would not win alone shoots those that chase it as it backs off, and lives', () => {
+    const log = chased(1, ['melee', 'melee'], 100);
+    assert.ok(!log.lostEscorts);
+    assert.ok(log.fired >= 40, 'fired ' + log.fired);
+    assert.equal(log.kills.length, 2);
+    const more = chased(1, ['melee', 'melee', 'melee', 'ranged'], 60);
+    assert.ok(!more.lostEscorts && more.fired > 5, 'fired ' + more.fired);
+});
+test('defending: two guards keep off three melee creeps and shoot them and their ranged one down', () => {
+    const log = chased(2, ['melee', 'melee', 'melee', 'ranged'], 110);
+    assert.ok(!log.lostEscorts);
+    assert.ok(log.kills.length >= 2, 'killed ' + log.kills.length + ', fired ' + log.fired);
 });

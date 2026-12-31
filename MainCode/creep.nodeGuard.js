@@ -8,7 +8,7 @@
 //   - Armed creeps there: it goes for them as long as it wins the fight played out with who is there (wins:
 //     combat.skirmish.outlook), the nearest to the striker first unless one is in reach, up to them when none has ATTACK,
 //     from range 3 and stepping off when one does (combat.tactics.fight). On its way it fights only what is near.
-//   - It would not win: it keeps out of their reach like the striker (combat.tactics.avoidDanger).
+//   - It would not win: it keeps out of their reach like the striker (combat.tactics.avoidDanger), shooting those that come after it.
 //   - Nobody armed about: beside the striker, healing it if it is hurt, and off the tiles beside the node, which the striker
 //     needs, shooting the node from there. No striker there: by the node, shooting it all the same.
 const attack = require('system.attackQuads');
@@ -130,7 +130,7 @@ function run(creep) {
             return;
         }
         delete m.fighting;
-        if (combat.avoidDanger(creep, over ? null : m.nodeRoom)) { mend(creep, friend); return; }
+        if (combat.avoidDanger(creep, over ? null : m.nodeRoom)) { combat.act(creep, creep.room, skirmish.focus([creep], foes, m.foe)); return; }
     } else { delete m.fighting; delete m.foe; }
     const used = mend(creep, friend);
     if (over) { require('creep.recall').recall(creep); return; }

@@ -283,10 +283,13 @@ function fire(members, room, wall, focus) {
     const xs = members.map(c => c.pos.x), ys = members.map(c => c.pos.y);
     const x0 = Math.min(...xs) - 3, x1 = Math.max(...xs) + 3, y0 = Math.min(...ys) - 3, y1 = Math.max(...ys) + 3;
     const about = s => { const p = s.pos, x = p.x, y = p.y; return x >= x0 && x <= x1 && y >= y0 && y <= y1; };
-    const structures = room.find(FIND_HOSTILE_STRUCTURES).filter(s => about(s) && s.structureType !== STRUCTURE_CONTROLLER &&
+    // Never an ally's (on its way through his room, with somebody else's creep about, a squad shot what of his was in range);
+    // walls and ramparts only in the target.
+    const white = Memory.whiteList || [], there = !members[0].memory.destination || room.name === members[0].memory.destination;
+    const structures = room.find(FIND_HOSTILE_STRUCTURES).filter(s => about(s) && !(s.owner && white.includes(s.owner.username)) && (there || s.structureType !== STRUCTURE_RAMPART) && s.structureType !== STRUCTURE_CONTROLLER &&
         s.structureType !== STRUCTURE_KEEPER_LAIR && s.structureType !== STRUCTURE_POWER_BANK && s.structureType !== STRUCTURE_INVADER_CORE);
     const ramparts = new Set(structures.filter(s => s.structureType === STRUCTURE_RAMPART).map(s => s.pos.x * 50 + s.pos.y));
-    const walls = room.find(FIND_STRUCTURES).filter(s => s.structureType === STRUCTURE_WALL && s.hits && about(s));
+    const walls = !there ? [] : room.find(FIND_STRUCTURES).filter(s => s.structureType === STRUCTURE_WALL && s.hits && about(s));
     const under = s => ramparts.has(s.pos.x * 50 + s.pos.y);
     const order = attack.order(members[0].memory.destination);
     const planned = new Set((order && order.plan && order.plan.barriers || []).map(b => b[0] * 50 + b[1]));
@@ -1397,7 +1400,8 @@ function siegeTick(members, o, q) {
         // No way there for PENNED ticks: round by another side, if there is one with a way that holds. E23N51's squad (shardX,
         // 2026-12-28), three of his defenders over the south-west corner and a free wall at 14,35, went out and in at that corner.
         if (r !== 'stuck') delete q.shutIn;
-        else if (!press && !q.reset) {
+        // (Not on two fronts: there it keeps his defenders where they are, while the other squad works.)
+        else if (!press && !q.reset && !o.pincer) {
             if (q.shutIn === undefined) q.shutIn = Game.time;
             if (Game.time - q.shutIn >= PENNED && members.length >= (q.size || 4)) {
                 const own = new Set(members.map(m => m.name)), taken = new Set(room.find(FIND_CREEPS).filter(m => !own.has(m.name)).map(m => siege.KEY(m.pos.x, m.pos.y)));
@@ -1633,15 +1637,66 @@ function rally(members, v, force, blocked) {
     }
     return best;
 }
-// Out of the target: a force it would lose to, where it stands (they followed it, or wait on the way): back toward
-// home in file, and EVADE_WAIT ticks' wait there before it comes on again. True when this handled the tick.
-const EVADE_NEAR = 12, EVADE_WAIT = 50;
+// Past a force on the way that stays where it is: on to next door by a way that keeps clear of every armed one of them
+// (PASS_BY tiles, the first pair of these there is a way for), through other rooms where this one is shut. Without it a squad stepped up to
+// EVADE_NEAR of them, back, waited EVADE_WAIT and did it again for as long as they stood there: Atanner's two pairs besieging
+// an ally's room, the squad for E5N3 (shardX E2N6, 9874918-9875001, 2026-12-31). True when it is on such a way.
+// A boosted squad only stays out of their reach (the user, 2026-12-31), and shoots what of theirs comes into its own.
+const PASS_BY = [[8, 8], [5, 5]], PASS_BY_BOOSTED = [[5, 3], [4, 2]], PASS_LOOK = 10;     // [from one with RANGED_ATTACK, from one with ATTACK alone]
+const past = Object.create(null);         // squad id -> { sig: where they stand, t, keep: tiles kept from them (null: no way), at: worked out }
+function passBy(members, o, q) {
+    const staging = o.plan && o.plan.staging;
+    if (!staging || members.every(c => c.room.name === staging)) return false;
+    const foes = [];
+    for (const name of new Set(members.map(c => c.room.name))) for (const h of hostileCreeps(members.find(c => c.room.name === name).room)) {
+        const st = intel.assess(h);
+        if (st.dps > 0) foes.push({ x: h.pos.x, y: h.pos.y, roomName: name, kind: st.ranged > 0 ? 0 : 1 });
+    }
+    const clear = keep => !members.some(c => foes.some(p => p.roomName === c.room.name && Math.max(Math.abs(p.x - c.pos.x), Math.abs(p.y - c.pos.y)) < keep[p.kind]));
+    const base = noCrossing(o);
+    const around = keep => (name, matrix) => {
+        const r = base(name, matrix);
+        if (r === false || !matrix) return r;
+        const m = r || matrix;
+        let any = false;
+        for (const p of foes) {
+            if (p.roomName !== name) continue;
+            any = true;
+            const n = keep[p.kind] - 1;
+            for (let x = Math.max(0, p.x - n); x <= Math.min(49, p.x + n); x++) for (let y = Math.max(0, p.y - n); y <= Math.min(49, p.y + n); y++) m.set(x, y, 0xff);
+        }
+        return any ? m : r;
+    };
+    const goal = pos(25, 25, staging), sig = foes.map(p => p.roomName + p.x + ',' + p.y).sort().join('|');
+    let was = past[q.id];
+    const fresh = !was || was.sig !== sig || (was.keep ? was.t !== Game.time - 1 : Game.time - was.at >= PASS_LOOK) || (was.keep && !clear(was.keep));
+    if (fresh) {
+        const list = ordered(members), Traveler = require('traveler').Traveler;
+        const keep = (members.every(skirmish.boosted) ? PASS_BY_BOOSTED : PASS_BY).find(k => clear(k) && !Traveler.findTravelPath((turned[q.id] ? list[list.length - 1] : list[0]).pos, goal, { range: 3, roomCallback: around(k) }).incomplete) || null;
+        was = past[q.id] = { sig, keep, at: Game.time };
+    }
+    was.t = Game.time;
+    if (!was.keep) return false;
+    delete q.evading;
+    selfDefense(members);
+    file(members, goal, o, { roomCallback: around(was.keep), repath: fresh ? 1 : 0 });
+    q.phase = 'travel';
+    return true;
+}
+// Out of the target: a force it would lose to, where it stands (they followed it, or wait on the way): past them if there is
+// a way (passBy), or back toward home in file, and EVADE_WAIT ticks' wait there before it comes on again. True when this
+// handled the tick.
+const EVADE_NEAR = 12, EVADE_NEAR_BOOSTED = 6, EVADE_WAIT = 50;
 function evade(members, o, q) {
     for (const name of new Set(members.map(c => c.room.name))) {
         const list = members.filter(c => c.room.name === name), room = list[0].room;
         if (name === o.target || name === list[0].memory.homeRoom || !hostileCreeps(room).length) continue;
         const force = skirmish.foes(room, list, view(room));
-        if (!force || force.near > EVADE_NEAR || skirmish.outlook(members, force.creeps, 0, members.some(breaks)).verdict !== 'lose') continue;
+        if (!force || force.near > (members.every(skirmish.boosted) ? EVADE_NEAR_BOOSTED : EVADE_NEAR)) continue;
+        // Those about it: a second pair of theirs at the other end of the room isn't in this fight.
+        const about = force.creeps.filter(h => list.some(c => range(c, h) <= EVADE_NEAR));
+        if (skirmish.outlook(members, about.length ? about : force.creeps, 0, members.some(breaks)).verdict !== 'lose') continue;
+        if (passBy(members, o, q)) return true;
         q.evading = Game.time;
         selfDefense(members);
         file(members, pos(25, 25, members[0].memory.homeRoom), o);
@@ -2116,31 +2171,44 @@ function apart(a, b) {
     const p = at(a.pos), q = at(b.pos);
     return p && q ? Math.max(Math.abs(p[0] - q[0]), Math.abs(p[1] - q[1])) : Infinity;
 }
-const FILE_GAP = 2, FILE_GAP_BORDER = 5;    // the leader waits for a member further than this behind the one ahead (over a border)
-// Single file to goal: the first member leads (waiting for stragglers), each next follows the one before.
-// One standing still on the tile another steps onto trades places with it. E1N10 (shardX, 2026-12-15): the
-// third member's way was over the fourth's tile, and the fourth stood still, being beside the third already:
-// with the one it follows on the move the third's path (and stuck count) started over every tick, so neither
-// ever moved, and the leader did not wait for members left in another room.
-function file(members, goal, o) {
-    const cb = noCrossing(o);
+// Single file to goal, closed up: the leader picks the step, and each of the others takes the tile the one before it leaves in the
+// same tick. They walked with a tile between each two (a follower set out only once it was two behind, and the leader went on up to
+// two ahead): strung out over seven tiles, half of their heals out of reach of the one shot at (the user, 2026-12-31).
+//   - The leader waits while one is further than FILE_GAP behind the one ahead of it (over a border FILE_GAP_BORDER) or tired:
+//     then nobody goes, and the line stays whole. Never on an exit tile: the border would take it back.
+//   - Its way leads back through the line: the other end leads from then on (turned, in heap).
+//   - One standing still on the tile another steps onto trades places with it. E1N10 (shardX, 2026-12-15): the third
+//     member's way was over the fourth's tile, and the fourth stood still, being beside the third already: neither ever moved.
+const FILE_GAP = 1, FILE_GAP_BORDER = 3;
+const turned = Object.create(null);       // squad id -> true: its last member leads
+function inWay(list, c) {
+    const d = c._moved && STEPS[c._dir];
+    return d ? list.find(m => m !== c && m.room.name === c.room.name && m.pos.x === c.pos.x + d[0] && m.pos.y === c.pos.y + d[1]) : undefined;
+}
+function file(members, goal, o, way) {
+    const cb = (way && way.roomCallback) || noCrossing(o), id = members[0].memory && members[0].memory.attackSquad;
     const list = ordered(members);
-    for (let i = list.length - 1; i >= 1; i--) {
-        const c = list[i], ahead = list[i - 1];
-        if (!c.fatigue && range(c, ahead) > 1) c.travelTo(ahead.pos, { range: 1, roomCallback: cb });
+    if (turned[id]) list.reverse();
+    const strung = list.some((c, i) => i && apart(c, list[i - 1]) > (c.room.name === list[i - 1].room.name ? FILE_GAP : FILE_GAP_BORDER));
+    const lead = c => { if (!c.fatigue && (onExit(c) || (!strung && !list.some(m => m.fatigue && m.room.name === c.room.name)))) c.travelTo(goal, { range: 3, roomCallback: cb, repath: way && way.repath }); };
+    lead(list[0]);
+    if (!strung && inWay(list, list[0]) && list.every(c => c.room.name === list[0].room.name)) {
+        const old = list[0];
+        old._moved = false;
+        if (old.memory) delete old.memory._trav;
+        list.reverse();
+        turned[id] = !turned[id];
+        lead(list[0]);
     }
-    const leader = list[0];
-    const straggling = list.some((c, i) => {
-        if (!i) return false;
-        const here = c.room.name === leader.room.name && list[i - 1].room.name === leader.room.name;
-        return apart(c, list[i - 1]) > (here ? FILE_GAP : FILE_GAP_BORDER);
-    });
-    if (!leader.fatigue && !straggling) leader.travelTo(goal, { range: 3, roomCallback: cb });
+    for (let i = 1; i < list.length; i++) {
+        const c = list[i], ahead = list[i - 1];
+        if (c.fatigue) continue;
+        if (range(c, ahead) > 1) c.travelTo(ahead.pos, { range: 1, roomCallback: cb });
+        else if (ahead._moved && inWay(list, ahead) !== c) c.move(c.pos.getDirectionTo(ahead.pos));
+    }
     for (const c of list) {
-        const d = c._moved && STEPS[c._dir];
-        if (!d) continue;
-        const still = list.find(m => !m._moved && !m.fatigue && m.room.name === c.room.name && m.pos.x === c.pos.x + d[0] && m.pos.y === c.pos.y + d[1]);
-        if (still) still.move(still.pos.getDirectionTo(c.pos));
+        const still = inWay(list, c);
+        if (still && !still._moved && !still.fatigue) still.move(still.pos.getDirectionTo(c.pos));
     }
 }
 
@@ -2509,4 +2577,4 @@ function runSquad(creep, id, all, members) {
     return enterTick(members, o, q);
 }
 
-module.exports = { lineTick, pickLine, makeWay, yielding, pickWall, makeSpare, raid, guardsOut, openFight, evade, outmatchedInside, run, offEdge, inward, trackAge, holding, pressing, routeOf, canSwitch, switchRoute, arrange, stageSlots, attackBoost, fullyBoosted, waitAtHome, threatened, entryCovered, noCrossing, file, choose, fire, heal, hop, hopLine, edgeAnchor, edgeTile, anchorGrid, step, siegeTick, outTick, enterTick, anchorUnsafe, anchorRisk, safest };
+module.exports = { lineTick, pickLine, makeWay, yielding, pickWall, makeSpare, raid, guardsOut, openFight, evade, passBy, outmatchedInside, run, offEdge, inward, trackAge, holding, pressing, routeOf, canSwitch, switchRoute, arrange, stageSlots, attackBoost, fullyBoosted, waitAtHome, threatened, entryCovered, noCrossing, file, choose, fire, heal, hop, hopLine, edgeAnchor, edgeTile, anchorGrid, step, siegeTick, outTick, enterTick, anchorUnsafe, anchorRisk, safest };

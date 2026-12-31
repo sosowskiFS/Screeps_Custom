@@ -207,3 +207,85 @@ test('a power short only of ops sends the operator to the storage for them, up t
     room.storage.store = storeOf({ energy: 500000 }, 1000000);
     assert.notEqual(baseOp.findNeededWork(op, 0), 'FETCH_OPS');
 });
+
+// shardX W1N9, 2026-12-30: HatinU beside a terminal with 5,232 ops, 2 carried, none in the storage.
+test('ops are fetched from the terminal when the storage has none or too few, only from where it may go', () => {
+    const { room, op, intents, pos, baseOp } = setup();
+    const stock = (storage, terminal) => {
+        room.storage.store = storeOf({ energy: 80000, ops: storage }, 1000000);
+        room.terminal = { id: 'terminal', my: true, structureType: 'terminal', pos: pos(21, 20), store: storeOf({ energy: 1000, ops: terminal }, 300000) };
+    };
+    op.store = storeOf({ ops: 2, energy: 0 }, 2600);
+    room.energyAvailable = 5000;
+    op.powers.PWR_OPERATE_TOWER.cooldown = 40;
+    stock(0, 5232);
+    op.store = storeOf({ ops: 1, energy: 0 }, 2600);
+    assert.equal(baseOp.findNeededWork(op, 1), 'FETCH_OPS', 'a power waits for ops');
+    baseOp.run(op);
+    assert.deepEqual(intents.find(i => i[0] === 'withdraw'), ['withdraw', 'terminal', 'ops', 599]);
+    stock(5000, 5232);
+    assert.equal(baseOp.opsStore(op).id, 'storage', 'the storage first');
+    stock(20, 5232);
+    assert.equal(baseOp.opsStore(op).id, 'terminal', 'too few in the storage');
+    stock(20, 10);
+    assert.equal(baseOp.opsStore(op).id, 'storage', 'the one with more');
+    stock(5000, 5232);
+    op._reaches = p => p.x === 21;
+    assert.equal(baseOp.opsStore(op).id, 'terminal', 'the storage is out of its reach (behind the walls)');
+    delete op._reaches;
+    stock(0, 0);
+    assert.equal(baseOp.opsStore(op), null);
+    // Nothing waits for them: only when nearly dry.
+    stock(0, 5232);
+    room.energyAvailable = 12900;
+    assert.equal(baseOp.findNeededWork(op, 1), 'FETCH_OPS');
+    op.store = storeOf({ ops: 300, energy: 0 }, 2600);
+    assert.equal(baseOp.findNeededWork(op, 300), undefined);
+});
+
+// shardX W1N9, 2026-12-30: 86k stored, 1,094 in the terminal: out of it and back in, over and over.
+test('busywork never puts energy back into the terminal it takes it from; it stocks the terminal from 100k stored', () => {
+    const play = (stored, inTerminal, attacked = false) => {
+        const { g, room, op, intents, pos, baseOp } = setup();
+        g.Memory.roomsUnderAttack = attacked ? ['A'] : [];
+        const amounts = { storage: stored, terminal: inTerminal, op: 0 }, moves = [];
+        op.pos = pos(20, 20);
+        for (const power in op.powers) op.powers[power].cooldown = 40;
+        for (let i = 0; i < 40; i++) {
+            g.Game.time++;
+            room.storage.store = storeOf({ energy: amounts.storage }, 1000000);
+            room.storage.pos = pos(21, 21);
+            room.terminal = { id: 'terminal', my: true, structureType: 'terminal', pos: pos(21, 20), store: storeOf({ energy: amounts.terminal }, 300000) };
+            op.store = storeOf({ ops: 600, energy: amounts.op }, 2600);
+            intents.length = 0;
+            baseOp.run(op);
+            const m = intents.find(x => x[0] === 'withdraw' || x[0] === 'transfer');
+            if (!m) continue;
+            moves.push(m[0] + ' ' + m[1]);
+            const n = m[0] === 'withdraw' ? m[3] : -amounts.op;
+            amounts[m[1]] -= n; amounts.op += n;
+        }
+        return { moves, amounts };
+    };
+    for (const attacked of [false, true]) {
+        const r = play(86000, 1094, attacked);
+        assert.ok(!r.moves.includes('transfer terminal'), r.moves.join(', '));
+        assert.ok(r.moves.length <= 3, 'it settles: ' + r.moves.join(', '));
+    }
+    assert.ok(play(150000, 1094).moves.includes('transfer terminal'), 'enough stored: the terminal is stocked');
+    assert.ok(!play(150000, 1094, true).moves.includes('transfer terminal'), 'not while attacked');
+});
+
+test('under attack the operator puts no energy into the factory, power spawn or nuker; without one it does', () => {
+    for (const type of ['STRUCTURE_FACTORY', 'STRUCTURE_POWER_SPAWN', 'STRUCTURE_NUKER']) for (const attacked of [false, true]) {
+        const { g, room, op, intents, pos, baseOp } = setup();
+        g.Memory.roomsUnderAttack = attacked ? ['A'] : [];
+        for (const power in op.powers) op.powers[power].cooldown = 40;
+        const sink = { id: 'sink', my: true, structureType: g[type], pos: pos(21, 20), store: storeOf({ energy: 0 }, 50000) };
+        room.find = (find => (t, o) => (t === g.FIND_MY_STRUCTURES ? (o && o.filter && o.filter.structureType && o.filter.structureType !== sink.structureType ? [] : [sink]) : find(t, o)))(room.find);
+        room.storage.store = storeOf({ energy: 86000 }, 1000000);
+        op.store = storeOf({ ops: 600, energy: 1394 }, 2000);
+        baseOp.run(op);
+        assert.equal(intents.some(i => i[0] === 'transfer' && i[1] === 'sink'), !attacked, type + (attacked ? ' attacked' : ''));
+    }
+});

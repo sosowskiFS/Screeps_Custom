@@ -60,7 +60,16 @@ function state(room) {
     states[room.name] = { t: Game.time, s };
     return s;
 }
-function matrixOf(room, s) { return s.matrix || (s.matrix = require('traveler').Traveler.getStructureMatrix(room)); }
+function matrixOf(room, s) {
+    if (s.matrix) return s.matrix;
+    const { Traveler } = require('traveler'), matrix = Traveler.getStructureMatrix(room), bare = (Traveler._bareMatrix || {})[room.name];
+    // Defenders with nobody in range are no walls: workers change places with them (Traveler.mayDisplace).
+    const spares = bare ? Traveler.parkedCreeps(room).filter(c => c.memory.spare) : [];
+    if (!spares.length) return (s.matrix = matrix);
+    s.matrix = matrix.clone();
+    for (const c of spares) s.matrix.set(c.pos.x, c.pos.y, bare.get(c.pos.x, c.pos.y));
+    return s.matrix;
+}
 // Which walled pocket each tile is in: 0 none (outside, or nothing walks there), else its number.
 function pocketsOf(room, s) {
     if (s.pockets) return s.pockets;

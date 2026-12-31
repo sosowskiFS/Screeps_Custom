@@ -1313,3 +1313,54 @@ test('RCL8 build order: the power spawn, then the factory, then the labs', () =>
     have('factory', g.STRUCTURE_FACTORY);
     assert.ok(pass().every(t => t === g.STRUCTURE_LAB) && late().length > 0, 'then the labs');
 });
+
+// Raiders broke the links by the upgrade miner's tile, outside the ring (E28N31, W1N9, shard3 E25N43: bare).
+test('the links beside the upgrade miner\'s tile get ramparts, off the ring too, attacked or not; no other link does', () => {
+    const { harness } = require('./harness');
+    const h = harness(), g = h.context;
+    h.load('runtime.memory').ensureInitialized();
+    g.TERRAIN_MASK_WALL = 1;
+    g.Game.time = 9000;
+    g.Game.shard = { name: 'shardX' };
+    const tile = (x, y) => x * 50 + y, r = [];
+    for (let i = 10; i <= 30; i++) r.push(tile(i, 10), tile(i, 30), tile(10, i), tile(30, i));
+    const ring = { r: [...new Set(r)], w: [], d: [], n: 0, at: 9000, v: 1 };
+    const s = (type, x, y, extra) => Object.assign({ id: type + x + ',' + y, structureType: type, my: true, hits: 1000, pos: { x, y, roomName: 'R' } }, extra);
+    const L = g.STRUCTURE_LINK, R = g.STRUCTURE_RAMPART;
+    const structures = [s(L, 39, 39), s(L, 40, 41), s(L, 42, 40), s(L, 20, 21), s(g.STRUCTURE_TOWER, 20, 20), s(g.STRUCTURE_TERMINAL, 21, 20)], mine = [], sites = [];
+    const room = { name: 'R', controller: { my: true, level: 8, pos: { x: 5, y: 45 } }, terminal: structures[5], storage: null, getTerrain: () => ({ get: () => 0 }),
+        find: (type, o) => {
+            const list = type === g.FIND_MY_STRUCTURES || type === g.FIND_STRUCTURES ? structures : type === g.FIND_MY_CONSTRUCTION_SITES ? mine : [];
+            return o && o.filter ? list.filter(typeof o.filter === 'function' ? o.filter : q => Object.keys(o.filter).every(k => q[k] === o.filter[k])) : list;
+        },
+        createConstructionSite: (x, y, type) => { sites.push([x, y, type]); mine.push(s(type, x, y)); return g.OK; } };
+    g.Game.rooms.R = room;
+    g.Game.flags.RupgradeMiner = { pos: { x: 40, y: 40, roomName: 'R' } };
+    g.Memory.roomsUnderAttack = ['R'];
+    const builder = h.load('base.builder'), plan = { anchor: tile(20, 20), structures: {}, roads: [], flags: {}, ring };
+    assert.deepEqual(plain(builder.minerLinkTiles(room, plan)), [tile(39, 39), tile(40, 41)], 'the two beside the miner; not one two tiles off, nor the hub link');
+    assert.equal(builder.coverMinerLinks(room, plan), 2);
+    assert.deepEqual(plain(sites), [[39, 39, R], [40, 41, R]]);
+    g.Game.time++;
+    assert.equal(builder.coverMinerLinks(room, plan), 0, 'sites there already');
+    mine.length = 0;
+    structures.push(s(R, 39, 39, { hits: 1 }), s(R, 40, 41, { hits: 1 }));
+    g.Game.time++;
+    assert.equal(builder.coverMinerLinks(room, plan), 0, 'ramparts there already');
+    const allowed = builder.rampartTiles(room, plan);
+    assert.ok(allowed.has(tile(39, 39)) && allowed.has(tile(40, 41)), 'never cleared as strays, at RCL8 too');
+    assert.ok(!allowed.has(tile(20, 21)), 'an interior link stays bare');
+    structures.splice(-2);
+    // Without the flag: the plan's tile.
+    delete g.Game.flags.RupgradeMiner;
+    g.Game.time++;
+    assert.deepEqual(plain(builder.minerLinkTiles(room, { flags: { upgradeMiner: tile(40, 40) } })), [tile(39, 39), tile(40, 41)]);
+    assert.deepEqual(plain(builder.minerLinkTiles(room, { flags: {} })), []);
+    // A room whose plan came from a base move (E28N31, shard3 E25N43: the mark stays once it is done) like any other; none without a tower.
+    const at = Object.assign({}, plan, { flags: { upgradeMiner: tile(40, 40) }, migration: true });
+    assert.equal(builder.coverMinerLinks(room, at), 2);
+    mine.length = 0;
+    structures.splice(4, 1);
+    g.Game.time++;
+    assert.equal(builder.coverMinerLinks(room, at), 0, 'no tower');
+});
